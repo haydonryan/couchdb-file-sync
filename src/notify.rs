@@ -44,6 +44,14 @@ pub trait HttpSender: Send + Sync {
         json: &'a serde_json::Value,
     ) -> Pin<Box<dyn Future<Output = Result<HttpResponse>> + Send + 'a>>;
 
+    /// PUT a JSON body to `url`, applying `headers`.
+    fn put_json<'a>(
+        &'a self,
+        url: &'a str,
+        headers: &'a [(&'a str, &'a str)],
+        json: &'a serde_json::Value,
+    ) -> Pin<Box<dyn Future<Output = Result<HttpResponse>> + Send + 'a>>;
+
     /// GET `url`, applying `headers`.
     fn get<'a>(
         &'a self,
@@ -97,6 +105,24 @@ impl HttpSender for ReqwestSender {
     ) -> Pin<Box<dyn Future<Output = Result<HttpResponse>> + Send + 'a>> {
         Box::pin(async move {
             let mut request = self.client.post(url);
+            for (key, value) in headers {
+                request = request.header(*key, *value);
+            }
+            let response = request.json(json).send().await?;
+            let status = response.status().as_u16();
+            let body = response.text().await?;
+            Ok(HttpResponse { status, body })
+        })
+    }
+
+    fn put_json<'a>(
+        &'a self,
+        url: &'a str,
+        headers: &'a [(&'a str, &'a str)],
+        json: &'a serde_json::Value,
+    ) -> Pin<Box<dyn Future<Output = Result<HttpResponse>> + Send + 'a>> {
+        Box::pin(async move {
+            let mut request = self.client.put(url);
             for (key, value) in headers {
                 request = request.header(*key, *value);
             }
@@ -192,6 +218,7 @@ pub(crate) mod tests {
     #[derive(Debug)]
     pub struct FakeSender {
         calls: parking_lot::Mutex<Vec<String>>,
+        methods: parking_lot::Mutex<Vec<String>>,
         results: parking_lot::Mutex<std::collections::VecDeque<anyhow::Result<HttpResponse>>>,
     }
 
@@ -200,6 +227,7 @@ pub(crate) mod tests {
         pub fn new(results: Vec<anyhow::Result<HttpResponse>>) -> Self {
             Self {
                 calls: parking_lot::Mutex::new(Vec::new()),
+                methods: parking_lot::Mutex::new(Vec::new()),
                 results: parking_lot::Mutex::new(results.into()),
             }
         }
@@ -214,7 +242,20 @@ pub(crate) mod tests {
                 .count()
         }
 
-        fn record_and_next(&self, url: &str) -> anyhow::Result<HttpResponse> {
+        /// Snapshot of every recorded call URL, in call order.
+        #[must_use]
+        pub fn urls(&self) -> Vec<String> {
+            self.calls.lock().clone()
+        }
+
+        /// Snapshot of every recorded HTTP method, in call order.
+        #[must_use]
+        pub fn methods(&self) -> Vec<String> {
+            self.methods.lock().clone()
+        }
+
+        fn record_and_next(&self, method: &str, url: &str) -> anyhow::Result<HttpResponse> {
+            self.methods.lock().push(method.to_string());
             self.calls.lock().push(url.to_string());
             self.results.lock().pop_front().unwrap_or_else(|| {
                 Ok(HttpResponse {
@@ -232,7 +273,16 @@ pub(crate) mod tests {
             _headers: &'a [(&'a str, &'a str)],
             _json: &'a serde_json::Value,
         ) -> Pin<Box<dyn Future<Output = Result<HttpResponse>> + Send + 'a>> {
-            Box::pin(async move { self.record_and_next(url) })
+            Box::pin(async move { self.record_and_next("POST", url) })
+        }
+
+        fn put_json<'a>(
+            &'a self,
+            url: &'a str,
+            _headers: &'a [(&'a str, &'a str)],
+            _json: &'a serde_json::Value,
+        ) -> Pin<Box<dyn Future<Output = Result<HttpResponse>> + Send + 'a>> {
+            Box::pin(async move { self.record_and_next("PUT", url) })
         }
 
         fn get<'a>(
@@ -240,7 +290,7 @@ pub(crate) mod tests {
             url: &'a str,
             _headers: &'a [(&'a str, &'a str)],
         ) -> Pin<Box<dyn Future<Output = Result<HttpResponse>> + Send + 'a>> {
-            Box::pin(async move { self.record_and_next(url) })
+            Box::pin(async move { self.record_and_next("GET", url) })
         }
     }
 
@@ -251,6 +301,15 @@ pub(crate) mod tests {
 
     impl HttpSender for HangingSender {
         fn post_json<'a>(
+            &'a self,
+            _url: &'a str,
+            _headers: &'a [(&'a str, &'a str)],
+            _json: &'a serde_json::Value,
+        ) -> Pin<Box<dyn Future<Output = Result<HttpResponse>> + Send + 'a>> {
+            Box::pin(std::future::pending())
+        }
+
+        fn put_json<'a>(
             &'a self,
             _url: &'a str,
             _headers: &'a [(&'a str, &'a str)],

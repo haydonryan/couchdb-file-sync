@@ -1,9 +1,35 @@
 use crate::models::Conflict;
 use crate::notify::{ConflictNotifier, HttpSender, ReqwestSender};
 use anyhow::Result;
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tracing::{debug, warn};
+
+/// Characters encoded when a Matrix room id is placed in a URL path segment.
+///
+/// Matrix room ids contain `!` and `:`, which are reserved in a URL path; a
+/// raw room id would be split into separate segments and rejected by the
+/// homeserver. Keep the RFC-3986 unreserved characters readable while
+/// percent-encoding every reserved character.
+const ROOM_ID_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'_')
+    .remove(b'~')
+    .remove(b'.');
+
+/// Monotonic per-process transaction id suffix. Matrix deduplicates sends by
+/// transaction id, so every notification needs a distinct one.
+static TRANSACTION_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+fn transaction_id() -> String {
+    let sequence = TRANSACTION_COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!(
+        "couchdb-file-sync-{}-{sequence}",
+        chrono::Utc::now().timestamp_millis()
+    )
+}
 
 /// Matrix bot notifier
 pub struct MatrixNotifier {
@@ -106,10 +132,16 @@ impl MatrixNotifier {
 
     /// Send a message to a Matrix room
     async fn send_message(&self, text: &str) -> Result<()> {
+        let encoded_room_id = utf8_percent_encode(&self.room_id, ROOM_ID_ENCODE_SET);
+        let transaction_id = transaction_id();
+        // Matrix send is a PUT keyed by transaction id; the server dedupes
+        // retries with the same id. POST without a transaction id is not a
+        // recognized send path.
         let url = format!(
-            "{}/_matrix/client/v3/rooms/{}/send/m.room.message",
+            "{}/_matrix/client/v3/rooms/{}/send/m.room.message/{}",
             self.homeserver_url.trim_end_matches('/'),
-            self.room_id
+            encoded_room_id,
+            transaction_id
         );
 
         let body = serde_json::json!({
@@ -122,7 +154,7 @@ impl MatrixNotifier {
         let headers = [("Authorization", format!("Bearer {}", self.access_token))];
         let header_refs: Vec<(&str, &str)> =
             headers.iter().map(|(k, v)| (*k, v.as_str())).collect();
-        let response = self.sender.post_json(&url, &header_refs, &body).await?;
+        let response = self.sender.put_json(&url, &header_refs, &body).await?;
 
         if !(200..300).contains(&response.status) {
             anyhow::bail!("Matrix API error: {}", response.body);
@@ -137,10 +169,11 @@ impl MatrixNotifier {
     ///
     /// Returns an error if the Matrix API request fails.
     pub async fn test(&self) -> Result<bool> {
+        let encoded_room_id = utf8_percent_encode(&self.room_id, ROOM_ID_ENCODE_SET);
         let url = format!(
             "{}/_matrix/client/v3/rooms/{}/state/m.room.name",
             self.homeserver_url.trim_end_matches('/'),
-            self.room_id
+            encoded_room_id
         );
 
         let headers = [("Authorization", format!("Bearer {}", self.access_token))];
@@ -200,6 +233,71 @@ fn escape_html(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::notify::HttpResponse;
+    use crate::notify::tests::{FakeSender, make_conflict};
+
+    fn ok_response() -> HttpResponse {
+        HttpResponse {
+            status: 200,
+            body: String::new(),
+        }
+    }
+
+    fn notifier_with(sender: Arc<dyn HttpSender>) -> MatrixNotifier {
+        MatrixNotifier::with_sender(
+            "https://matrix.example.com/".into(),
+            "syt_token".into(),
+            "!room:example.com".into(),
+            "m.notice".into(),
+            sender,
+        )
+    }
+
+    #[tokio::test]
+    async fn notify_new_conflicts_percent_encodes_room_id_in_path() {
+        let sender = Arc::new(FakeSender::new(vec![Ok(ok_response())]));
+        let notifier = notifier_with(sender.clone());
+        let conflict = make_conflict("/a.txt", "2-abc");
+
+        notifier
+            .notify_new_conflicts(&[&conflict], "/tmp/root")
+            .await
+            .expect("fake sender accepts the notification");
+
+        let urls = sender.urls();
+        assert_eq!(urls.len(), 1);
+        assert!(
+            urls[0].contains("/_matrix/client/v3/rooms/%21room%3Aexample.com/send/m.room.message/"),
+            "room id must be percent-encoded and the send must carry a transaction id: {}",
+            urls[0]
+        );
+        assert_eq!(
+            sender.methods(),
+            vec!["PUT".to_string()],
+            "Matrix sends must use PUT, not POST"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_probe_percent_encodes_room_id_in_path() {
+        let sender = Arc::new(FakeSender::new(vec![Ok(ok_response())]));
+        let notifier = notifier_with(sender.clone());
+
+        assert!(
+            notifier
+                .test()
+                .await
+                .expect("fake sender accepts the probe")
+        );
+
+        let urls = sender.urls();
+        assert_eq!(urls.len(), 1);
+        assert!(
+            urls[0].ends_with("/_matrix/client/v3/rooms/%21room%3Aexample.com/state/m.room.name"),
+            "room id must be percent-encoded in the state probe URL: {}",
+            urls[0]
+        );
+    }
 
     #[test]
     fn test_escape_html() {
