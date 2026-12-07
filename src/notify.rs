@@ -219,6 +219,8 @@ pub(crate) mod tests {
     pub struct FakeSender {
         calls: parking_lot::Mutex<Vec<String>>,
         methods: parking_lot::Mutex<Vec<String>>,
+        headers: parking_lot::Mutex<Vec<Vec<(String, String)>>>,
+        bodies: parking_lot::Mutex<Vec<serde_json::Value>>,
         results: parking_lot::Mutex<std::collections::VecDeque<anyhow::Result<HttpResponse>>>,
     }
 
@@ -228,6 +230,8 @@ pub(crate) mod tests {
             Self {
                 calls: parking_lot::Mutex::new(Vec::new()),
                 methods: parking_lot::Mutex::new(Vec::new()),
+                headers: parking_lot::Mutex::new(Vec::new()),
+                bodies: parking_lot::Mutex::new(Vec::new()),
                 results: parking_lot::Mutex::new(results.into()),
             }
         }
@@ -254,9 +258,34 @@ pub(crate) mod tests {
             self.methods.lock().clone()
         }
 
-        fn record_and_next(&self, method: &str, url: &str) -> anyhow::Result<HttpResponse> {
+        /// Snapshot of every recorded header set, in call order.
+        #[must_use]
+        pub fn headers(&self) -> Vec<Vec<(String, String)>> {
+            self.headers.lock().clone()
+        }
+
+        /// Snapshot of every recorded JSON body, in call order.
+        #[must_use]
+        pub fn bodies(&self) -> Vec<serde_json::Value> {
+            self.bodies.lock().clone()
+        }
+
+        fn record_and_next(
+            &self,
+            method: &str,
+            url: &str,
+            headers: &[(&str, &str)],
+            json: &serde_json::Value,
+        ) -> anyhow::Result<HttpResponse> {
             self.methods.lock().push(method.to_string());
             self.calls.lock().push(url.to_string());
+            self.headers.lock().push(
+                headers
+                    .iter()
+                    .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+                    .collect(),
+            );
+            self.bodies.lock().push(json.clone());
             self.results.lock().pop_front().unwrap_or_else(|| {
                 Ok(HttpResponse {
                     status: 200,
@@ -270,27 +299,29 @@ pub(crate) mod tests {
         fn post_json<'a>(
             &'a self,
             url: &'a str,
-            _headers: &'a [(&'a str, &'a str)],
-            _json: &'a serde_json::Value,
+            headers: &'a [(&'a str, &'a str)],
+            json: &'a serde_json::Value,
         ) -> Pin<Box<dyn Future<Output = Result<HttpResponse>> + Send + 'a>> {
-            Box::pin(async move { self.record_and_next("POST", url) })
+            Box::pin(async move { self.record_and_next("POST", url, headers, json) })
         }
 
         fn put_json<'a>(
             &'a self,
             url: &'a str,
-            _headers: &'a [(&'a str, &'a str)],
-            _json: &'a serde_json::Value,
+            headers: &'a [(&'a str, &'a str)],
+            json: &'a serde_json::Value,
         ) -> Pin<Box<dyn Future<Output = Result<HttpResponse>> + Send + 'a>> {
-            Box::pin(async move { self.record_and_next("PUT", url) })
+            Box::pin(async move { self.record_and_next("PUT", url, headers, json) })
         }
 
         fn get<'a>(
             &'a self,
             url: &'a str,
-            _headers: &'a [(&'a str, &'a str)],
+            headers: &'a [(&'a str, &'a str)],
         ) -> Pin<Box<dyn Future<Output = Result<HttpResponse>> + Send + 'a>> {
-            Box::pin(async move { self.record_and_next("GET", url) })
+            Box::pin(
+                async move { self.record_and_next("GET", url, headers, &serde_json::Value::Null) },
+            )
         }
     }
 

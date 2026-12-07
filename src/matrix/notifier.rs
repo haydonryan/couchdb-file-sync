@@ -23,6 +23,11 @@ const ROOM_ID_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
 /// transaction id, so every notification needs a distinct one.
 static TRANSACTION_COUNTER: AtomicU64 = AtomicU64::new(1);
 
+/// Labelled message used by the `notify-test` command. It is deliberately
+/// distinct from conflict/error notifications so a test send is unmistakable
+/// in the room.
+pub const NOTIFY_TEST_MESSAGE: &str = "🔔 couchdb-file-sync notify-test: this is a labelled test message; Matrix notifications are configured and reachable.";
+
 fn transaction_id() -> String {
     let sequence = TRANSACTION_COUNTER.fetch_add(1, Ordering::Relaxed);
     format!(
@@ -128,6 +133,16 @@ impl MatrixNotifier {
 
         self.send_message(&message).await?;
         Ok(())
+    }
+
+    /// Send a labelled test message through the same Matrix send path used for
+    /// real conflict and error notifications.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the Matrix API request fails.
+    pub async fn send_test_message(&self) -> Result<()> {
+        self.send_message(NOTIFY_TEST_MESSAGE).await
     }
 
     /// Send a message to a Matrix room
@@ -246,7 +261,7 @@ mod tests {
     fn notifier_with(sender: Arc<dyn HttpSender>) -> MatrixNotifier {
         MatrixNotifier::with_sender(
             "https://matrix.example.com/".into(),
-            "syt_token".into(),
+            "test-token".into(),
             "!room:example.com".into(),
             "m.notice".into(),
             sender,

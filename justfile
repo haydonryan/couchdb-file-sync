@@ -12,6 +12,7 @@ check:
     cargo clippy --workspace --all-targets --all-features -- -D warnings -W clippy::pedantic -W clippy::nursery
     cargo audit
     cargo deny check all
+    ./scripts/verify-no-matrix-literals.sh
 
 install:
     cargo install --path . --bin couchdb-file-sync --target-dir "${CARGO_TARGET_DIR:-target}"

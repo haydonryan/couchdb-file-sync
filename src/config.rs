@@ -678,13 +678,13 @@ mod tests {
     fn test_matrix_credentials() {
         let creds = MatrixCredentials {
             homeserver_url: "https://matrix.example.com".into(),
-            access_token: "syt_token".into(),
+            access_token: "test-token".into(),
             room_id: "!room:example.com".into(),
         };
         let yaml = serde_norway::to_string(&creds).unwrap();
         let deserialized: MatrixCredentials = serde_norway::from_str(&yaml).unwrap();
         assert_eq!(deserialized.homeserver_url, "https://matrix.example.com");
-        assert_eq!(deserialized.access_token, "syt_token");
+        assert_eq!(deserialized.access_token, "test-token");
         assert_eq!(deserialized.room_id, "!room:example.com");
     }
 
@@ -1064,7 +1064,7 @@ credentials:
         let yaml = r#"
 credentials:
   homeserver_url: "https://matrix.example.com"
-  access_token: "syt_token"
+  access_token: "test-token"
   room_id: "!room:example.com"
 message_type: "m.text"
 "#;
@@ -1072,7 +1072,7 @@ message_type: "m.text"
         assert!(config.credentials.is_some());
         let creds = config.credentials.unwrap();
         assert_eq!(creds.homeserver_url, "https://matrix.example.com");
-        assert_eq!(creds.access_token, "syt_token");
+        assert_eq!(creds.access_token, "test-token");
         assert_eq!(creds.room_id, "!room:example.com");
         assert_eq!(config.message_type, MatrixMessageType::Text);
     }
@@ -1082,7 +1082,7 @@ message_type: "m.text"
         let yaml = r#"
 credentials:
   homeserver_url: "https://matrix.example.com"
-  access_token: "syt_token"
+  access_token: "test-token"
   room_id: "!room:example.com"
 "#;
         let config: MatrixConfig = serde_norway::from_str(yaml).unwrap();

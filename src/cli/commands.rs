@@ -1,15 +1,16 @@
 use crate::cli::root_lock::{LOCK_WAIT_TIMEOUT, RootLock};
 use crate::config::{
-    AppConfig, ConflictStrategy, IgnoreConfig, SyncPath, default_user_config_file,
+    AppConfig, ConflictStrategy, IgnoreConfig, MatrixCredentials, MatrixMessageType, SyncPath,
+    default_user_config_file,
 };
 use crate::couchdb::{ChangeFeedEntry, ChangesFeed, CouchDb};
 use crate::local::{AsyncFileWatcher, LocalDb, SyncIdentityCheck, compute_file_hash};
-use crate::matrix::MatrixNotifier;
+use crate::matrix::{MatrixNotifier, NOTIFY_TEST_MESSAGE};
 use crate::models::{
     Change, ChangeType, Conflict, CouchRev, DatabaseName, ExpectedRemote, FileState, IgnoreMatcher,
     RemotePath, RemoteState, ResolutionStrategy, SyncDirPath, SyncIdentity,
 };
-use crate::notify::{ConflictNotifier, conflict_generation};
+use crate::notify::{ConflictNotifier, HttpSender, ReqwestSender, conflict_generation};
 use crate::sync::{SyncEngine, SyncReport, triage};
 use crate::telegram::TelegramNotifier;
 use anyhow::{Context, Result};
@@ -1064,6 +1065,117 @@ fn matrix_conflict_notifier(config: &AppConfig) -> Option<MatrixNotifier> {
             .as_str()
             .to_string(),
     ))
+}
+
+/// Credentials and rendered result for a `notify-test` send.
+struct NotifyTestOutcome {
+    matrix_url: String,
+    room_id: String,
+    message: String,
+}
+
+impl NotifyTestOutcome {
+    /// Render the success or failure document emitted by `notify-test --json`.
+    #[must_use]
+    fn to_json(&self, ok: bool, error: Option<&str>) -> serde_json::Value {
+        serde_json::json!({
+            "ok": ok,
+            "matrix_url": self.matrix_url,
+            "room_id": self.room_id,
+            "message": self.message,
+            "error": error,
+        })
+    }
+}
+
+/// Require complete Matrix credentials, failing closed with a clear message.
+///
+/// # Errors
+///
+/// Returns an error when `notifications.matrix.credentials` is absent or any
+/// of its fields is empty, so `notify-test` never sends with a partial config.
+fn require_matrix_credentials(config: &AppConfig) -> Result<&MatrixCredentials> {
+    let Some(credentials) = config.notifications.matrix.credentials.as_ref() else {
+        anyhow::bail!(
+            "Matrix notifications are not configured: set notifications.matrix.credentials with \
+             homeserver_url, access_token, and room_id (for example via \
+             ${{MATRIX_HOMESERVER_URL}}, ${{MATRIX_ACCESS_TOKEN}}, and ${{MATRIX_ROOM_ID}})"
+        );
+    };
+    if credentials.homeserver_url.trim().is_empty()
+        || credentials.access_token.trim().is_empty()
+        || credentials.room_id.trim().is_empty()
+    {
+        anyhow::bail!(
+            "Matrix notifications are incomplete: notifications.matrix.credentials requires \
+             non-empty homeserver_url, access_token, and room_id"
+        );
+    }
+    Ok(credentials)
+}
+
+/// Build the configured Matrix notifier for `notify-test` plus the result
+/// document. The test message is always sent as `m.notice` regardless of the
+/// configured conflict/error message type.
+///
+/// # Errors
+///
+/// Returns an error when Matrix credentials are absent or incomplete.
+fn matrix_notify_test_notifier(
+    config: &AppConfig,
+    sender: Arc<dyn HttpSender>,
+) -> Result<(MatrixNotifier, NotifyTestOutcome)> {
+    let credentials = require_matrix_credentials(config)?;
+    let outcome = NotifyTestOutcome {
+        matrix_url: credentials.homeserver_url.clone(),
+        room_id: credentials.room_id.clone(),
+        message: NOTIFY_TEST_MESSAGE.to_string(),
+    };
+    let notifier = MatrixNotifier::with_sender(
+        credentials.homeserver_url.clone(),
+        credentials.access_token.clone(),
+        credentials.room_id.clone(),
+        MatrixMessageType::Notice.as_str().to_string(),
+        sender,
+    );
+    Ok((notifier, outcome))
+}
+
+/// Send a labelled Matrix test notification to the configured room using the
+/// same send path as real conflict/error notifications.
+///
+/// # Errors
+///
+/// Returns an error when Matrix credentials are absent or incomplete, or when
+/// the Matrix API request fails.
+pub async fn notify_test(config: &AppConfig, json: bool) -> Result<()> {
+    let (notifier, outcome) = matrix_notify_test_notifier(config, Arc::new(ReqwestSender::new()))?;
+    match notifier.send_test_message().await {
+        Ok(()) => {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&outcome.to_json(true, None))?
+                );
+            } else {
+                println!("✓ notify-test succeeded");
+                println!("  Matrix URL: {}", outcome.matrix_url);
+                println!("  Room: {}", outcome.room_id);
+                println!("  Message: {}", outcome.message);
+            }
+            Ok(())
+        }
+        Err(error) => {
+            let error_text = format!("{error:#}");
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&outcome.to_json(false, Some(&error_text)))?
+                );
+            }
+            Err(error.context("notify-test failed"))
+        }
+    }
 }
 
 async fn notify_sync_error_matrix(
@@ -4384,8 +4496,8 @@ mod tests {
         });
         config.notifications.matrix.credentials = Some(MatrixCredentials {
             homeserver_url: "https://matrix.example.com".into(),
-            access_token: "tok".into(),
-            room_id: "room".into(),
+            access_token: "test-token".into(),
+            room_id: "!room:example.com".into(),
         });
         config
     }
@@ -4399,8 +4511,8 @@ mod tests {
     fn matrix_notifier(sender: Arc<dyn crate::notify::HttpSender>) -> MatrixNotifier {
         MatrixNotifier::with_sender(
             "https://matrix.example.com".into(),
-            "tok".into(),
-            "room".into(),
+            "test-token".into(),
+            "!room:example.com".into(),
             "m.notice".into(),
             sender,
         )
@@ -4412,6 +4524,128 @@ mod tests {
             status: 200,
             body: String::new(),
         }
+    }
+
+    // ── notify-test (Matrix credentials + fake transport) ─────────────────
+
+    /// A config with complete Matrix credentials and a non-notice message type,
+    /// proving `notify-test` still sends its labelled message as `m.notice`.
+    fn notify_test_config() -> AppConfig {
+        let mut config = AppConfig::default();
+        config.notifications.matrix.credentials = Some(MatrixCredentials {
+            homeserver_url: "https://matrix.example.com".into(),
+            access_token: "test-token".into(),
+            room_id: "!room:example.com".into(),
+        });
+        config.notifications.matrix.message_type = MatrixMessageType::Text;
+        config
+    }
+
+    #[tokio::test]
+    async fn notify_test_sends_notice_with_bearer_auth_on_send_path() {
+        let config = notify_test_config();
+        let sender = Arc::new(FakeSender::new(vec![Ok(ok_response())]));
+        let (notifier, outcome) = matrix_notify_test_notifier(&config, sender.clone())
+            .expect("complete Matrix credentials must build the test notifier");
+        assert_eq!(outcome.matrix_url, "https://matrix.example.com");
+        assert_eq!(outcome.message, NOTIFY_TEST_MESSAGE);
+
+        notifier
+            .send_test_message()
+            .await
+            .expect("fake sender accepts the test send");
+
+        let urls = sender.urls();
+        assert_eq!(urls.len(), 1);
+        assert!(
+            urls[0].contains("/_matrix/client/v3/rooms/%21room%3Aexample.com/send/m.room.message/"),
+            "room id must be percent-encoded in the send path: {}",
+            urls[0]
+        );
+        assert_eq!(
+            sender.methods(),
+            vec!["PUT".to_string()],
+            "notify-test must use the same PUT send path as real notifications"
+        );
+
+        let headers = sender.headers();
+        assert_eq!(
+            headers,
+            vec![vec![(
+                "Authorization".to_string(),
+                "Bearer test-token".to_string()
+            )]],
+            "the configured access token must be sent as a Bearer header"
+        );
+
+        let bodies = sender.bodies();
+        assert_eq!(bodies.len(), 1);
+        assert_eq!(
+            bodies[0]["msgtype"].as_str(),
+            Some("m.notice"),
+            "the test message must be an m.notice even when the configured message type differs"
+        );
+        assert_eq!(
+            bodies[0]["body"].as_str(),
+            Some(NOTIFY_TEST_MESSAGE),
+            "the plain body must carry the labelled test message"
+        );
+        assert_eq!(
+            bodies[0]["formatted_body"].as_str(),
+            Some(NOTIFY_TEST_MESSAGE)
+        );
+    }
+
+    #[test]
+    fn notify_test_fails_closed_without_matrix_credentials() {
+        let config = AppConfig::default();
+        let sender = Arc::new(FakeSender::new(vec![]));
+        let Err(error) = matrix_notify_test_notifier(&config, sender) else {
+            panic!("notify-test must fail closed when credentials are absent");
+        };
+        let message = format!("{error:#}");
+        assert!(message.contains("not configured"), "got: {message}");
+        assert!(
+            message.contains("MATRIX_HOMESERVER_URL"),
+            "the error must name the env wiring: {message}"
+        );
+    }
+
+    #[test]
+    fn notify_test_fails_closed_on_incomplete_credentials() {
+        let mut config = notify_test_config();
+        config.notifications.matrix.credentials = Some(MatrixCredentials {
+            homeserver_url: "https://matrix.example.com".into(),
+            access_token: String::new(),
+            room_id: "!room:example.com".into(),
+        });
+        let sender = Arc::new(FakeSender::new(vec![]));
+        let Err(error) = matrix_notify_test_notifier(&config, sender) else {
+            panic!("notify-test must fail closed on incomplete credentials");
+        };
+        let message = format!("{error:#}");
+        assert!(message.contains("incomplete"), "got: {message}");
+    }
+
+    #[test]
+    fn notify_test_json_reports_ok_matrix_url_and_message() {
+        let outcome = NotifyTestOutcome {
+            matrix_url: "https://matrix.example.com".into(),
+            room_id: "!room:example.com".into(),
+            message: NOTIFY_TEST_MESSAGE.into(),
+        };
+        let success = outcome.to_json(true, None);
+        assert_eq!(success["ok"].as_bool(), Some(true));
+        assert_eq!(
+            success["matrix_url"].as_str(),
+            Some("https://matrix.example.com")
+        );
+        assert_eq!(success["message"].as_str(), Some(NOTIFY_TEST_MESSAGE));
+        assert!(success["error"].is_null());
+
+        let failure = outcome.to_json(false, Some("Matrix API error"));
+        assert_eq!(failure["ok"].as_bool(), Some(false));
+        assert_eq!(failure["error"].as_str(), Some("Matrix API error"));
     }
 
     /// Store `conflict` in a fresh per-root DB and return its path.

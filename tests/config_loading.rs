@@ -137,6 +137,33 @@ fn missing_default_config_permits_defaults() {
 }
 
 #[test]
+fn notify_test_without_matrix_credentials_exits_nonzero() {
+    // `notify-test` must fail closed before any send when Matrix credentials
+    // are absent, with a clear configuration error.
+    let dir = scratch_dir();
+    let cfg = dir.path().join("no-matrix.yaml");
+    std::fs::write(&cfg, "notifications:\n  notify_on_conflict: false\n")
+        .expect("write config without Matrix credentials");
+    let out = Command::new(binary())
+        .current_dir(dir.path())
+        .args(["--config", cfg.to_str().unwrap(), "notify-test", "--json"])
+        .output()
+        .expect("spawn couchdb-file-sync binary");
+    assert!(
+        !out.status.success(),
+        "notify-test without credentials must exit nonzero; status={:?} stdout={} stderr={}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.to_lowercase().contains("not configured"),
+        "error must explain the missing Matrix configuration; stderr: {stderr}"
+    );
+}
+
+#[test]
 fn shipped_template_loads() {
     // A copy of the exact shipped template named config.yaml must load without
     // a config error; `init` needs no CouchDB so it exercises dispatch. The
@@ -151,7 +178,7 @@ fn shipped_template_loads() {
         .env("TELEGRAM_BOT_TOKEN", "123:abc")
         .env("TELEGRAM_CHAT_ID", "-456")
         .env("MATRIX_HOMESERVER_URL", "https://matrix.example.com")
-        .env("MATRIX_ACCESS_TOKEN", "syt_token")
+        .env("MATRIX_ACCESS_TOKEN", "test-token")
         .env("MATRIX_ROOM_ID", "!room:example.com")
         .args([
             "--config",

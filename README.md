@@ -245,6 +245,14 @@ notifications:
     credentials:
       bot_token: "${TELEGRAM_BOT_TOKEN}"
       chat_id: "${TELEGRAM_CHAT_ID}"
+  # Matrix credentials are supplied only through environment variables expanded
+  # by ${VAR} syntax. Export MATRIX_HOMESERVER_URL, MATRIX_ACCESS_TOKEN, and
+  # MATRIX_ROOM_ID before loading this config; never put real values here.
+  # matrix:
+  #   credentials:
+  #     homeserver_url: "${MATRIX_HOMESERVER_URL}"
+  #     access_token: "${MATRIX_ACCESS_TOKEN}"
+  #     room_id: "${MATRIX_ROOM_ID}"
   notify_on_conflict: true
   notify_on_sync_error: true
 
@@ -426,6 +434,43 @@ Show sync status.
 couchdb-file-sync status
 couchdb-file-sync status --json
 ```
+
+### `couchdb-file-sync notify-test [--json]`
+
+Send a labelled Matrix test notification (`m.notice`) to the room configured in
+`notifications.matrix.credentials`. It uses the same Matrix PUT send path as
+real conflict and error notifications, so a successful test proves the
+configured homeserver, token, and room work end to end.
+
+Credentials come only from environment variables expanded through `${VAR}` in
+the config. Export them before running the command:
+
+```bash
+export MATRIX_HOMESERVER_URL="https://matrix.example.com"
+export MATRIX_ACCESS_TOKEN="<access-token>"
+export MATRIX_ROOM_ID="!room:example.com"
+couchdb-file-sync notify-test --json
+```
+
+The config contains only placeholders:
+
+```yaml
+notifications:
+  matrix:
+    credentials:
+      homeserver_url: "${MATRIX_HOMESERVER_URL}"
+      access_token: "${MATRIX_ACCESS_TOKEN}"
+      room_id: "${MATRIX_ROOM_ID}"
+```
+
+`--json` emits one document with `ok`, `matrix_url`, `room_id`, `message`, and
+`error` (`null` on success). The command fails closed with a clear error before
+sending when `notifications.matrix.credentials` is absent or incomplete.
+
+No real homeserver, username, password, token, or room literal is allowed in
+source, tests, docs, or the example config. `./scripts/verify-no-matrix-literals.sh`
+enforces this check; generic `example.com` values and `${MATRIX_*}` placeholders
+are the only accepted forms.
 
 ### Machine-readable output
 

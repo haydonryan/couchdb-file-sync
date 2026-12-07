@@ -53,6 +53,7 @@ enum Commands {
     Status(StatusCommand),
     Install(InstallCommand),
     Uninstall(UninstallCommand),
+    NotifyTest(NotifyTestCommand),
 }
 
 #[derive(FromArgs, Debug)]
@@ -165,6 +166,15 @@ struct InstallCommand {}
 /// remove the user-level systemd service and installed binary
 struct UninstallCommand {}
 
+#[derive(FromArgs, Debug)]
+#[argy(subcommand, name = "notify-test")]
+/// send a labelled Matrix test notification to the configured room
+struct NotifyTestCommand {
+    /// output as JSON
+    #[argy(switch)]
+    json: bool,
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     run().await
@@ -266,6 +276,9 @@ async fn dispatch_command(command: Commands, config: AppConfig) -> Result<()> {
         }
         Commands::Uninstall(_) => {
             cli::uninstall_user_service()?;
+        }
+        Commands::NotifyTest(cmd) => {
+            cli::notify_test(&config, cmd.json).await?;
         }
     }
     Ok(())
@@ -1378,6 +1391,20 @@ mod tests {
     fn cli_parses_uninstall() {
         let cli = Cli::from_args(&["couchdb-file-sync"], &["uninstall"]).unwrap();
         assert!(matches!(cli.command, Commands::Uninstall(_)));
+    }
+
+    // --- NotifyTest subcommand ---
+
+    #[test]
+    fn cli_parses_notify_test_no_args() {
+        let cli = Cli::from_args(&["couchdb-file-sync"], &["notify-test"]).unwrap();
+        assert!(matches!(&cli.command, Commands::NotifyTest(cmd) if !cmd.json));
+    }
+
+    #[test]
+    fn cli_parses_notify_test_with_json() {
+        let cli = Cli::from_args(&["couchdb-file-sync"], &["notify-test", "--json"]).unwrap();
+        assert!(matches!(&cli.command, Commands::NotifyTest(cmd) if cmd.json));
     }
 
     // --- Global args ---

@@ -93,12 +93,20 @@ notifications:
   #     bot_token: "${TELEGRAM_BOT_TOKEN}"  # From @BotFather
   #     chat_id: "${TELEGRAM_CHAT_ID}"      # Your chat ID
   matrix:
-    # Include only if you have Matrix notification credentials
+    # Include only if you have Matrix notification credentials. Credentials
+    # come only from environment variables expanded through ${VAR} syntax; do
+    # not put a real homeserver URL, access token, or room id in this file.
+    # Required variables:
+    #   MATRIX_HOMESERVER_URL  homeserver URL (generic example: https://matrix.example.com)
+    #   MATRIX_ACCESS_TOKEN    access token for the Matrix user
+    #   MATRIX_ROOM_ID         room id to send notifications to
     # credentials:
     #   homeserver_url: "${MATRIX_HOMESERVER_URL}"  # e.g. https://matrix.example.com
     #   access_token: "${MATRIX_ACCESS_TOKEN}"      # Matrix access token
     #   room_id: "${MATRIX_ROOM_ID}"                # Room ID to send notifications to
     message_type: m.notice  # m.notice, m.text, or m.emote
+    # After exporting the variables and uncommenting credentials, verify the
+    # live path with: couchdb-file-sync notify-test --json
   notify_on_conflict: true
   notify_on_sync_error: true
 
