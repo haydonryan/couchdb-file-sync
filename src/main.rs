@@ -327,7 +327,12 @@ async fn dispatch_command(command: Commands, config: AppConfig) -> Result<()> {
             cli::uninstall_user_service()?;
         }
         Commands::NotifyTest(cmd) => {
-            cli::notify_test(&config, cmd.json).await?;
+            let format = if cmd.json {
+                OutputFormat::Json
+            } else {
+                OutputFormat::Human
+            };
+            cli::notify_test(&config, format).await?;
         }
     }
     Ok(())

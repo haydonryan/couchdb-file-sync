@@ -1135,12 +1135,18 @@ struct NotifyTestOutcome {
     message: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NotifyTestStatus {
+    Ok,
+    Failed,
+}
+
 impl NotifyTestOutcome {
     /// Render the success or failure document emitted by `notify-test --json`.
     #[must_use]
-    fn to_json(&self, ok: bool, error: Option<&str>) -> serde_json::Value {
+    fn to_json(&self, status: NotifyTestStatus, error: Option<&str>) -> serde_json::Value {
         serde_json::json!({
-            "ok": ok,
+            "ok": matches!(status, NotifyTestStatus::Ok),
             "matrix_url": self.matrix_url,
             "room_id": self.room_id,
             "message": self.message,
@@ -1209,14 +1215,14 @@ fn matrix_notify_test_notifier(
 ///
 /// Returns an error when Matrix credentials are absent or incomplete, or when
 /// the Matrix API request fails.
-pub async fn notify_test(config: &AppConfig, json: bool) -> Result<()> {
+pub async fn notify_test(config: &AppConfig, format: OutputFormat) -> Result<()> {
     let (notifier, outcome) = matrix_notify_test_notifier(config, Arc::new(ReqwestSender::new()))?;
     match notifier.send_test_message().await {
         Ok(()) => {
-            if json {
+            if format == OutputFormat::Json {
                 println!(
                     "{}",
-                    serde_json::to_string_pretty(&outcome.to_json(true, None))?
+                    serde_json::to_string_pretty(&outcome.to_json(NotifyTestStatus::Ok, None))?
                 );
             } else {
                 println!("✓ notify-test succeeded");
@@ -1228,10 +1234,12 @@ pub async fn notify_test(config: &AppConfig, json: bool) -> Result<()> {
         }
         Err(error) => {
             let error_text = format!("{error:#}");
-            if json {
+            if format == OutputFormat::Json {
                 println!(
                     "{}",
-                    serde_json::to_string_pretty(&outcome.to_json(false, Some(&error_text)))?
+                    serde_json::to_string_pretty(
+                        &outcome.to_json(NotifyTestStatus::Failed, Some(&error_text))
+                    )?
                 );
             }
             Err(error.context("notify-test failed"))
@@ -4699,8 +4707,13 @@ mod tests {
     fn notify_test_fails_closed_without_matrix_credentials() {
         let config = AppConfig::default();
         let sender = Arc::new(FakeSender::new(vec![]));
-        let Err(error) = matrix_notify_test_notifier(&config, sender) else {
-            panic!("notify-test must fail closed when credentials are absent");
+        let result = matrix_notify_test_notifier(&config, sender);
+        assert!(
+            result.is_err(),
+            "notify-test must fail closed when credentials are absent"
+        );
+        let Err(error) = result else {
+            return;
         };
         let message = format!("{error:#}");
         assert!(message.contains("not configured"), "got: {message}");
@@ -4719,8 +4732,13 @@ mod tests {
             room_id: "!room:example.com".into(),
         });
         let sender = Arc::new(FakeSender::new(vec![]));
-        let Err(error) = matrix_notify_test_notifier(&config, sender) else {
-            panic!("notify-test must fail closed on incomplete credentials");
+        let result = matrix_notify_test_notifier(&config, sender);
+        assert!(
+            result.is_err(),
+            "notify-test must fail closed on incomplete credentials"
+        );
+        let Err(error) = result else {
+            return;
         };
         let message = format!("{error:#}");
         assert!(message.contains("incomplete"), "got: {message}");
@@ -4733,7 +4751,7 @@ mod tests {
             room_id: "!room:example.com".into(),
             message: NOTIFY_TEST_MESSAGE.into(),
         };
-        let success = outcome.to_json(true, None);
+        let success = outcome.to_json(NotifyTestStatus::Ok, None);
         assert_eq!(success["ok"].as_bool(), Some(true));
         assert_eq!(
             success["matrix_url"].as_str(),
@@ -4742,7 +4760,7 @@ mod tests {
         assert_eq!(success["message"].as_str(), Some(NOTIFY_TEST_MESSAGE));
         assert!(success["error"].is_null());
 
-        let failure = outcome.to_json(false, Some("Matrix API error"));
+        let failure = outcome.to_json(NotifyTestStatus::Failed, Some("Matrix API error"));
         assert_eq!(failure["ok"].as_bool(), Some(false));
         assert_eq!(failure["error"].as_str(), Some("Matrix API error"));
     }
