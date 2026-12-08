@@ -28,6 +28,10 @@ const RELEASE_TIMEOUT: Duration = Duration::from_secs(15);
 /// Spawn a poll-mode daemon on `root` and return it plus a channel feeding its
 /// stdout lines. Poll mode is used so the daemon acquires and holds the root
 /// lock for its lifetime without needing a live `CouchDB` to stay alive.
+#[allow(
+    clippy::expect_used,
+    reason = "test helper must abort if spawning the daemon fails"
+)]
 fn spawn_daemon(root: &Path) -> (Child, Receiver<String>) {
     let mut child = Command::new(binary())
         .args([

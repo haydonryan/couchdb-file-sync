@@ -4,6 +4,45 @@ use std::collections::HashSet;
 use std::path::Path;
 use tracing::{debug, warn};
 
+/// Whether an ignore path refers to a file or a directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathKind {
+    /// A regular file.
+    File,
+    /// A directory (or a directory ancestor prefix).
+    Directory,
+}
+
+impl PathKind {
+    /// Classify a filesystem path by whether it is currently a directory.
+    #[must_use]
+    pub fn of(path: &Path) -> Self {
+        if path.is_dir() {
+            Self::Directory
+        } else {
+            Self::File
+        }
+    }
+}
+
+/// How malformed ignore patterns are handled during parsing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ParseMode {
+    /// Warn and skip malformed lines.
+    Lenient,
+    /// Abort with an error on the first malformed line.
+    Strict,
+}
+
+/// Whether a compiled pattern excludes matching paths or re-includes them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PatternPolarity {
+    /// A regular rule that excludes matching paths.
+    Exclude,
+    /// A negation (`!`) rule that re-includes matching paths.
+    Include,
+}
+
 /// A single compiled ignore entry.
 ///
 /// Each entry is compiled into either a *pathname* glob (patterns containing a
@@ -31,11 +70,15 @@ impl IgnoreEntry {
     /// Whether this entry matches `path` (root-relative) as a file or
     /// directory. A pattern that excludes an ancestor directory excludes
     /// everything beneath it, so every ancestor prefix is checked too.
-    fn matches(&self, path: &str, is_dir: bool) -> bool {
+    fn matches(&self, path: &str, kind: PathKind) -> bool {
         let comps: Vec<&str> = path.split('/').filter(|c| !c.is_empty()).collect();
         for i in 0..comps.len() {
             let prefix = comps[..=i].join("/");
-            let prefix_is_dir = i < comps.len() - 1 || is_dir;
+            let prefix_is_dir = if i < comps.len() - 1 {
+                PathKind::Directory
+            } else {
+                kind
+            };
             if self.matches_prefix(&prefix, prefix_is_dir) {
                 return true;
             }
@@ -44,7 +87,7 @@ impl IgnoreEntry {
     }
 
     /// Whether this entry matches a single root-relative path prefix.
-    fn matches_prefix(&self, prefix: &str, is_dir: bool) -> bool {
+    fn matches_prefix(&self, prefix: &str, kind: PathKind) -> bool {
         if let Some(basename) = &self.basename {
             let last = prefix.rsplit('/').next().unwrap_or(prefix);
             if !basename.is_match(last) {
@@ -54,7 +97,7 @@ impl IgnoreEntry {
             if self.anchored && prefix.contains('/') {
                 return false;
             }
-            if self.dir_only && !is_dir {
+            if self.dir_only && kind != PathKind::Directory {
                 return false;
             }
             true
@@ -62,7 +105,7 @@ impl IgnoreEntry {
             if !pathname.is_match(prefix) {
                 return false;
             }
-            if self.dir_only && !is_dir {
+            if self.dir_only && kind != PathKind::Directory {
                 return false;
             }
             true
@@ -98,7 +141,7 @@ impl IgnoreMatcher {
     #[must_use]
     pub fn from_content(content: &str) -> Self {
         Self {
-            patterns: Self::parse_patterns(content, false).unwrap_or_default(),
+            patterns: Self::parse_patterns(content, ParseMode::Lenient).unwrap_or_default(),
         }
     }
 
@@ -109,7 +152,7 @@ impl IgnoreMatcher {
     /// Returns an error on the first malformed pattern; the matcher is left
     /// unchanged on failure.
     pub fn extend_from_content_result(&mut self, content: &str) -> anyhow::Result<()> {
-        let entries = Self::parse_patterns(content, true)?;
+        let entries = Self::parse_patterns(content, ParseMode::Strict)?;
         self.patterns.extend(entries);
         Ok(())
     }
@@ -150,7 +193,7 @@ impl IgnoreMatcher {
     /// ignore file is missing, unreadable, or malformed.
     pub fn from_config(root: &Path, config: &IgnoreConfig) -> anyhow::Result<Self> {
         let mut matcher = Self {
-            patterns: Self::parse_patterns(&config.patterns.join("\n"), true)?,
+            patterns: Self::parse_patterns(&config.patterns.join("\n"), ParseMode::Strict)?,
         };
 
         let mut seen = HashSet::new();
@@ -173,10 +216,11 @@ impl IgnoreMatcher {
 
     /// Parse gitignore-style pattern lines into compiled entries.
     ///
-    /// When `strict` is false a malformed line is warned and skipped (legacy
-    /// behavior); when `strict` is true the first malformed line aborts the
-    /// parse with an error so operator-configured rules fail closed.
-    fn parse_patterns(content: &str, strict: bool) -> anyhow::Result<Vec<IgnoreEntry>> {
+    /// When `mode` is [`ParseMode::Lenient`] a malformed line is warned and
+    /// skipped (legacy behavior); when it is [`ParseMode::Strict`] the first
+    /// malformed line aborts the parse with an error so operator-configured
+    /// rules fail closed.
+    fn parse_patterns(content: &str, mode: ParseMode) -> anyhow::Result<Vec<IgnoreEntry>> {
         let mut patterns = Vec::new();
 
         for raw in content.lines() {
@@ -207,10 +251,15 @@ impl IgnoreMatcher {
             }
 
             // Convert gitignore pattern to a compiled entry
-            let entry = match Self::compile_pattern(pattern_str, is_negation) {
+            let polarity = if is_negation {
+                PatternPolarity::Include
+            } else {
+                PatternPolarity::Exclude
+            };
+            let entry = match Self::compile_pattern(pattern_str, polarity) {
                 Ok(entry) => entry,
                 Err(e) => {
-                    if strict {
+                    if mode == ParseMode::Strict {
                         return Err(anyhow::anyhow!(
                             "invalid ignore pattern '{pattern_str}': {e}"
                         ));
@@ -228,7 +277,7 @@ impl IgnoreMatcher {
     }
 
     /// Compile a gitignore-style pattern into a matcher entry.
-    fn compile_pattern(pattern: &str, is_negation: bool) -> anyhow::Result<IgnoreEntry> {
+    fn compile_pattern(pattern: &str, polarity: PatternPolarity) -> anyhow::Result<IgnoreEntry> {
         let mut pat = pattern;
         let mut dir_only = false;
         let mut anchored = false;
@@ -255,7 +304,7 @@ impl IgnoreMatcher {
             Ok(IgnoreEntry {
                 pathname: Some(matcher.compile_matcher()),
                 basename: None,
-                is_negation,
+                is_negation: polarity == PatternPolarity::Include,
                 dir_only,
                 anchored,
             })
@@ -263,7 +312,7 @@ impl IgnoreMatcher {
             Ok(IgnoreEntry {
                 pathname: None,
                 basename: Some(matcher.compile_matcher()),
-                is_negation,
+                is_negation: polarity == PatternPolarity::Include,
                 dir_only,
                 anchored,
             })
@@ -275,7 +324,7 @@ impl IgnoreMatcher {
     /// excludes the whole subtree beneath it (matching git's rule that a file
     /// inside an excluded directory cannot be re-included).
     #[must_use]
-    pub fn is_ignored(&self, path: &str, is_dir: bool) -> bool {
+    pub fn is_ignored(&self, path: &str, kind: PathKind) -> bool {
         let comps: Vec<&str> = path.split('/').filter(|c| !c.is_empty()).collect();
         if comps.is_empty() {
             return false;
@@ -284,7 +333,11 @@ impl IgnoreMatcher {
         let mut excluded = false;
         for i in 0..comps.len() {
             let prefix = comps[..=i].join("/");
-            let prefix_is_dir = i < comps.len() - 1 || is_dir;
+            let prefix_is_dir = if i < comps.len() - 1 {
+                PathKind::Directory
+            } else {
+                kind
+            };
 
             // Apply every pattern in order; the last match wins, so a negation
             // can re-include a path an earlier pattern excluded.
@@ -295,7 +348,7 @@ impl IgnoreMatcher {
             }
 
             // An excluded directory hides everything below it.
-            if prefix_is_dir && i < comps.len() - 1 && excluded {
+            if prefix_is_dir == PathKind::Directory && i < comps.len() - 1 && excluded {
                 return true;
             }
         }
@@ -305,10 +358,8 @@ impl IgnoreMatcher {
 
     /// Returns true if any pattern (positive or negation) matches the path or
     /// an ancestor directory of it.
-    fn has_matching_pattern(&self, path: &str, is_dir: bool) -> bool {
-        self.patterns
-            .iter()
-            .any(|entry| entry.matches(path, is_dir))
+    fn has_matching_pattern(&self, path: &str, kind: PathKind) -> bool {
+        self.patterns.iter().any(|entry| entry.matches(path, kind))
     }
 
     /// Check if a file should be ignored
@@ -333,13 +384,14 @@ impl IgnoreMatcher {
             )
         });
 
-        let pattern_ignored = self.is_ignored(&path_str, path.is_dir());
+        let kind = PathKind::of(path);
+        let pattern_ignored = self.is_ignored(&path_str, kind);
 
         if dotfile {
             // An explicit pattern takes precedence over the default dotfile
             // rule, so a negation (e.g. `!.env`) can re-include a dotfile.
             // When no pattern matches the dotfile, keep the default ignore.
-            if !self.has_matching_pattern(&path_str, path.is_dir()) {
+            if !self.has_matching_pattern(&path_str, kind) {
                 return true;
             }
         }
@@ -361,30 +413,30 @@ mod tests {
     #[test]
     fn test_ignore_wildcard() {
         let matcher = IgnoreMatcher::from_content("*.log");
-        assert!(matcher.is_ignored("debug.log", false));
-        assert!(matcher.is_ignored("error.log", false));
-        assert!(!matcher.is_ignored("app.txt", false));
+        assert!(matcher.is_ignored("debug.log", PathKind::File));
+        assert!(matcher.is_ignored("error.log", PathKind::File));
+        assert!(!matcher.is_ignored("app.txt", PathKind::File));
     }
 
     #[test]
     fn test_ignore_directory() {
         let matcher = IgnoreMatcher::from_content("build/");
-        assert!(matcher.is_ignored("build/output.bin", false));
-        assert!(matcher.is_ignored("build/", true));
+        assert!(matcher.is_ignored("build/output.bin", PathKind::File));
+        assert!(matcher.is_ignored("build/", PathKind::Directory));
     }
 
     #[test]
     fn test_negation() {
         let matcher = IgnoreMatcher::from_content("*.log\n!important.log");
-        assert!(matcher.is_ignored("debug.log", false));
-        assert!(!matcher.is_ignored("important.log", false));
+        assert!(matcher.is_ignored("debug.log", PathKind::File));
+        assert!(!matcher.is_ignored("important.log", PathKind::File));
     }
 
     #[test]
     fn test_comments_and_empty_lines() {
         let matcher = IgnoreMatcher::from_content("# This is a comment\n\n*.tmp");
-        assert!(matcher.is_ignored("file.tmp", false));
-        assert!(!matcher.is_ignored("# This is a comment", false));
+        assert!(matcher.is_ignored("file.tmp", PathKind::File));
+        assert!(!matcher.is_ignored("# This is a comment", PathKind::File));
     }
 
     #[test]
@@ -459,7 +511,14 @@ mod tests {
         for (i, (pattern, path, is_dir, expected)) in cases.iter().enumerate() {
             let matcher = IgnoreMatcher::from_content(pattern);
             assert_eq!(
-                matcher.is_ignored(path, *is_dir),
+                matcher.is_ignored(
+                    path,
+                    if *is_dir {
+                        PathKind::Directory
+                    } else {
+                        PathKind::File
+                    },
+                ),
                 *expected,
                 "case {i}: pattern {pattern:?} vs {path:?} (dir={is_dir})"
             );
@@ -470,31 +529,31 @@ mod tests {
     fn test_ordered_negation_and_ancestor_exclusion() {
         // A negation after a positive re-includes the path.
         let matcher = IgnoreMatcher::from_content("*.log\n!important.log");
-        assert!(!matcher.is_ignored("important.log", false));
-        assert!(matcher.is_ignored("debug.log", false));
+        assert!(!matcher.is_ignored("important.log", PathKind::File));
+        assert!(matcher.is_ignored("debug.log", PathKind::File));
         // Order matters: a positive after a negation wins.
         let matcher = IgnoreMatcher::from_content("!important.log\n*.log");
-        assert!(matcher.is_ignored("important.log", false));
+        assert!(matcher.is_ignored("important.log", PathKind::File));
         // A file inside an excluded directory cannot be re-included.
         let matcher = IgnoreMatcher::from_content("cache/\n!cache/keep.txt");
-        assert!(matcher.is_ignored("cache/keep.txt", false));
+        assert!(matcher.is_ignored("cache/keep.txt", PathKind::File));
         // Re-including the directory itself allows its contents again.
         let matcher = IgnoreMatcher::from_content("cache/\n!cache/");
-        assert!(!matcher.is_ignored("cache/keep.txt", false));
+        assert!(!matcher.is_ignored("cache/keep.txt", PathKind::File));
     }
 
     #[test]
     fn test_escaped_literals() {
         // \# at line start is a literal #, not a comment.
         let matcher = IgnoreMatcher::from_content("\\#secret");
-        assert!(matcher.is_ignored("#secret", false));
-        assert!(!matcher.is_ignored("other", false));
+        assert!(matcher.is_ignored("#secret", PathKind::File));
+        assert!(!matcher.is_ignored("other", PathKind::File));
         // \! at line start is a literal !, not a negation.
         let matcher = IgnoreMatcher::from_content("\\!bang");
-        assert!(matcher.is_ignored("!bang", false));
+        assert!(matcher.is_ignored("!bang", PathKind::File));
         // \* inside a pattern is a literal asterisk.
         let matcher = IgnoreMatcher::from_content("\\*foo");
-        assert!(matcher.is_ignored("*foo", false));
-        assert!(!matcher.is_ignored("xfoo", false));
+        assert!(matcher.is_ignored("*foo", PathKind::File));
+        assert!(!matcher.is_ignored("xfoo", PathKind::File));
     }
 }

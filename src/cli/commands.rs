@@ -11,6 +11,7 @@ use crate::models::{
     RemotePath, RemoteState, ResolutionStrategy, SyncDirPath, SyncIdentity,
 };
 use crate::notify::{ConflictNotifier, HttpSender, ReqwestSender, conflict_generation};
+use crate::sync::engine::Parallelism;
 use crate::sync::{SyncEngine, SyncReport, triage};
 use crate::telegram::TelegramNotifier;
 use anyhow::{Context, Result};
@@ -34,6 +35,51 @@ use tracing::{error, info, warn};
 const EMBEDDED_CONFIG_TEMPLATE: &str = include_str!("../../couchdb-file-sync.yaml.example");
 const SYSTEMD_UNIT_NAME: &str = "couchdb-file-sync.service";
 
+/// Whether the path passed to [`init`] is already listed in the config.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathConfigured {
+    /// The path is present under `paths` in the config.
+    Configured,
+    /// The path came from the CLI but is not configured.
+    Unconfigured,
+}
+
+/// Whether validating a sync mapping may persist a conservative bind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PersistBind {
+    /// Write the conservative bind into the state DB.
+    Persist,
+    /// Validate against a read-only/ephemeral baseline without writing.
+    ReadOnly,
+}
+
+/// Whether a sync run applies changes or only walks the pipeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncMode {
+    /// Walk triage/upload/download/conflict detection without writing.
+    DryRun,
+    /// Apply changes to `CouchDB`, the filesystem, and the state DB.
+    Apply,
+}
+
+/// The daemon's operating mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiveMode {
+    /// Watch the local filesystem and remote feed live.
+    Live,
+    /// Poll every configured interval.
+    Poll,
+}
+
+/// Rendering format for conflict/status listings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutputFormat {
+    /// Machine-readable JSON.
+    Json,
+    /// Human-readable text.
+    Human,
+}
+
 /// Initialize a new sync directory.
 ///
 /// # Errors
@@ -44,7 +90,7 @@ pub fn init(
     path: &Path,
     _db_url: Option<String>,
     _db_name: Option<String>,
-    path_configured: bool,
+    path_configured: PathConfigured,
 ) -> Result<()> {
     info!(
         "Initializing CouchDB File Sync directory: {}",
@@ -117,7 +163,7 @@ target/
     println!("  Ignore file: {}", sync_ignore.display());
     println!();
     println!("Next steps:");
-    if path_configured {
+    if path_configured == PathConfigured::Configured {
         println!("  1. Run: couchdb-file-sync sync {}", path.display());
     } else {
         println!("  1. Add this path to your config file (couchdb-file-sync.yaml) under `paths`");
@@ -511,18 +557,17 @@ async fn sync_identity_for(
 ///
 /// A database with no recorded identity (fresh or legacy) is conservatively
 /// bound to the current mapping and its state kept; a mapping change errors
-/// out, requiring an explicit reset/rebuild. When `persist_bind` is false
+/// out, requiring an explicit reset/rebuild. With `PersistBind::ReadOnly`
 /// (dry-run, against a read-only/ephemeral baseline) the conservative bind is
 /// NOT written to state, honoring the no-write contract.
 fn validate_sync_mapping(
     local_db: &LocalDb,
     identity: &SyncIdentity,
-    persist_bind: bool,
+    persist_bind: PersistBind,
 ) -> Result<()> {
-    let check = if persist_bind {
-        local_db.validate_sync_identity(identity)?
-    } else {
-        local_db.validate_sync_identity_read_only(identity)?
+    let check = match persist_bind {
+        PersistBind::Persist => local_db.validate_sync_identity(identity)?,
+        PersistBind::ReadOnly => local_db.validate_sync_identity_read_only(identity)?,
     };
     match check {
         SyncIdentityCheck::Matched => {}
@@ -590,7 +635,7 @@ pub fn validate_unique_mappings(paths: &[SyncPath]) -> Result<()> {
 
 /// Run a one-time sync.
 ///
-/// When `dry_run` is true the full sync pipeline (triage, upload/download/
+/// With [`SyncMode::DryRun`] the full sync pipeline (triage, upload/download/
 /// delete detection, and conflict identification) is walked through without
 /// writing anything to `CouchDB`, the local filesystem, or the state DB, and a
 /// summary of what would happen is printed instead.
@@ -599,8 +644,11 @@ pub fn validate_unique_mappings(paths: &[SyncPath]) -> Result<()> {
 ///
 /// Returns an error if the local state DB cannot be opened, the `CouchDB`
 /// connection cannot be established, or the sync pipeline fails.
-#[allow(clippy::too_many_lines)] // single cohesive setup + cycle + reporting flow
-pub async fn sync(path: PathBuf, config: AppConfig, dry_run: bool) -> Result<SyncReport> {
+#[allow(
+    clippy::too_many_lines,
+    reason = "single cohesive setup + cycle + reporting flow"
+)]
+pub async fn sync(path: PathBuf, config: AppConfig, mode: SyncMode) -> Result<SyncReport> {
     info!("Running sync in: {}", path.display());
 
     // Fail closed on a conflict policy the application does not execute before
@@ -611,10 +659,9 @@ pub async fn sync(path: PathBuf, config: AppConfig, dry_run: bool) -> Result<Syn
     // sync, rebuild, or resolve) races the same state DB and filesystem. A
     // dry-run is read-only and intentionally does not lock, keeping it
     // available while a mutator owns the root.
-    let _root_lock = if dry_run {
-        None
-    } else {
-        Some(acquire_root_lock(&path)?)
+    let _root_lock = match mode {
+        SyncMode::DryRun => None,
+        SyncMode::Apply => Some(acquire_root_lock(&path)?),
     };
 
     // Load ignore patterns
@@ -625,40 +672,44 @@ pub async fn sync(path: PathBuf, config: AppConfig, dry_run: bool) -> Result<Syn
     // when none exists, so the pipeline walks against state without ever
     // touching the filesystem.
     let db_path = state_db_path(&path);
-    let local_db = if dry_run {
-        if db_path.exists() {
-            LocalDb::open_read_only(&db_path)?
-        } else {
-            LocalDb::open_in_memory()?
+    let local_db = match mode {
+        SyncMode::DryRun => {
+            if db_path.exists() {
+                LocalDb::open_read_only(&db_path)?
+            } else {
+                LocalDb::open_in_memory()?
+            }
         }
-    } else {
-        LocalDb::open(&db_path)?
+        SyncMode::Apply => LocalDb::open(&db_path)?,
     };
 
     // Connect to CouchDB. Dry-run connects read-only so a missing remote
     // database is never created (it surfaces as an explicit error instead).
-    let couchdb = if dry_run {
-        CouchDb::new_read_only(
-            &config.couchdb.url,
-            config.couchdb.auth.as_ref().map(|a| a.username.as_str()),
-            config.couchdb.auth.as_ref().map(|a| a.password.as_str()),
-            &DatabaseName::new(&config.couchdb.database),
-            &RemotePath::new(&config.couchdb.remote_path),
-            config.couchdb.timeout_seconds,
-            config.couchdb.retry_attempts,
-        )
-        .await?
-    } else {
-        CouchDb::new(
-            &config.couchdb.url,
-            config.couchdb.auth.as_ref().map(|a| a.username.as_str()),
-            config.couchdb.auth.as_ref().map(|a| a.password.as_str()),
-            &DatabaseName::new(&config.couchdb.database),
-            &RemotePath::new(&config.couchdb.remote_path),
-            config.couchdb.timeout_seconds,
-            config.couchdb.retry_attempts,
-        )
-        .await?
+    let couchdb = match mode {
+        SyncMode::DryRun => {
+            CouchDb::new_read_only(
+                &config.couchdb.url,
+                config.couchdb.auth.as_ref().map(|a| a.username.as_str()),
+                config.couchdb.auth.as_ref().map(|a| a.password.as_str()),
+                &DatabaseName::new(&config.couchdb.database),
+                &RemotePath::new(&config.couchdb.remote_path),
+                config.couchdb.timeout_seconds,
+                config.couchdb.retry_attempts,
+            )
+            .await?
+        }
+        SyncMode::Apply => {
+            CouchDb::new(
+                &config.couchdb.url,
+                config.couchdb.auth.as_ref().map(|a| a.username.as_str()),
+                config.couchdb.auth.as_ref().map(|a| a.password.as_str()),
+                &DatabaseName::new(&config.couchdb.database),
+                &RemotePath::new(&config.couchdb.remote_path),
+                config.couchdb.timeout_seconds,
+                config.couchdb.retry_attempts,
+            )
+            .await?
+        }
     }
     .with_legacy_chunk_data(config.sync.legacy_chunk_data);
 
@@ -674,7 +725,14 @@ pub async fn sync(path: PathBuf, config: AppConfig, dry_run: bool) -> Result<Syn
         &config.couchdb.remote_path,
     )
     .await?;
-    validate_sync_mapping(&local_db, &identity, !dry_run)?;
+    validate_sync_mapping(
+        &local_db,
+        &identity,
+        match mode {
+            SyncMode::DryRun => PersistBind::ReadOnly,
+            SyncMode::Apply => PersistBind::Persist,
+        },
+    )?;
 
     // Run sync (dry-run walks the pipeline without writing)
     let retention = (config.sync.tombstone_retention_secs > 0)
@@ -689,20 +747,23 @@ pub async fn sync(path: PathBuf, config: AppConfig, dry_run: bool) -> Result<Syn
         )
         .with_max_file_size(size_limit(&config))
         .with_apply_settings(
-            config.sync.parallel,
+            if config.sync.parallel {
+                Parallelism::Parallel
+            } else {
+                Parallelism::Sequential
+            },
             config.sync.max_parallel,
             config.sync.batch_size,
         );
-    let report = if dry_run {
-        engine.sync_dry_run().await?
-    } else {
-        engine.sync().await?
+    let report = match mode {
+        SyncMode::DryRun => engine.sync_dry_run().await?,
+        SyncMode::Apply => engine.sync().await?,
     };
 
-    print_sync_report(&report, dry_run);
+    print_sync_report(&report, mode);
 
     // In dry-run mode no notifications are sent and no state is updated.
-    if !dry_run {
+    if mode == SyncMode::Apply {
         if !report.errors.is_empty() {
             let summary = format_sync_error_summary(&report.errors);
             notify_sync_error_telegram(&config, Some(&path), &summary).await;
@@ -781,7 +842,7 @@ pub async fn rebuild_remote(path: PathBuf, config: AppConfig) -> Result<SyncRepo
     let mut engine = SyncEngine::with_ignore(couchdb, local_db, root, ignore_matcher)
         .with_max_file_size(size_limit(&config));
     let report = engine.rebuild_remote_from_local().await?;
-    print_sync_report(&report, false);
+    print_sync_report(&report, SyncMode::Apply);
 
     Ok(report)
 }
@@ -827,7 +888,7 @@ pub async fn rebuild_local(path: PathBuf, config: AppConfig) -> Result<SyncRepor
     let mut engine = SyncEngine::with_ignore(couchdb, local_db, root, ignore_matcher)
         .with_max_file_size(size_limit(&config));
     let report = engine.rebuild_local_from_remote().await?;
-    print_sync_report(&report, false);
+    print_sync_report(&report, SyncMode::Apply);
 
     Ok(report)
 }
@@ -1216,7 +1277,7 @@ pub async fn daemon(
     paths: Vec<SyncPath>,
     config: AppConfig,
     interval: u64,
-    live: bool,
+    mode: LiveMode,
 ) -> Result<()> {
     // Reject duplicate/conflicting mappings before any worker starts: two
     // mappings that share a canonical root would double-sync the same state DB.
@@ -1244,7 +1305,7 @@ pub async fn daemon(
         path_list.join(", ")
     );
 
-    if live {
+    if mode == LiveMode::Live {
         println!("CouchDB File Sync daemon started (live mode)");
         println!("Syncing {} path(s): {}", paths.len(), path_list.join(", "));
         println!("Press Ctrl+C to stop");
@@ -1379,7 +1440,7 @@ async fn daemon_sync(path: &Path, config: &AppConfig) -> Result<SyncReport> {
         &config.couchdb.remote_path,
     )
     .await?;
-    validate_sync_mapping(&local_db, &identity, true)?;
+    validate_sync_mapping(&local_db, &identity, PersistBind::Persist)?;
 
     // Run sync
     let retention = (config.sync.tombstone_retention_secs > 0)
@@ -1394,13 +1455,17 @@ async fn daemon_sync(path: &Path, config: &AppConfig) -> Result<SyncReport> {
         )
         .with_max_file_size(size_limit(config))
         .with_apply_settings(
-            config.sync.parallel,
+            if config.sync.parallel {
+                Parallelism::Parallel
+            } else {
+                Parallelism::Sequential
+            },
             config.sync.max_parallel,
             config.sync.batch_size,
         );
     let report = engine.sync().await?;
 
-    print_sync_report(&report, false);
+    print_sync_report(&report, SyncMode::Apply);
 
     if !report.errors.is_empty() {
         let summary = format_sync_error_summary(&report.errors);
@@ -1606,7 +1671,10 @@ impl Reconcile {
     /// Whether any reconciliation work is pending.
     // `HashSet::is_empty` is not `const`, so this cannot be a `const fn`
     // despite clippy's `missing_const_for_fn` suggestion.
-    #[allow(clippy::missing_const_for_fn)]
+    #[allow(
+        clippy::missing_const_for_fn,
+        reason = "HashSet::is_empty is not const, so pending() cannot be a const fn"
+    )]
     fn pending(&self) -> bool {
         self.full_rescan || !self.dirty.is_empty()
     }
@@ -1629,7 +1697,10 @@ impl Reconcile {
 /// contiguous prefix is fully applied, and report the cursor back to the
 /// producer. Returns `true` when the live loop should stop (the producer is
 /// gone).
-#[allow(clippy::too_many_arguments)] // single cohesive per-entry apply; bundled state would be opaque
+#[allow(
+    clippy::too_many_arguments,
+    reason = "single cohesive per-entry apply; bundled state would be opaque"
+)]
 async fn apply_live_remote_entry(
     engine: &mut SyncEngine,
     touched: &mut TouchTracker,
@@ -1923,7 +1994,10 @@ async fn live_sync_path(path: PathBuf, config: AppConfig) -> Result<()> {
 /// source channel closes (its producer exited) or a fatal error occurs, so the
 /// supervisor can apply the restart/failure policy; `Ok(())` only when the
 /// remote feed signals completion.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "single cohesive live select loop; bundling owned channel ends and shared state would obscure ownership"
+)]
 async fn run_live_loop(
     engine: &mut SyncEngine,
     config: &AppConfig,
@@ -2084,7 +2158,7 @@ async fn build_live_sync_engine(
         &config.couchdb.remote_path,
     )
     .await?;
-    validate_sync_mapping(&local_db, &identity, true)?;
+    validate_sync_mapping(&local_db, &identity, PersistBind::Persist)?;
 
     let initial_policy = ignore_policy
         .read()
@@ -2102,7 +2176,11 @@ async fn build_live_sync_engine(
         )
         .with_max_file_size(size_limit(config))
         .with_apply_settings(
-            config.sync.parallel,
+            if config.sync.parallel {
+                Parallelism::Parallel
+            } else {
+                Parallelism::Sequential
+            },
             config.sync.max_parallel,
             config.sync.batch_size,
         );
@@ -2490,16 +2568,22 @@ async fn handle_remote_change(
                 .map(Into::into);
             // Same-mtime content edits must be protected even when the mtime
             // matches the stored sync-time mtime.
-            let local_content_matches = match (&state, local_meta.as_ref()) {
-                (Some(s), Some(_)) => compute_file_hash(&file_path)? == s.hash,
-                _ => true,
+            let local_content_match = match (&state, local_meta.as_ref()) {
+                (Some(s), Some(_)) => {
+                    if compute_file_hash(&file_path)? == s.hash {
+                        triage::ContentMatch::Matches
+                    } else {
+                        triage::ContentMatch::Differs
+                    }
+                }
+                _ => triage::ContentMatch::Matches,
             };
             match triage::arbitrate_remote_delete(
                 state.as_ref(),
                 change.rev(),
                 change.mtime().copied(),
                 local_mtime,
-                local_content_matches,
+                local_content_match,
             ) {
                 triage::RemoteDeleteVerdict::Apply => {
                     engine.apply_remote_change(&change).await?;
@@ -2561,7 +2645,11 @@ async fn apply_live_remote_write(
 ) -> Result<()> {
     let file_path = engine.root_dir().join(local_rel);
     let local_meta = tokio::fs::metadata(&file_path).await.ok();
-    let local_exists = local_meta.is_some();
+    let local_presence = if local_meta.is_some() {
+        triage::LocalPresence::Present
+    } else {
+        triage::LocalPresence::Absent
+    };
     let local_mtime_val = local_meta
         .and_then(|meta| meta.modified().ok())
         .unwrap_or_else(SystemTime::now);
@@ -2573,7 +2661,7 @@ async fn apply_live_remote_write(
     // mtimes with a 1s tolerance.
     let state = engine.get_file_state(local_rel).await?;
     let apply_remote =
-        triage::live_should_apply_remote(change.rev(), state.as_ref(), local_exists, local_mtime);
+        triage::live_should_apply_remote(change.rev(), state.as_ref(), local_presence, local_mtime);
 
     if apply_remote {
         engine.apply_remote_change(change).await?;
@@ -2620,10 +2708,10 @@ pub fn conflicts_for(path: &Path) -> Result<Vec<Conflict>> {
 /// # Errors
 ///
 /// Returns an error if the local state DB cannot be opened or read.
-pub fn conflicts(path: &Path, json: bool) -> Result<()> {
+pub fn conflicts(path: &Path, format: OutputFormat) -> Result<()> {
     let conflicts = conflicts_for(path)?;
 
-    if json {
+    if format == OutputFormat::Json {
         println!("{}", serde_json::to_string_pretty(&conflicts)?);
     } else if conflicts.is_empty() {
         println!("No conflicts found ✓");
@@ -2656,7 +2744,10 @@ pub fn conflicts(path: &Path, json: bool) -> Result<()> {
 ///
 /// Returns an error if the local state DB cannot be opened or a conflict
 /// cannot be resolved.
-#[allow(clippy::too_many_lines)] // large interactive resolution flow; per-conflict UI dominates
+#[allow(
+    clippy::too_many_lines,
+    reason = "large interactive resolution flow; per-conflict UI dominates"
+)]
 pub async fn resolve(path: PathBuf, config: AppConfig) -> Result<()> {
     let _root_lock = acquire_root_lock(&path)?;
     let db_path = state_db_path(&path);
@@ -2689,7 +2780,7 @@ pub async fn resolve(path: PathBuf, config: AppConfig) -> Result<()> {
         &config.couchdb.remote_path,
     )
     .await?;
-    validate_sync_mapping(&local_db, &identity, true)?;
+    validate_sync_mapping(&local_db, &identity, PersistBind::Persist)?;
 
     let mut engine = SyncEngine::new(couchdb, local_db, root)
         .with_conflict_dir(config.conflicts.conflict_dir.clone());
@@ -2922,10 +3013,10 @@ pub fn status_summary(path: &Path) -> Result<StatusSummary> {
 /// # Errors
 ///
 /// Returns an error if the local state DB cannot be opened or read.
-pub fn status(path: &Path, json: bool, _config: &AppConfig) -> Result<()> {
+pub fn status(path: &Path, format: OutputFormat, _config: &AppConfig) -> Result<()> {
     let summary = status_summary(path)?;
 
-    if json {
+    if format == OutputFormat::Json {
         println!("{}", serde_json::to_string_pretty(&summary.to_json())?);
     } else {
         println!("CouchDB File Sync Status");
@@ -3046,16 +3137,16 @@ fn acquire_root_lock(path: &Path) -> Result<RootLock> {
 
 /// Render the human-facing sync report as a string.
 ///
-/// When `dry_run` is true the counts are labelled as "would" actions and the
-/// summary makes clear that no changes were made. A successful (non-dry) run
+/// With [`SyncMode::DryRun`] the counts are labelled as "would" actions and the
+/// summary makes clear that no changes were made. A successful apply run
 /// prints "Sync complete ✓"; a run with apply errors prints an explicit
 /// partial-failure header naming the error count so human completion status
 /// reflects actual completed synchronization.
-fn format_sync_report(report: &SyncReport, dry_run: bool) -> String {
+fn format_sync_report(report: &SyncReport, mode: SyncMode) -> String {
     use std::fmt::Write as _;
     let mut out = String::new();
     out.push('\n');
-    if dry_run {
+    if mode == SyncMode::DryRun {
         let _ = writeln!(out, "Dry run complete — no changes were made");
         let _ = writeln!(out, "  Would upload:  {}", report.uploaded.0);
         let _ = writeln!(out, "  Would download: {}", report.downloaded.0);
@@ -3093,8 +3184,8 @@ fn format_sync_report(report: &SyncReport, dry_run: bool) -> String {
 }
 
 /// Print the human-facing sync report.
-fn print_sync_report(report: &SyncReport, dry_run: bool) {
-    print!("{}", format_sync_report(report, dry_run));
+fn print_sync_report(report: &SyncReport, mode: SyncMode) {
+    print!("{}", format_sync_report(report, mode));
 }
 
 #[cfg(test)]
@@ -3102,7 +3193,7 @@ mod tests {
     use super::*;
     use crate::config::{MatrixCredentials, TelegramCredentials};
     use crate::couchdb::db::CannedCouch;
-    use crate::models::{DownloadCount, FileDoc, UploadCount};
+    use crate::models::{DownloadCount, FileDoc, PathKind, UploadCount};
     use crate::notify::HttpResponse;
     use crate::notify::tests::{FakeSender, HangingSender, make_conflict};
     use tempfile::TempDir;
@@ -3115,10 +3206,8 @@ mod tests {
     #[test]
     fn cli_sync_rejects_empty_path_without_panicking() {
         let result = resolve_sync_dir(Path::new(""));
-        let err = match result {
-            Ok(dir) => panic!("expected empty path to fail, resolved to {}", dir.display()),
-            Err(e) => e,
-        };
+        assert!(result.is_err(), "expected empty path to fail");
+        let err = result.expect_err("expected empty path to fail");
         // The error must be user-facing and contextual, not a panic message.
         let msg = format!("{err:#}");
         assert!(
@@ -3288,7 +3377,7 @@ mod tests {
     fn test_print_sync_report_empty() {
         let report = SyncReport::default();
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            print_sync_report(&report, false);
+            print_sync_report(&report, SyncMode::Apply);
         }));
     }
 
@@ -3303,7 +3392,7 @@ mod tests {
             errors: vec!["timeout".to_string(), "permission denied".to_string()],
         };
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            print_sync_report(&report, false);
+            print_sync_report(&report, SyncMode::Apply);
         }));
     }
 
@@ -3319,7 +3408,7 @@ mod tests {
             conflicts: 0,
             errors: vec!["timeout".to_string(), "permission denied".to_string()],
         };
-        let text = format_sync_report(&report, false);
+        let text = format_sync_report(&report, SyncMode::Apply);
         assert!(
             !text.contains("Sync complete ✓"),
             "failed sync must not claim the success checkmark, got: {text}"
@@ -3336,7 +3425,7 @@ mod tests {
 
         // The same report as a dry-run keeps its planned phrasing and reports
         // no errors (dry-run does not apply, so it never fails).
-        let dry = format_sync_report(&report, true);
+        let dry = format_sync_report(&report, SyncMode::DryRun);
         assert!(
             dry.contains("Dry run complete"),
             "dry run keeps its planned phrasing, got: {dry}"
@@ -3353,7 +3442,7 @@ mod tests {
             conflicts: 0,
             errors: vec![],
         };
-        let text = format_sync_report(&report, false);
+        let text = format_sync_report(&report, SyncMode::Apply);
         assert!(
             text.contains("Sync complete ✓"),
             "clean sync must claim completion, got: {text}"
@@ -3375,7 +3464,7 @@ mod tests {
             errors: vec![],
         };
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            print_sync_report(&report, false);
+            print_sync_report(&report, SyncMode::Apply);
         }));
     }
 
@@ -3390,7 +3479,7 @@ mod tests {
             errors: vec![],
         };
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            print_sync_report(&report, false);
+            print_sync_report(&report, SyncMode::Apply);
         }));
     }
 
@@ -3470,9 +3559,9 @@ mod tests {
         std::fs::write(root.join(".sync-ignore"), "*.log\n*.tmp\nbuild/\n").unwrap();
         let matcher = load_ignore_patterns(root, &default_config()).unwrap();
         assert!(!matcher.is_empty());
-        assert!(matcher.is_ignored("debug.log", false));
-        assert!(matcher.is_ignored("file.tmp", false));
-        assert!(!matcher.is_ignored("main.rs", false));
+        assert!(matcher.is_ignored("debug.log", PathKind::File));
+        assert!(matcher.is_ignored("file.tmp", PathKind::File));
+        assert!(!matcher.is_ignored("main.rs", PathKind::File));
     }
 
     #[test]
@@ -3505,9 +3594,9 @@ mod tests {
         let mut config = default_config();
         config.ignore.patterns = vec!["*.log".into(), "secret/".into()];
         let matcher = load_ignore_patterns(root, &config).unwrap();
-        assert!(matcher.is_ignored("debug.log", false));
-        assert!(matcher.is_ignored("secret/creds.txt", false));
-        assert!(!matcher.is_ignored("main.rs", false));
+        assert!(matcher.is_ignored("debug.log", PathKind::File));
+        assert!(matcher.is_ignored("secret/creds.txt", PathKind::File));
+        assert!(!matcher.is_ignored("main.rs", PathKind::File));
     }
 
     #[test]
@@ -3519,8 +3608,8 @@ mod tests {
         let mut config = default_config();
         config.ignore.ignore_files = vec!["custom.ignore".into()];
         let matcher = load_ignore_patterns(root, &config).unwrap();
-        assert!(matcher.is_ignored("file.tmp", false));
-        assert!(!matcher.is_ignored("file.log", false));
+        assert!(matcher.is_ignored("file.tmp", PathKind::File));
+        assert!(!matcher.is_ignored("file.log", PathKind::File));
     }
 
     #[test]
@@ -3595,8 +3684,8 @@ mod tests {
         let mut config = default_config();
         config.ignore.patterns = vec!["*.log".into()];
         let matcher = load_ignore_patterns(root, &config).unwrap();
-        assert!(matcher.is_ignored("debug.log", false));
-        assert!(!matcher.is_ignored("important.log", false));
+        assert!(matcher.is_ignored("debug.log", PathKind::File));
+        assert!(!matcher.is_ignored("important.log", PathKind::File));
     }
 
     #[test]
@@ -3914,7 +4003,10 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::too_many_lines)]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "end-to-end checkpoint/replay regression test; splitting would obscure ordering"
+    )]
     async fn live_remote_checkpoint_never_passes_a_failed_entry_and_restart_replays() {
         let dir = tempfile::tempdir().unwrap();
         let root = SyncDirPath::new(dir.path()).unwrap();
@@ -4485,11 +4577,18 @@ mod tests {
     // The delivery orchestration is exercised with real notifiers backed by
     // fake HTTP senders so no network access is needed.
 
-    /// An `AppConfig` with both channels configured; `notify_on_conflict` is
-    /// controlled by the caller.
-    fn delivery_config(notify_on_conflict: bool) -> AppConfig {
+    /// Whether conflict notifications are enabled in a test config.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum NotifyOnConflict {
+        Enabled,
+        Disabled,
+    }
+
+    /// An `AppConfig` with both channels configured; conflict notification
+    /// delivery is controlled by the caller.
+    fn delivery_config(notify_on_conflict: NotifyOnConflict) -> AppConfig {
         let mut config = AppConfig::default();
-        config.notifications.notify_on_conflict = notify_on_conflict;
+        config.notifications.notify_on_conflict = notify_on_conflict == NotifyOnConflict::Enabled;
         config.notifications.telegram.credentials = Some(TelegramCredentials {
             bot_token: "token".into(),
             chat_id: "chat".into(),
@@ -4659,7 +4758,7 @@ mod tests {
 
     #[tokio::test]
     async fn both_channels_each_receive_conflict_once() {
-        let config = delivery_config(true);
+        let config = delivery_config(NotifyOnConflict::Enabled);
         let dir = TempDir::new().unwrap();
         let db_path = db_with_conflict(&dir, &make_conflict("/a.txt", "2-abc"));
 
@@ -4695,7 +4794,7 @@ mod tests {
 
     #[tokio::test]
     async fn failed_channel_retries_without_duplicating_successful_channel() {
-        let config = delivery_config(true);
+        let config = delivery_config(NotifyOnConflict::Enabled);
         let dir = TempDir::new().unwrap();
         let db_path = db_with_conflict(&dir, &make_conflict("/a.txt", "2-abc"));
 
@@ -4763,7 +4862,7 @@ mod tests {
 
     #[tokio::test]
     async fn identical_relative_path_in_two_roots_delivered_per_root() {
-        let config = delivery_config(true);
+        let config = delivery_config(NotifyOnConflict::Enabled);
         // Two independent roots, each holding a conflict at the same relative
         // path. Each root has its own local DB, so both are delivered.
         let dir_a = TempDir::new().unwrap();
@@ -4802,7 +4901,7 @@ mod tests {
 
     #[tokio::test]
     async fn recurrent_conflict_new_generation_is_notified_again() {
-        let config = delivery_config(true);
+        let config = delivery_config(NotifyOnConflict::Enabled);
         let dir = TempDir::new().unwrap();
         let db_path = dir.path().join("state.db");
 
@@ -4863,7 +4962,7 @@ mod tests {
 
     #[tokio::test]
     async fn disabled_conflict_notifications_send_none() {
-        let config = delivery_config(false);
+        let config = delivery_config(NotifyOnConflict::Disabled);
         let dir = TempDir::new().unwrap();
         let db_path = db_with_conflict(&dir, &make_conflict("/a.txt", "2-abc"));
 
@@ -4889,7 +4988,7 @@ mod tests {
 
     #[tokio::test]
     async fn hung_notifier_times_out_and_sync_continues() {
-        let config = delivery_config(true);
+        let config = delivery_config(NotifyOnConflict::Enabled);
         let dir = TempDir::new().unwrap();
         let db_path = db_with_conflict(&dir, &make_conflict("/a.txt", "2-abc"));
 
@@ -4928,10 +5027,22 @@ mod tests {
     /// variables, mirroring the pattern in `main.rs` tests.
     static INSTALL_ENV_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
+    #[allow(
+        unsafe_code,
+        reason = "test-only env restore helper; callers hold INSTALL_ENV_LOCK so mutation is serialized"
+    )]
     fn restore_env_var(key: &str, previous: Option<std::ffi::OsString>) {
         match previous {
-            Some(v) => unsafe { std::env::set_var(key, v) },
-            None => unsafe { std::env::remove_var(key) },
+            Some(v) => {
+                // SAFETY: callers hold `INSTALL_ENV_LOCK`, so this test-only
+                // environment mutation cannot race another test thread.
+                unsafe { std::env::set_var(key, v) }
+            }
+            None => {
+                // SAFETY: the same lock-serialized test-only mutation; removing
+                // a variable set under exclusive access is safe.
+                unsafe { std::env::remove_var(key) }
+            }
         }
     }
 
@@ -5077,6 +5188,10 @@ mod tests {
     }
 
     #[test]
+    #[allow(
+        unsafe_code,
+        reason = "test mutates COUCHDB_FILE_SYNC_SYSTEMCTL under INSTALL_ENV_LOCK; std::env::set_var is unsafe in edition 2024"
+    )]
     fn run_systemctl_user_surfaces_manager_permission_errors() {
         let dir = TempDir::new().unwrap();
         let bin = dir.path().join("bin");
@@ -5088,6 +5203,9 @@ mod tests {
 
         let _guard = INSTALL_ENV_LOCK.lock();
         let old = std::env::var_os("COUCHDB_FILE_SYNC_SYSTEMCTL");
+        // SAFETY: `INSTALL_ENV_LOCK` serializes all environment mutations in
+        // these tests, and the guard is held until the variable is restored
+        // below, so no concurrent test observes the change.
         unsafe {
             std::env::set_var("COUCHDB_FILE_SYNC_SYSTEMCTL", &fake);
         }
@@ -5103,6 +5221,10 @@ mod tests {
     }
 
     #[test]
+    #[allow(
+        unsafe_code,
+        reason = "test mutates COUCHDB_FILE_SYNC_SYSTEMCTL under INSTALL_ENV_LOCK; std::env::set_var is unsafe in edition 2024"
+    )]
     fn run_systemctl_user_ignore_missing_ignores_missing_unit() {
         let dir = TempDir::new().unwrap();
         let bin = dir.path().join("bin");
@@ -5114,6 +5236,9 @@ mod tests {
 
         let _guard = INSTALL_ENV_LOCK.lock();
         let old = std::env::var_os("COUCHDB_FILE_SYNC_SYSTEMCTL");
+        // SAFETY: `INSTALL_ENV_LOCK` serializes all environment mutations in
+        // these tests, and the guard is held until the variable is restored
+        // below, so no concurrent test observes the change.
         unsafe {
             std::env::set_var("COUCHDB_FILE_SYNC_SYSTEMCTL", &fake);
         }
@@ -5125,6 +5250,10 @@ mod tests {
     }
 
     #[test]
+    #[allow(
+        unsafe_code,
+        reason = "test mutates COUCHDB_FILE_SYNC_SYSTEMCTL under INSTALL_ENV_LOCK; std::env::set_var is unsafe in edition 2024"
+    )]
     fn run_systemctl_user_ignore_missing_propagates_unrelated_manager_failure() {
         let dir = TempDir::new().unwrap();
         let bin = dir.path().join("bin");
@@ -5141,6 +5270,9 @@ mod tests {
 
         let _guard = INSTALL_ENV_LOCK.lock();
         let old = std::env::var_os("COUCHDB_FILE_SYNC_SYSTEMCTL");
+        // SAFETY: `INSTALL_ENV_LOCK` serializes all environment mutations in
+        // these tests, and the guard is held until the variable is restored
+        // below, so no concurrent test observes the change.
         unsafe {
             std::env::set_var("COUCHDB_FILE_SYNC_SYSTEMCTL", &fake);
         }
@@ -5156,6 +5288,10 @@ mod tests {
     }
 
     #[test]
+    #[allow(
+        unsafe_code,
+        reason = "test mutates COUCHDB_FILE_SYNC_SYSTEMCTL under INSTALL_ENV_LOCK; std::env::set_var is unsafe in edition 2024"
+    )]
     fn reload_and_enable_service_explicitly_restarts_after_enable() {
         let dir = TempDir::new().unwrap();
         let fake_bin = dir.path().join("fakebin");
@@ -5176,6 +5312,9 @@ mod tests {
 
         let _guard = INSTALL_ENV_LOCK.lock();
         let old_sys = std::env::var_os("COUCHDB_FILE_SYNC_SYSTEMCTL");
+        // SAFETY: `INSTALL_ENV_LOCK` serializes all environment mutations in
+        // these tests, and the guard is held until the variable is restored
+        // below, so no concurrent test observes the change.
         unsafe {
             std::env::set_var("COUCHDB_FILE_SYNC_SYSTEMCTL", &fake);
         }

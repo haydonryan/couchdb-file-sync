@@ -14,6 +14,10 @@ const fn binary() -> &'static str {
     env!("CARGO_BIN_EXE_couchdb-file-sync")
 }
 
+#[allow(
+    clippy::expect_used,
+    reason = "test helper must abort if spawning the binary fails"
+)]
 fn run(args: &[&str]) -> std::process::Output {
     Command::new(binary())
         .args(args)
@@ -23,6 +27,10 @@ fn run(args: &[&str]) -> std::process::Output {
 
 /// A scratch root with a `.couchdb-file-sync` state dir so a subsequent
 /// `status`/`conflicts` can open (or fail to open) its state database.
+#[allow(
+    clippy::expect_used,
+    reason = "test helper must abort if temp dir or state dir setup fails"
+)]
 fn scratch_root() -> tempfile::TempDir {
     let dir = tempfile::tempdir().expect("create temp dir");
     let state = dir.path().join(".couchdb-file-sync");
@@ -32,6 +40,10 @@ fn scratch_root() -> tempfile::TempDir {
 
 /// Corrupt a root's state database so opening it fails, modeling a root-level
 /// read failure.
+#[allow(
+    clippy::expect_used,
+    reason = "test helper must abort if writing the corrupt database fails"
+)]
 fn corrupt_state_db(root: &Path) {
     let db = root.join(".couchdb-file-sync").join("state.db");
     std::fs::write(&db, b"this is not a sqlite database").expect("write corrupt db");
@@ -39,6 +51,10 @@ fn corrupt_state_db(root: &Path) {
 
 /// Write a config with the given local/remote path pairs and return the config
 /// path. The returned `TempDir` must stay alive for the config file to exist.
+#[allow(
+    clippy::expect_used,
+    reason = "test helper must abort if config file setup fails"
+)]
 fn write_multi_config(pairs: &[(&Path, &str)]) -> (tempfile::TempDir, PathBuf) {
     use std::fmt::Write;
     let dir = tempfile::tempdir().expect("create config dir");
@@ -56,6 +72,10 @@ fn write_multi_config(pairs: &[(&Path, &str)]) -> (tempfile::TempDir, PathBuf) {
     (dir, cfg)
 }
 
+#[allow(
+    clippy::panic,
+    reason = "test helper must abort with a diagnostic when stdout is not valid JSON"
+)]
 fn parse_stdout(out: &std::process::Output) -> serde_json::Value {
     serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
         panic!(

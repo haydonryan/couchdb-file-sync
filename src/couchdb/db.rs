@@ -103,7 +103,17 @@ pub enum ChangesFeed {
     LongPoll,
 }
 
+/// Whether connecting should create a missing remote database.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DbCreation {
+    /// Create the remote database if absent (`Client::db`).
+    Create,
+    /// Build a structural handle only; never create the database.
+    Structural,
+}
+
 /// `CouchDB` client wrapper
+#[derive(Debug)]
 pub struct CouchDb {
     client: Client,
     db: Database,
@@ -144,7 +154,7 @@ pub struct CouchDb {
 /// When `test_state` is set, read methods return this data instead of hitting
 /// the network and write methods record a call instead of mutating anything.
 #[cfg(test)]
-#[derive(Default, Clone)]
+#[derive(Default, Clone, Debug)]
 pub struct CannedCouch {
     /// Remote changes returned by `get_changes`.
     pub changes: Vec<crate::models::Change>,
@@ -187,7 +197,7 @@ pub struct CannedCouch {
 /// `CouchDB` operations, used to assert that the sync apply loops respect the
 /// bounded-concurrency limit.
 #[cfg(test)]
-#[derive(Default)]
+#[derive(Default, Debug)]
 pub struct ConcurrencyProbe {
     current: std::sync::atomic::AtomicUsize,
     max: std::sync::atomic::AtomicUsize,
@@ -344,7 +354,7 @@ impl CouchDb {
             remote_path,
             timeout_seconds,
             retry_attempts,
-            true,
+            DbCreation::Create,
         )
         .await
     }
@@ -379,15 +389,19 @@ impl CouchDb {
             remote_path,
             timeout_seconds,
             retry_attempts,
-            false,
+            DbCreation::Structural,
         )
         .await
     }
 
-    /// Shared connection builder. When `create_db` is true the remote database
-    /// is created on connect (via `couch_rs` `Client::db`); when false the
-    /// handle is built structurally so a missing database is never created.
-    #[allow(clippy::too_many_arguments)] // same connection settings as `new`/`new_read_only`
+    /// Shared connection builder. [`DbCreation::Create`] creates the remote
+    /// database on connect (via `couch_rs` `Client::db`);
+    /// [`DbCreation::Structural`] builds the handle structurally so a missing
+    /// database is never created.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "same connection settings as `new`/`new_read_only`"
+    )]
     async fn connect(
         url: &str,
         username: Option<&str>,
@@ -396,7 +410,7 @@ impl CouchDb {
         remote_path: &str,
         timeout_seconds: u64,
         retry_attempts: u32,
-        create_db: bool,
+        db_creation: DbCreation,
     ) -> Result<Self> {
         let timeout = Duration::from_secs(timeout_seconds);
         let client = match (username, password) {
@@ -406,12 +420,15 @@ impl CouchDb {
             _ => Client::new_with_timeout(url, None, None, Some(timeout_seconds))?,
         };
 
-        let db = if create_db {
-            // Get or create database (couch_rs `Client::db` creates a missing DB).
-            client.db(db_name).await?
-        } else {
-            // Structural handle only: never create the remote database.
-            couch_rs::database::Database::new(db_name.to_string(), client.clone())
+        let db = match db_creation {
+            DbCreation::Create => {
+                // Get or create database (couch_rs `Client::db` creates a missing DB).
+                client.db(db_name).await?
+            }
+            DbCreation::Structural => {
+                // Structural handle only: never create the remote database.
+                couch_rs::database::Database::new(db_name.to_string(), client.clone())
+            }
         };
 
         let auth = match (username, password) {
@@ -436,7 +453,7 @@ impl CouchDb {
             remote_path: RemotePath::new(remote_path.to_string()),
             timeout_seconds,
             retry_attempts,
-            create_db,
+            create_db: matches!(db_creation, DbCreation::Create),
             legacy_chunk_data: crate::models::LegacyChunkData::Base64,
             #[cfg(test)]
             test_state: None,
@@ -836,7 +853,13 @@ impl CouchDb {
 
     /// Delay to wait before the next retry attempt (pathological: real sleeps
     /// in production, a tiny fixed delay in test builds to keep tests fast).
-    #[cfg_attr(not(test), allow(clippy::unused_self))]
+    #[cfg_attr(
+        not(test),
+        allow(
+            clippy::unused_self,
+            reason = "production `backoff` does not read `self`; test builds use `self.test_backoff`"
+        )
+    )]
     const fn backoff(&self, attempts: u32) -> Duration {
         #[cfg(test)]
         {
@@ -2228,7 +2251,10 @@ mod tests {
     // `async` is required: hyper's `service_fn` must return a future resolving
     // to `Result`, so the (test-only) fake server keeps this signature even
     // though the body contains no awaits.
-    #[allow(clippy::unused_async)]
+    #[allow(
+        clippy::unused_async,
+        reason = "fake HTTP handlers must be async to satisfy hyper's `service_fn`"
+    )]
     async fn handle_fake_couch_req(
         req: hyper::Request<hyper::body::Incoming>,
         delete_status: u16,
@@ -2328,7 +2354,10 @@ mod tests {
     /// request target. Returns the base database URL, the victim-accessed
     /// flag, the recorded request paths, the server thread handle, and the
     /// shutdown flag.
-    #[allow(clippy::type_complexity)]
+    #[allow(
+        clippy::type_complexity,
+        reason = "test fixtures return several server handles and state trackers"
+    )]
     fn spawn_traversal_couch() -> (
         String,
         std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -2388,7 +2417,10 @@ mod tests {
     /// database, records the raw request target, and answers the selected
     /// database's ordinary `chunk1` GET with a leaf chunk, everything else
     /// with 404, PUT with 201, DELETE with 200.
-    #[allow(clippy::unused_async)]
+    #[allow(
+        clippy::unused_async,
+        reason = "fake HTTP handlers must be async to satisfy hyper's `service_fn`"
+    )]
     async fn handle_traversal_req(
         req: hyper::Request<hyper::body::Incoming>,
         victim: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -2442,7 +2474,10 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::significant_drop_tightening)]
+    #[allow(
+        clippy::significant_drop_tightening,
+        reason = "the shutdown flag is intentionally held for the whole test so the fake server stays alive"
+    )]
     async fn traversal_and_reserved_ids_cannot_escape_selected_database() {
         let (base_db_url, victim_accessed, paths, server, shutdown) = spawn_traversal_couch();
         let db = couchdb_at(&base_db_url);
@@ -2571,7 +2606,10 @@ mod tests {
     /// the base DB URL, the bare server address (for the `couch_rs` client),
     /// the script queue, the request counter, the write map, the server thread
     /// handle, and a shutdown flag.
-    #[allow(clippy::type_complexity)]
+    #[allow(
+        clippy::type_complexity,
+        reason = "test fixtures return several server handles and state trackers"
+    )]
     fn spawn_scripted_couch(
         steps: Vec<ScriptedStep>,
     ) -> (
@@ -2653,7 +2691,10 @@ mod tests {
     /// Serve one scripted request: record the request count, persist any
     /// write target (by method+path, so a retried write overwrites and never
     /// duplicates), then play back the next script step.
-    #[allow(clippy::type_complexity)]
+    #[allow(
+        clippy::type_complexity,
+        reason = "test fixtures return several server handles and state trackers"
+    )]
     async fn handle_scripted_req(
         req: hyper::Request<hyper::body::Incoming>,
         script: &std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<ScriptedStep>>>,
@@ -3202,7 +3243,10 @@ mod tests {
     /// Serve the three `CouchDB` endpoints used by `get_changes` (see
     /// [`spawn_fake_changes_couch`]). hyper handles HTTP/1.1 framing and
     /// keep-alive, so reqwest and `couch_rs` reuse connections deterministically.
-    #[allow(clippy::unused_async)]
+    #[allow(
+        clippy::unused_async,
+        reason = "fake HTTP handlers must be async to satisfy hyper's `service_fn`"
+    )]
     async fn handle_fake_changes_couch_req(
         req: hyper::Request<hyper::body::Incoming>,
         docs: Vec<FileDoc>,
@@ -3351,7 +3395,10 @@ mod tests {
 
     /// Serve the `_changes` endpoint from raw JSON rows (see
     /// [`spawn_fake_raw_changes_couch`]).
-    #[allow(clippy::unused_async)]
+    #[allow(
+        clippy::unused_async,
+        reason = "fake HTTP handlers must be async to satisfy hyper's `service_fn`"
+    )]
     async fn handle_fake_raw_changes_couch_req(
         req: hyper::Request<hyper::body::Incoming>,
         rows: Vec<serde_json::Value>,
@@ -3477,7 +3524,10 @@ mod tests {
 
     /// Serve the three `CouchDB` endpoints used by `get_changes` against a
     /// [`RacingChanges`] fixture (see [`spawn_fake_changes_couch_racing`]).
-    #[allow(clippy::unused_async)]
+    #[allow(
+        clippy::unused_async,
+        reason = "fake HTTP handlers must be async to satisfy hyper's `service_fn`"
+    )]
     async fn handle_fake_changes_couch_racing_req(
         req: hyper::Request<hyper::body::Incoming>,
         state: RacingChanges,
@@ -3712,7 +3762,10 @@ mod tests {
 
     /// Serve `_changes` requests for [`spawn_recorded_changes_couch`], recording
     /// the `feed`/`timeout` query params and simulating the long-poll wait.
-    #[allow(clippy::unused_async)]
+    #[allow(
+        clippy::unused_async,
+        reason = "fake HTTP handlers must be async to satisfy hyper's `service_fn`"
+    )]
     async fn handle_recorded_changes_couch_req(
         req: hyper::Request<hyper::body::Incoming>,
         recorded: RecordedFeedQueries,
@@ -3925,14 +3978,27 @@ mod tests {
         assert_eq!(seq, "2", "bootstrap checkpoints the DB update_seq");
     }
 
+    /// Whether a fixture row models a hard-deleted document.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum DeletedState {
+        /// Live document.
+        Live,
+        /// Hard-deleted document.
+        Deleted,
+    }
+
     /// Build a raw `_changes` row with an optional body and optional hard-delete
     /// flag, for [`spawn_fake_raw_changes_couch`].
-    fn raw_row(id: &str, deleted: bool, doc: Option<serde_json::Value>) -> serde_json::Value {
+    fn raw_row(
+        id: &str,
+        deleted: DeletedState,
+        doc: Option<serde_json::Value>,
+    ) -> serde_json::Value {
         let mut row = serde_json::json!({
             "id": id,
             "changes": [{ "rev": "1-abc" }],
         });
-        if deleted {
+        if matches!(deleted, DeletedState::Deleted) {
             row["deleted"] = serde_json::json!(true);
         }
         if let Some(doc) = doc {
@@ -3985,19 +4051,19 @@ mod tests {
         let rows = vec![
             raw_row(
                 "notes/good.md",
-                false,
+                DeletedState::Live,
                 Some(raw_file_doc("notes/good.md", 1000)),
             ),
             // design/system doc must be excluded
             raw_row(
                 "_design/notes",
-                false,
+                DeletedState::Live,
                 Some(serde_json::json!({ "_id": "_design/notes" })),
             ),
             // unknown type must not break the feed
             raw_row(
                 "notes/custom.md",
-                false,
+                DeletedState::Live,
                 Some(serde_json::json!({
                     "_id": "notes/custom.md", "type": "custom", "path": "notes/custom.md"
                 })),
@@ -4005,7 +4071,7 @@ mod tests {
             // leaf chunk without an h: id is not a file
             raw_row(
                 "notes/leaf-no-h.md",
-                false,
+                DeletedState::Live,
                 Some(serde_json::json!({
                     "_id": "notes/leaf-no-h.md", "type": "leaf", "children": []
                 })),
@@ -4013,7 +4079,7 @@ mod tests {
             // no `type` field -> defaults to plain -> a file
             raw_row(
                 "notes/no-type.md",
-                false,
+                DeletedState::Live,
                 Some(serde_json::json!({
                     "_id": "notes/no-type.md", "path": "notes/no-type.md",
                     "children": [], "mtime": 2000, "size": 2,
@@ -4021,13 +4087,13 @@ mod tests {
                 })),
             ),
             // hard-deleted chunk id (pure hex) -> chunk cleanup, not a file delete
-            raw_row("h:deadbeefcafe", true, None),
+            raw_row("h:deadbeefcafe", DeletedState::Deleted, None),
             // hard-deleted tracked file whose id begins with `h:` -> real delete
-            raw_row("h:report.md", true, None),
+            raw_row("h:report.md", DeletedState::Deleted, None),
             // out-of-scope doc is ignored entirely
             raw_row(
                 "other.md",
-                false,
+                DeletedState::Live,
                 Some(serde_json::json!({ "_id": "other.md", "type": "custom" })),
             ),
         ];
@@ -4073,13 +4139,13 @@ mod tests {
         let rows = vec![
             raw_row(
                 "notes/good.md",
-                false,
+                DeletedState::Live,
                 Some(raw_file_doc("notes/good.md", 1000)),
             ),
             // mtime is a non-numeric string -> FileDoc decode fails
             raw_row(
                 "notes/broken.md",
-                false,
+                DeletedState::Live,
                 Some(serde_json::json!({
                     "_id": "notes/broken.md", "type": "plain", "path": "notes/broken.md",
                     "children": [], "mtime": "not-a-number", "size": 1,
@@ -4111,14 +4177,14 @@ mod tests {
         let rows = vec![
             raw_row(
                 "outside/broken.md",
-                false,
+                DeletedState::Live,
                 Some(serde_json::json!({
                     "_id": "outside/broken.md", "type": "plain", "mtime": "garbage"
                 })),
             ),
             raw_row(
                 "notes/good.md",
-                false,
+                DeletedState::Live,
                 Some(raw_file_doc("notes/good.md", 1000)),
             ),
         ];
@@ -4275,7 +4341,10 @@ mod tests {
     /// fixed pair of tombstone documents (one old, one fresh) and counts
     /// `DELETE` requests. Returns the base URL, a connection counter, a delete
     /// counter, the server thread handle, and a shutdown flag.
-    #[allow(clippy::type_complexity)]
+    #[allow(
+        clippy::type_complexity,
+        reason = "test fixtures return several server handles and state trackers"
+    )]
     fn spawn_tombstone_couch() -> (
         String,
         std::sync::Arc<std::sync::atomic::AtomicUsize>,
@@ -4331,7 +4400,10 @@ mod tests {
         (base_db_url, conn_count, delete_count, handle, shutdown)
     }
 
-    #[allow(clippy::unused_async)]
+    #[allow(
+        clippy::unused_async,
+        reason = "fake HTTP handlers must be async to satisfy hyper's `service_fn`"
+    )]
     async fn handle_tombstone_couch_req(
         req: hyper::Request<hyper::body::Incoming>,
         now_ms: u64,
@@ -4474,7 +4546,10 @@ mod tests {
 
     /// Serve a `GET` for the file doc (with one child chunk) and `404` for the
     /// chunk id, mimicking a missing chunk.
-    #[allow(clippy::unused_async)]
+    #[allow(
+        clippy::unused_async,
+        reason = "fake HTTP handlers must be async to satisfy hyper's `service_fn`"
+    )]
     async fn handle_fake_missing_chunk_req(
         req: hyper::Request<hyper::body::Incoming>,
         file_id: &str,
@@ -4532,7 +4607,10 @@ mod tests {
     /// files with no chunks, size mismatches, duplicate or wrong-type chunk
     /// records, zero-length files, and supplied-snapshot reuse. Returns the
     /// base database URL, the server thread handle, and a shutdown flag.
-    #[allow(clippy::type_complexity)]
+    #[allow(
+        clippy::type_complexity,
+        reason = "test fixtures return several server handles and state trackers"
+    )]
     fn spawn_fake_content_couch(
         file_docs: std::collections::HashMap<String, String>,
         chunks: std::collections::HashMap<String, ChunkDoc>,
@@ -4590,7 +4668,10 @@ mod tests {
 
     /// Serve a `GET` for the matching file document JSON or chunk document from
     /// the supplied maps, `404` for anything unknown.
-    #[allow(clippy::unused_async)]
+    #[allow(
+        clippy::unused_async,
+        reason = "fake HTTP handlers must be async to satisfy hyper's `service_fn`"
+    )]
     async fn handle_fake_content_req(
         req: hyper::Request<hyper::body::Incoming>,
         file_docs: &std::collections::HashMap<String, String>,
@@ -4862,7 +4943,10 @@ mod tests {
     /// in-memory store. Any unknown `GET` is treated as a file document whose
     /// `children` point at the stored chunk ids in insertion (upload) order, so
     /// downloaded content is reassembled from the uploaded chunks.
-    #[allow(clippy::unused_async)]
+    #[allow(
+        clippy::unused_async,
+        reason = "fake HTTP handlers must be async to satisfy hyper's `service_fn`"
+    )]
     async fn handle_fake_chunk_store_req(
         req: hyper::Request<hyper::body::Incoming>,
         store: std::sync::Arc<parking_lot::Mutex<ChunkStore>>,
@@ -5175,7 +5259,10 @@ mod tests {
     /// accept (store) up to the configured number of chunk PUTs, then fail
     /// subsequent ones with `500`. GETs return stored chunks so leading chunks
     /// written before the failure remain observable.
-    #[allow(clippy::unused_async)]
+    #[allow(
+        clippy::unused_async,
+        reason = "fake HTTP handlers must be async to satisfy hyper's `service_fn`"
+    )]
     async fn handle_fake_failing_chunk_store_req(
         req: hyper::Request<hyper::body::Incoming>,
         store: std::sync::Arc<parking_lot::Mutex<ChunkStore>>,
@@ -5230,10 +5317,16 @@ mod tests {
     /// Build a well-formed `plain` `FileDoc` row body for the `_all_docs`
     /// response used by `get_all_files`. A `deleted: true` doc models a
     /// soft-delete tombstone whose chunks are still recoverable.
-    fn orphan_file_row(id: &str, children: &[&str], deleted: bool, mtime_ms: u64) -> String {
+    fn orphan_file_row(
+        id: &str,
+        children: &[&str],
+        deleted: DeletedState,
+        mtime_ms: u64,
+    ) -> String {
         let children_json = serde_json::to_string(children).expect("children json");
+        let deleted_json = matches!(deleted, DeletedState::Deleted);
         format!(
-            r#"{{"id":"{id}","key":null,"value":{{"rev":"1-{id}-rev"}},"doc":{{"_id":"{id}","_rev":"1-{id}-rev","path":"{id}","children":{children_json},"ctime":0,"mtime":{mtime_ms},"size":1,"type":"plain","deleted":{deleted},"deleted_at":{mtime_ms},"hash":""}}}}"#
+            r#"{{"id":"{id}","key":null,"value":{{"rev":"1-{id}-rev"}},"doc":{{"_id":"{id}","_rev":"1-{id}-rev","path":"{id}","children":{children_json},"ctime":0,"mtime":{mtime_ms},"size":1,"type":"plain","deleted":{deleted_json},"deleted_at":{mtime_ms},"hash":""}}}}"#
         )
     }
 
@@ -5248,7 +5341,10 @@ mod tests {
     /// `POST /_index` with success (Mango index creation), and counts
     /// `DELETE` requests (orphan collection). Returns the base database URL,
     /// a delete counter, the server thread handle, and a shutdown flag.
-    #[allow(clippy::type_complexity)]
+    #[allow(
+        clippy::type_complexity,
+        reason = "test fixtures return several server handles and state trackers"
+    )]
     fn spawn_orphan_collection_couch(
         file_rows: &[String],
         chunk_docs: &[String],
@@ -5321,7 +5417,10 @@ mod tests {
     /// Serve the endpoints used by `collect_orphan_chunks`: `_index`
     /// (index creation), `_find` (chunk enumeration), `_all_docs` (file
     /// documents for the referenced set) and `DELETE` (orphan hard-delete).
-    #[allow(clippy::unused_async)]
+    #[allow(
+        clippy::unused_async,
+        reason = "fake HTTP handlers must be async to satisfy hyper's `service_fn`"
+    )]
     async fn handle_orphan_collection_couch_req(
         req: hyper::Request<hyper::body::Incoming>,
         rows_json: std::sync::Arc<String>,
@@ -5377,8 +5476,8 @@ mod tests {
         // orphans left by a failed publication or pruned tombstone.
         let (base_db_url, delete_count, server, shutdown) = spawn_orphan_collection_couch(
             &[
-                orphan_file_row("notes/a.md", &["h:live1"], false, 1000),
-                orphan_file_row("notes/b.md", &["h:rec1"], true, 1000),
+                orphan_file_row("notes/a.md", &["h:live1"], DeletedState::Live, 1000),
+                orphan_file_row("notes/b.md", &["h:rec1"], DeletedState::Deleted, 1000),
             ],
             &[
                 orphan_chunk_json("h:live1", "1-a", 1000),

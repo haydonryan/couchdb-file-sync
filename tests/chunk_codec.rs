@@ -7,6 +7,10 @@
 use couchdb_file_sync::models::{ChunkDoc, LegacyChunkData};
 use std::path::PathBuf;
 
+#[allow(
+    clippy::panic,
+    reason = "test fixture read failure must abort with a diagnostic"
+)]
 fn fixture(name: &str) -> String {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/livesync")

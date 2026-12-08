@@ -13,7 +13,7 @@
 //! one `CouchDB` prefix, and asserts a conflict is detected. With the bug it
 //! fails (no conflict is reported and the remote edit is clobbered).
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use couchdb_file_sync::models::{IgnoreMatcher, SyncDirPath};
 use couchdb_file_sync::{CouchDb, LocalDb, SyncEngine, SyncReport};
 use std::env;
@@ -41,6 +41,10 @@ impl TestDir {
 
     /// The per-client local state DB lives under the (scanner-ignored)
     /// `.couchdb-file-sync/` subdirectory.
+    #[allow(
+        clippy::expect_used,
+        reason = "test helper must abort if creating the state dir fails"
+    )]
     fn db_path(&self) -> PathBuf {
         let dir = self.join(".couchdb-file-sync");
         fs::create_dir_all(&dir).expect("create state dir");
@@ -69,7 +73,7 @@ async fn run_sync(
     let mut engine = SyncEngine::with_ignore(
         couch,
         local,
-        SyncDirPath::new(&dir.path).expect("resolve sync dir"),
+        SyncDirPath::new(&dir.path).context("resolve sync dir")?,
         IgnoreMatcher::empty(),
     );
     engine.sync().await

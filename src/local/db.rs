@@ -9,6 +9,7 @@ use std::path::Path;
 use tracing::info;
 
 /// Local `SQLite` database for state tracking
+#[derive(Debug)]
 pub struct LocalDb {
     conn: Connection,
     /// Number of `save_file_state` writes issued (test-only; counts every
@@ -334,7 +335,10 @@ impl LocalDb {
     /// Number of `save_file_state` writes issued since this database was
     /// created (test-only).
     #[cfg(test)]
-    #[allow(clippy::missing_const_for_fn)]
+    #[allow(
+        clippy::missing_const_for_fn,
+        reason = "test-only accessor reads interior-mutable state through Cell::get"
+    )]
     pub fn save_file_state_calls(&self) -> u64 {
         self.save_file_state_calls.get()
     }
@@ -948,11 +952,20 @@ mod tests {
         Conflict::new(path.to_string(), local, remote)
     }
 
+    /// Whether the remote side of a conflict is deleted or still present.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum RemoteDeletion {
+        /// The remote file still exists.
+        Present,
+        /// The remote file is a tombstone.
+        Deleted,
+    }
+
     fn make_conflict_with_baseline(
         path: &str,
         local_couch_rev: Option<&str>,
         local_last_sync_at: DateTime<Utc>,
-        remote_deleted: bool,
+        remote_deletion: RemoteDeletion,
     ) -> Conflict {
         let mut local = make_file_state(path);
         local.couch_rev = local_couch_rev.and_then(crate::models::CouchRev::new);
@@ -962,7 +975,7 @@ mod tests {
             size: 4096,
             modified_at: Utc::now(),
             couch_rev: crate::models::CouchRev::new("1-abc").unwrap(),
-            deleted: remote_deleted,
+            deleted: remote_deletion == RemoteDeletion::Deleted,
         };
         Conflict::new(path.to_string(), local, remote)
     }
@@ -1240,7 +1253,12 @@ mod tests {
         // synthesized on the way out.
         let last_sync =
             chrono::DateTime::from_timestamp(1_700_000_000, 123_456_789).expect("valid ts");
-        let conflict = make_conflict_with_baseline("/e/e.txt", Some("1-abc"), last_sync, false);
+        let conflict = make_conflict_with_baseline(
+            "/e/e.txt",
+            Some("1-abc"),
+            last_sync,
+            RemoteDeletion::Present,
+        );
         db.store_conflict(&conflict).expect("store_conflict");
 
         let from_list = db.get_conflicts().expect("get_conflicts");
@@ -1268,7 +1286,12 @@ mod tests {
         // true instead of being hard-coded back to false on read.
         let last_sync =
             chrono::DateTime::from_timestamp(1_700_000_100, 987_654_321).expect("valid ts");
-        let conflict = make_conflict_with_baseline("/e/d.txt", Some("2-def"), last_sync, true);
+        let conflict = make_conflict_with_baseline(
+            "/e/d.txt",
+            Some("2-def"),
+            last_sync,
+            RemoteDeletion::Deleted,
+        );
         db.store_conflict(&conflict).expect("store_conflict");
 
         let from_list = db.get_conflicts().expect("get_conflicts");
@@ -1301,7 +1324,7 @@ mod tests {
                 "/reopen.txt",
                 Some("3-ghi"),
                 last_sync,
-                true,
+                RemoteDeletion::Deleted,
             ))
             .expect("store_conflict");
         }
@@ -1632,13 +1655,13 @@ mod tests {
             .unwrap();
 
         let new_prefix = identity("/root", "db", "uuid-1", "new/");
-        match db.validate_sync_identity(&new_prefix).unwrap() {
-            SyncIdentityCheck::Mismatched { stored, current } => {
-                assert_eq!(stored.prefix, "old/");
-                assert_eq!(current.prefix, "new/");
+        assert_eq!(
+            db.validate_sync_identity(&new_prefix).unwrap(),
+            SyncIdentityCheck::Mismatched {
+                stored: identity("/root", "db", "uuid-1", "old/"),
+                current: identity("/root", "db", "uuid-1", "new/"),
             }
-            other => panic!("expected Mismatched, got {other:?}"),
-        }
+        );
     }
 
     #[test]

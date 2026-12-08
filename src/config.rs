@@ -539,6 +539,10 @@ mod tests {
     use std::path::Path;
     use tempfile::TempDir;
 
+    /// Serializes tests that read or mutate process-global environment
+    /// variables so environment access cannot race across tests.
+    static ENV_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
     #[test]
     fn default_user_config_dir_uses_xdg_config_home_when_set() {
         let dir = resolve_user_config_dir(
@@ -879,6 +883,8 @@ local: /home/user/docs
 
     #[test]
     fn test_app_config_load_returns_defaults_when_no_file() {
+        // Serialize environment reads against tests that mutate it.
+        let _guard = ENV_LOCK.lock();
         // When no config file is given, load should succeed.
         let result = AppConfig::load(None);
         assert!(
@@ -890,6 +896,8 @@ local: /home/user/docs
 
     #[test]
     fn test_app_config_load_with_missing_file_path_fails_gracefully() {
+        // Serialize environment reads against tests that mutate it.
+        let _guard = ENV_LOCK.lock();
         // The config crate's File::from() requires the file to exist.
         // load() will return an error when given a nonexistent path.
         let result = AppConfig::load(Some(PathBuf::from(
@@ -905,33 +913,46 @@ local: /home/user/docs
     }
 
     #[test]
+    #[allow(
+        unsafe_code,
+        reason = "test mutates process env vars under ENV_LOCK; std::env::set_var is unsafe in edition 2024"
+    )]
     fn test_app_config_env_overrides() {
+        // Serialize environment mutation against all other environment access.
+        let _guard = ENV_LOCK.lock();
+
         // Save all potentially conflicting env vars
         let old_url = std::env::var_os("COUCHDB_FILE_SYNC__COUCHDB__URL");
         let old_interval = std::env::var_os("COUCHDB_FILE_SYNC__SYNC__POLL_INTERVAL");
         let old_log = std::env::var_os("COUCHDB_FILE_SYNC__LOGGING__LEVEL");
 
         // Clear interfering env vars
+        // SAFETY: environment mutation is serialized by ENV_LOCK, so no test reads or writes the environment concurrently.
         unsafe {
             std::env::remove_var("COUCHDB_FILE_SYNC__COUCHDB__URL");
         }
+        // SAFETY: serialized by ENV_LOCK; no concurrent environment access.
         unsafe {
             std::env::remove_var("COUCHDB_FILE_SYNC__SYNC__POLL_INTERVAL");
         }
+        // SAFETY: serialized by ENV_LOCK; no concurrent environment access.
         unsafe {
             std::env::remove_var("COUCHDB_FILE_SYNC__LOGGING__LEVEL");
         }
 
         // --- Test 1: Env vars override defaults ---
+        // SAFETY: serialized by ENV_LOCK; no concurrent environment access.
         unsafe {
             std::env::set_var(
                 "COUCHDB_FILE_SYNC__COUCHDB__URL",
                 "https://couch.example.com:6984",
             );
         }
+        // SAFETY: serialized by ENV_LOCK; no concurrent environment access.
         unsafe {
             std::env::set_var("COUCHDB_FILE_SYNC__SYNC__POLL_INTERVAL", "120");
         }
+        // SAFETY: serialized by ENV_LOCK; no concurrent environment access.
         unsafe {
             std::env::set_var("COUCHDB_FILE_SYNC__LOGGING__LEVEL", "debug");
         }
@@ -959,6 +980,7 @@ logging:
         .unwrap();
 
         // Env var overrides file value
+        // SAFETY: serialized by ENV_LOCK; no concurrent environment access.
         unsafe {
             std::env::set_var("COUCHDB_FILE_SYNC__SYNC__POLL_INTERVAL", "200");
         }
@@ -975,28 +997,34 @@ logging:
 
         // --- Restore original env vars ---
         if let Some(v) = old_url {
+            // SAFETY: serialized by ENV_LOCK; no concurrent environment access.
             unsafe {
                 std::env::set_var("COUCHDB_FILE_SYNC__COUCHDB__URL", v);
             }
         } else {
+            // SAFETY: serialized by ENV_LOCK; no concurrent environment access.
             unsafe {
                 std::env::remove_var("COUCHDB_FILE_SYNC__COUCHDB__URL");
             }
         }
         if let Some(v) = old_interval {
+            // SAFETY: serialized by ENV_LOCK; no concurrent environment access.
             unsafe {
                 std::env::set_var("COUCHDB_FILE_SYNC__SYNC__POLL_INTERVAL", v);
             }
         } else {
+            // SAFETY: serialized by ENV_LOCK; no concurrent environment access.
             unsafe {
                 std::env::remove_var("COUCHDB_FILE_SYNC__SYNC__POLL_INTERVAL");
             }
         }
         if let Some(v) = old_log {
+            // SAFETY: serialized by ENV_LOCK; no concurrent environment access.
             unsafe {
                 std::env::set_var("COUCHDB_FILE_SYNC__LOGGING__LEVEL", v);
             }
         } else {
+            // SAFETY: serialized by ENV_LOCK; no concurrent environment access.
             unsafe {
                 std::env::remove_var("COUCHDB_FILE_SYNC__LOGGING__LEVEL");
             }
@@ -1092,8 +1120,15 @@ credentials:
     // ---- Environment reference interpolation ----
 
     #[test]
+    #[allow(
+        unsafe_code,
+        reason = "test mutates process env vars under ENV_LOCK; std::env::set_var is unsafe in edition 2024"
+    )]
     fn test_load_interpolates_env_references() {
+        // Serialize environment mutation against all other environment access.
+        let _guard = ENV_LOCK.lock();
         let old = std::env::var_os("CFS_TEST_PASSWORD");
+        // SAFETY: environment mutation is serialized by ENV_LOCK, so no test reads or writes the environment concurrently.
         unsafe {
             std::env::set_var("CFS_TEST_PASSWORD", "s3cret-value");
         }
@@ -1122,14 +1157,23 @@ couchdb:
         );
 
         match old {
+            // SAFETY: serialized by ENV_LOCK; no concurrent environment access.
             Some(v) => unsafe { std::env::set_var("CFS_TEST_PASSWORD", v) },
+            // SAFETY: serialized by ENV_LOCK; no concurrent environment access.
             None => unsafe { std::env::remove_var("CFS_TEST_PASSWORD") },
         }
     }
 
     #[test]
+    #[allow(
+        unsafe_code,
+        reason = "test mutates process env vars under ENV_LOCK; std::env::set_var is unsafe in edition 2024"
+    )]
     fn test_load_fails_explicitly_on_missing_env_reference() {
-        // Ensure the referenced variable is unset so the failure is deterministc.
+        // Serialize environment mutation against all other environment access.
+        let _guard = ENV_LOCK.lock();
+        // Ensure the referenced variable is unset so the failure is deterministic.
+        // SAFETY: environment mutation is serialized by ENV_LOCK, so no test reads or writes the environment concurrently.
         unsafe {
             std::env::remove_var("CFS_TEST_MISSING");
         }
@@ -1156,12 +1200,20 @@ couchdb:
     }
 
     #[test]
+    #[allow(
+        unsafe_code,
+        reason = "test mutates process env vars under ENV_LOCK; std::env::set_var is unsafe in edition 2024"
+    )]
     fn test_load_diagnostics_never_leak_secret_values() {
+        // Serialize environment mutation against all other environment access.
+        let _guard = ENV_LOCK.lock();
         // A present secret in the environment must never surface in an error
         // diagnostic produced while resolving a *different* reference.
+        // SAFETY: environment mutation is serialized by ENV_LOCK, so no test reads or writes the environment concurrently.
         unsafe {
             std::env::set_var("CFS_TEST_SECRET", "super-secret-token");
         }
+        // SAFETY: serialized by ENV_LOCK; no concurrent environment access.
         unsafe {
             std::env::remove_var("CFS_TEST_MISSING_OTHER");
         }
@@ -1190,6 +1242,7 @@ couchdb:
             "error diagnostics must not leak secret values: {msg}"
         );
 
+        // SAFETY: serialized by ENV_LOCK; no concurrent environment access.
         unsafe {
             std::env::remove_var("CFS_TEST_SECRET");
         }

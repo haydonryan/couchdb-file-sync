@@ -15,6 +15,7 @@ use crate::models::Conflict;
 use anyhow::Result;
 use std::pin::Pin;
 use std::time::Duration;
+use tracing::warn;
 
 /// Default per-request timeout for notification HTTP calls. A hung remote
 /// endpoint must not block synchronization forever, so every notifier request
@@ -34,7 +35,10 @@ pub struct HttpResponse {
 /// calls and script success, failure or slowness so delivery behaviour can be
 /// verified without network access. The boxed-future shape keeps the trait
 /// object-safe so a notifier can hold an `Arc<dyn HttpSender>`.
-#[allow(clippy::manual_async_fn)] // dyn-compatible trait requires boxing.
+#[allow(
+    clippy::manual_async_fn,
+    reason = "dyn-compatible trait requires boxing the future"
+)]
 pub trait HttpSender: Send + Sync {
     /// POST a JSON body to `url`, applying `headers`.
     fn post_json<'a>(
@@ -62,6 +66,7 @@ pub trait HttpSender: Send + Sync {
 
 /// [`HttpSender`] backed by a real `reqwest` client whose requests are bounded
 /// by a timeout so a hung notifier cannot block sync.
+#[derive(Debug)]
 pub struct ReqwestSender {
     client: reqwest::Client,
 }
@@ -76,16 +81,18 @@ impl ReqwestSender {
     /// Build a sender with an explicit request timeout (tests use a short one
     /// so a hung endpoint is exercised quickly).
     ///
-    /// # Panics
-    ///
-    /// Panics if `reqwest` cannot build an HTTP client (only possible with an
-    /// invalid TLS backend).
+    /// If `reqwest` cannot build a client with the requested timeout (e.g. an
+    /// invalid TLS backend), this falls back to the default client rather than
+    /// panicking; the fallback client may use `reqwest`'s default timeout.
     #[must_use]
     pub fn with_timeout(timeout: Duration) -> Self {
         let client = reqwest::Client::builder()
             .timeout(timeout)
             .build()
-            .expect("reqwest client build must not fail");
+            .unwrap_or_else(|err| {
+                warn!("Failed to build HTTP client with timeout ({err}); using default client");
+                reqwest::Client::new()
+            });
         Self { client }
     }
 }
@@ -156,7 +163,10 @@ impl HttpSender for ReqwestSender {
 /// Implemented by [`crate::telegram::TelegramNotifier`] and
 /// [`crate::matrix::MatrixNotifier`] so the delivery-tracking orchestration in
 /// `cli::commands` is channel-agnostic and testable with fakes.
-#[allow(clippy::manual_async_fn)] // dyn-compatible trait requires boxing.
+#[allow(
+    clippy::manual_async_fn,
+    reason = "dyn-compatible trait requires boxing the future"
+)]
 pub trait ConflictNotifier: Send + Sync {
     /// Notify about a batch of new conflicts, returning an error (or timing
     /// out) when delivery fails so the caller can keep it retryable.

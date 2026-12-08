@@ -45,6 +45,18 @@ pub struct MatrixNotifier {
     sender: Arc<dyn HttpSender>,
 }
 
+impl std::fmt::Debug for MatrixNotifier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MatrixNotifier")
+            .field("homeserver_url", &self.homeserver_url)
+            .field("access_token", &"<redacted>")
+            .field("room_id", &self.room_id)
+            .field("message_type", &self.message_type)
+            .field("sender", &"<dyn HttpSender>")
+            .finish()
+    }
+}
+
 impl MatrixNotifier {
     /// Create a new Matrix notifier backed by a timed real HTTP transport.
     #[must_use]

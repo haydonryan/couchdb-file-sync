@@ -11,7 +11,7 @@ pub use file::{
     ChangeFingerprint, ChunkCodec, ChunkDoc, CouchRev, DocType, FileDoc, FileState,
     LegacyChunkData, RemoteState, TimestampMillis,
 };
-pub use ignore::IgnoreMatcher;
+pub use ignore::{IgnoreMatcher, PathKind};
 pub use path::SyncDirPath;
 pub use primitives::{
     Checkpoint, DatabaseName, DownloadCount, FileSize, RemotePath, SyncIdentity, TouchBucket,
