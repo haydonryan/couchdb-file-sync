@@ -18,7 +18,7 @@ tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "sync", "ti
 # CouchDB client
 # Use rustls (no OpenSSL/system TLS) so the Nix source build stays hermetic —
 # the default native-tls feature pulls openssl-sys.
-couch_rs = { version = "0.13", default-features = false, features = ["derive", "rustls-tls"] }
+couch_rs = { version = "0.14", default-features = false, features = ["derive", "rustls-tls"] }
 
 # Serialization
 serde = { version = "1.0", features = ["derive"] }
@@ -65,7 +65,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 tracing-appender = "0.2"
 
 # Path utilities
-walkdir = "3.0"
+walkdir = "3.1"
 
 # OS-backed file locking (root/state ownership guard)
 fs4 = "1.1"
