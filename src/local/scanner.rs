@@ -820,30 +820,25 @@ mod tests {
         );
 
         let meta = std::fs::metadata(&file_path).unwrap();
-        // Record the file's change fingerprint (Unix ctime) as of the original
-        // content, so the mtime-preserving rewrite below is detected by the
-        // ctime bump. `FileState::new` also records a RECENT last_sync_at (now)
-        // while the file mtime is in the past, so on platforms without a
-        // fingerprint the conservative fallback (mtime older than last_sync)
-        // detects the rewrite the same way.
+        // Inject a fixed, older change fingerprint (Unix ctime) for the stored
+        // state instead of waiting for a real kernel ctime bump. Coarse-
+        // granularity filesystems can leave ctime unchanged within the same
+        // timestamp tick, so a sleep-based bump is load-sensitive and flaky
+        // (story #6418). The injected fingerprint deliberately differs from
+        // the on-disk fingerprint, so the scanner must re-hash. On platforms
+        // without change evidence the stored fingerprint stays `None` and
+        // `FileState::new` records a RECENT `last_sync_at` while the file mtime
+        // is in the past, so the conservative fallback re-hashes too.
         let mut stored = FileState::new(
             "preserved.txt".to_string(),
             "a".repeat(64), // marker hash: only present if reused
             meta.len(),
             meta.modified().unwrap().into(),
         );
-        stored.change_fingerprint = ChangeFingerprint::from_metadata(&meta);
-
-        // Some CI/container filesystems expose only 1-second (or coarser)
-        // change-time granularity. The stored fingerprint was just captured
-        // within the current second, so a rewrite performed immediately would
-        // often land in the SAME second and the ctime would not observably
-        // advance — the scan would (wrongly) reuse the stored hash and this
-        // test would flake. Sleeping across a second boundary guarantees the
-        // rewrite's ctime is strictly later than the captured fingerprint on
-        // any filesystem with second-or-finer granularity, so the re-hash is
-        // deterministic while still exercising the real ctime-bump mechanism.
-        std::thread::sleep(Duration::from_millis(1100));
+        #[cfg(unix)]
+        {
+            stored.change_fingerprint = Some(ChangeFingerprint { secs: 1, nanos: 0 });
+        }
 
         // Overwrite with different content but the SAME size, then restore the
         // exact same past mtime, as a mtime-preserving tool would.
@@ -857,10 +852,10 @@ mod tests {
         // mtime and size still match the stored state...
         assert_eq!(state.modified_at, stored.modified_at);
         assert_eq!(state.size, stored.size);
-        // ...but the rewrite bumped the change fingerprint (Unix ctime), so the
-        // hash must be recomputed and the content change detected. (On
-        // platforms without a fingerprint, the mtime being older than the
-        // stored last_sync_at triggers the conservative fallback instead.)
+        // ...but the injected stored fingerprint differs from the on-disk
+        // fingerprint, so the hash must be recomputed and the content change
+        // detected. (On platforms without a fingerprint, the mtime being older
+        // than the stored last_sync_at triggers the conservative fallback.)
         assert_ne!(
             state.hash, stored.hash,
             "preserved past mtime + same size must still be re-hashed"

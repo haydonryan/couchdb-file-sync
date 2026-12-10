@@ -19,8 +19,27 @@ use couchdb_file_sync::{CouchDb, LocalDb, SyncEngine, SyncReport};
 use std::env;
 use std::fs;
 use std::fs::FileTimes;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// Fixed mtimes injected through the filesystem seam (`File::set_times`) so
+/// conflict decisions never depend on the real clock or on filesystem
+/// timestamp granularity. All values are distinct: the seed, A's stale edit,
+/// and B's edit each get their own fixed second, far away from the real
+/// download-time mtime.
+const SEED_MTIME_SECS: u64 = 1_000_000_000;
+const A_STALE_MTIME_SECS: u64 = 999_000_000;
+const B_EDIT_MTIME_SECS: u64 = 1_000_000_001;
+
+/// Write `content` and inject a fixed mtime via the filesystem seam instead of
+/// leaving the write's real-clock timestamp, so scan/triage decisions are
+/// deterministic under load.
+fn write_with_fixed_mtime(path: &Path, content: &str, mtime_secs: u64) -> Result<()> {
+    fs::write(path, content)?;
+    fs::File::open(path)?
+        .set_times(FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(mtime_secs)))?;
+    Ok(())
+}
 
 struct TestDir {
     path: PathBuf,
@@ -107,8 +126,8 @@ async fn stale_remote_mtime_does_not_mask_conflict() -> Result<()> {
     let dir_b = TestDir::new("conflict-mtime-b")?;
 
     let test_result: Result<()> = async {
-        // Step 1 — A seeds the remote with "hello".
-        fs::write(dir_a.join("f.txt"), "hello")?;
+        // Step 1 — A seeds the remote with "hello" at a fixed mtime.
+        write_with_fixed_mtime(&dir_a.join("f.txt"), "hello", SEED_MTIME_SECS)?;
         let rep = run_sync(
             &dir_a,
             &url,
@@ -141,12 +160,11 @@ async fn stale_remote_mtime_does_not_mask_conflict() -> Result<()> {
         );
         assert_eq!(fs::read_to_string(dir_b.join("f.txt"))?, "hello");
 
-        // Step 3 — A edits f.txt but with a STALE/preserved mtime (simulating
-        // cp -p / rsync -t / git checkout / touch -t that keep an old mtime).
-        // A's upload stores that stale mtime on the remote doc (rev -> R2).
-        fs::write(dir_a.join("f.txt"), "hello-A-v2")?;
-        let stale = SystemTime::now() - Duration::from_hours(48);
-        fs::File::open(dir_a.join("f.txt"))?.set_times(FileTimes::new().set_modified(stale))?;
+        // Step 3 — A edits f.txt but with an explicitly injected STALE mtime
+        // (simulating cp -p / rsync -t / git checkout / touch -t that preserve
+        // an old mtime). A's upload stores that fixed stale mtime on the remote
+        // doc (rev -> R2); no real-clock timestamp is involved.
+        write_with_fixed_mtime(&dir_a.join("f.txt"), "hello-A-v2", A_STALE_MTIME_SECS)?;
         let rep = run_sync(
             &dir_a,
             &url,
@@ -159,10 +177,10 @@ async fn stale_remote_mtime_does_not_mask_conflict() -> Result<()> {
         assert_eq!(rep.uploaded.0, 1, "A uploads its v2 edit");
         assert_eq!(rep.conflicts, 0, "A's own edit is not a conflict");
 
-        // Step 4 — B edits f.txt locally (mtime now) and syncs. Both sides have
-        // now changed to different content and the remote revision differs from
-        // B's stored revision.
-        fs::write(dir_b.join("f.txt"), "hello-B-v2")?;
+        // Step 4 — B edits f.txt locally at its own fixed mtime and syncs.
+        // Both sides have now changed to different content and the remote
+        // revision differs from B's stored revision.
+        write_with_fixed_mtime(&dir_b.join("f.txt"), "hello-B-v2", B_EDIT_MTIME_SECS)?;
         let rep = run_sync(
             &dir_b,
             &url,
@@ -173,14 +191,14 @@ async fn stale_remote_mtime_does_not_mask_conflict() -> Result<()> {
         )
         .await?;
 
-        // Finding #1: this must be a conflict. Because A's remote mtime is
-        // stale (older than B's last_sync_at), `remote_is_newer` returns false
-        // and B silently uploads its own edit over A's — losing A's change with
-        // no conflict and no error.
+        // Regression: this must be a conflict. A's remote doc carries a stale
+        // fixed mtime older than B's last_sync_at, but the authoritative
+        // revision differs from B's stored revision, so the stale mtime must
+        // not mask the remote edit as unchanged.
         assert_eq!(
             rep.conflicts, 1,
             "both sides changed to different content at different revisions must \
-             surface a conflict, not a silent local overwrite (finding #1)"
+             surface a conflict, not a silent local overwrite"
         );
 
         // The remote edit from A must have survived. With the bug it is gone.
@@ -194,9 +212,18 @@ async fn stale_remote_mtime_does_not_mask_conflict() -> Result<()> {
             3,
         )
         .await?;
-        let content = couch
-            .get_file_content(&couch.get_remote_path("f.txt"))
-            .await?;
+        let remote_path = couch.get_remote_path("f.txt");
+        let doc = couch
+            .get_file(&remote_path)
+            .await?
+            .context("remote doc for f.txt must exist")?;
+        assert_eq!(
+            doc.mtime.as_u64(),
+            A_STALE_MTIME_SECS * 1000,
+            "A's upload must carry the injected fixed stale mtime, not a real \
+             filesystem timestamp"
+        );
+        let content = couch.get_file_content(&remote_path).await?;
         assert_eq!(
             String::from_utf8_lossy(&content),
             "hello-A-v2",
