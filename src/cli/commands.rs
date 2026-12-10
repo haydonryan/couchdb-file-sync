@@ -5372,4 +5372,1499 @@ mod tests {
             "must explicitly restart the service after install: {calls}"
         );
     }
+
+    // ── init / install helpers ────────────────────────────────────────────
+
+    #[test]
+    fn init_fresh_directory_creates_state_db_and_default_ignore() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("sync-root");
+        init(&root, None, None, PathConfigured::Configured)
+            .expect("init must create a fresh sync directory");
+
+        assert!(
+            root.join(".couchdb-file-sync").join("state.db").exists(),
+            "init must create the state database"
+        );
+        let ignore = std::fs::read_to_string(root.join(".sync-ignore")).unwrap();
+        assert!(
+            ignore.contains(".couchdb-file-sync/"),
+            "default ignore must protect the internal state dir: {ignore}"
+        );
+        assert!(ignore.contains("node_modules/"));
+    }
+
+    #[test]
+    fn init_returns_early_when_new_state_db_already_exists() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("sync-root");
+        std::fs::create_dir_all(root.join(".couchdb-file-sync")).unwrap();
+        std::fs::write(root.join(".couchdb-file-sync").join("state.db"), "sentinel").unwrap();
+
+        init(&root, None, None, PathConfigured::Configured).unwrap();
+
+        assert!(
+            !root.join(".sync-ignore").exists(),
+            "an already-initialized root must not create a default ignore file"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join(".couchdb-file-sync").join("state.db")).unwrap(),
+            "sentinel",
+            "init must not overwrite an existing state database"
+        );
+    }
+
+    #[test]
+    fn init_returns_early_when_only_legacy_state_db_exists() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("sync-root");
+        std::fs::create_dir_all(root.join(".couchfs")).unwrap();
+        std::fs::write(root.join(".couchfs").join("state.db"), "legacy").unwrap();
+
+        init(&root, None, None, PathConfigured::Configured).unwrap();
+
+        assert!(
+            !root.join(".sync-ignore").exists(),
+            "a legacy-initialized root must not create a default ignore file"
+        );
+        assert!(root.join(".couchfs").join("state.db").exists());
+    }
+
+    #[test]
+    fn init_preserves_existing_custom_ignore_file() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("sync-root");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join(".sync-ignore"), "# custom\nsecret/\n").unwrap();
+
+        init(&root, None, None, PathConfigured::Configured).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(root.join(".sync-ignore")).unwrap(),
+            "# custom\nsecret/\n",
+            "init must never overwrite a user-authored ignore file"
+        );
+    }
+
+    // ── notification notifier construction ────────────────────────────────
+
+    fn telegram_credentials(token: &str, chat: &str) -> TelegramCredentials {
+        TelegramCredentials {
+            bot_token: token.into(),
+            chat_id: chat.into(),
+        }
+    }
+
+    fn matrix_credentials(url: &str, token: &str, room: &str) -> MatrixCredentials {
+        MatrixCredentials {
+            homeserver_url: url.into(),
+            access_token: token.into(),
+            room_id: room.into(),
+        }
+    }
+
+    #[test]
+    fn telegram_conflict_notifier_requires_both_fields_nonempty() {
+        let mut config = AppConfig::default();
+        config.notifications.telegram.credentials = Some(telegram_credentials("tok", "chat"));
+        let notifier = telegram_conflict_notifier(&config).expect("complete credentials");
+        let debug = format!("{notifier:?}");
+        assert!(debug.contains("chat_id: \"chat\""), "got: {debug}");
+
+        config.notifications.telegram.credentials = Some(telegram_credentials("", "chat"));
+        assert!(
+            telegram_conflict_notifier(&config).is_none(),
+            "empty bot token must not build a notifier"
+        );
+
+        config.notifications.telegram.credentials = Some(telegram_credentials("tok", ""));
+        assert!(
+            telegram_conflict_notifier(&config).is_none(),
+            "empty chat id must not build a notifier"
+        );
+
+        config.notifications.telegram.credentials = None;
+        assert!(telegram_conflict_notifier(&config).is_none());
+    }
+
+    #[test]
+    fn telegram_error_notifier_respects_notify_on_sync_error() {
+        let mut config = AppConfig::default();
+        config.notifications.telegram.credentials = Some(telegram_credentials("tok", "chat"));
+
+        config.notifications.notify_on_sync_error = false;
+        assert!(
+            telegram_error_notifier(&config).is_none(),
+            "disabled error notifications must not build a notifier"
+        );
+
+        config.notifications.notify_on_sync_error = true;
+        let notifier = telegram_error_notifier(&config).expect("enabled error notifications");
+        assert!(format!("{notifier:?}").contains("chat_id: \"chat\""));
+
+        config.notifications.telegram.credentials = Some(telegram_credentials("tok", ""));
+        assert!(telegram_error_notifier(&config).is_none());
+    }
+
+    #[test]
+    fn matrix_conflict_notifier_requires_all_fields_nonempty() {
+        let mut config = AppConfig::default();
+        config.notifications.matrix.message_type = MatrixMessageType::Text;
+        config.notifications.matrix.credentials = Some(matrix_credentials(
+            "https://mx.example.com",
+            "tok",
+            "!room:example.com",
+        ));
+        let notifier = matrix_conflict_notifier(&config).expect("complete credentials");
+        let debug = format!("{notifier:?}");
+        assert!(
+            debug.contains("homeserver_url: \"https://mx.example.com\""),
+            "got: {debug}"
+        );
+        assert!(
+            debug.contains("room_id: \"!room:example.com\""),
+            "got: {debug}"
+        );
+        assert!(debug.contains("message_type: \"m.text\""), "got: {debug}");
+
+        config.notifications.matrix.credentials =
+            Some(matrix_credentials("", "tok", "!room:example.com"));
+        assert!(matrix_conflict_notifier(&config).is_none());
+        config.notifications.matrix.credentials = Some(matrix_credentials(
+            "https://mx.example.com",
+            "",
+            "!room:example.com",
+        ));
+        assert!(matrix_conflict_notifier(&config).is_none());
+        config.notifications.matrix.credentials =
+            Some(matrix_credentials("https://mx.example.com", "tok", ""));
+        assert!(matrix_conflict_notifier(&config).is_none());
+        config.notifications.matrix.credentials = None;
+        assert!(matrix_conflict_notifier(&config).is_none());
+    }
+
+    #[test]
+    fn matrix_error_notifier_respects_notify_on_sync_error() {
+        let mut config = AppConfig::default();
+        config.notifications.matrix.credentials = Some(matrix_credentials(
+            "https://mx.example.com",
+            "tok",
+            "!room:example.com",
+        ));
+
+        config.notifications.notify_on_sync_error = false;
+        assert!(
+            matrix_error_notifier(&config).is_none(),
+            "disabled error notifications must not build a Matrix notifier"
+        );
+
+        config.notifications.notify_on_sync_error = true;
+        let notifier = matrix_error_notifier(&config).expect("enabled error notifications");
+        assert!(format!("{notifier:?}").contains("room_id: \"!room:example.com\""));
+
+        config.notifications.matrix.credentials =
+            Some(matrix_credentials("", "tok", "!room:example.com"));
+        assert!(matrix_error_notifier(&config).is_none());
+        config.notifications.matrix.credentials = Some(matrix_credentials(
+            "https://mx.example.com",
+            "",
+            "!room:example.com",
+        ));
+        assert!(matrix_error_notifier(&config).is_none());
+        config.notifications.matrix.credentials =
+            Some(matrix_credentials("https://mx.example.com", "tok", ""));
+        assert!(matrix_error_notifier(&config).is_none());
+        config.notifications.matrix.credentials = None;
+        assert!(matrix_error_notifier(&config).is_none());
+    }
+
+    #[test]
+    fn require_matrix_credentials_rejects_missing_incomplete_and_whitespace() {
+        let mut config = AppConfig::default();
+        assert!(
+            require_matrix_credentials(&config).is_err(),
+            "absent credentials must fail closed"
+        );
+
+        config.notifications.matrix.credentials = Some(matrix_credentials(
+            "https://mx.example.com",
+            "",
+            "!room:example.com",
+        ));
+        assert!(require_matrix_credentials(&config).is_err());
+
+        config.notifications.matrix.credentials =
+            Some(matrix_credentials("  ", "tok", "!room:example.com"));
+        assert!(
+            require_matrix_credentials(&config).is_err(),
+            "whitespace-only fields must be treated as incomplete"
+        );
+
+        config.notifications.matrix.credentials = Some(matrix_credentials(
+            "https://mx.example.com",
+            "tok",
+            "!room:example.com",
+        ));
+        let credentials = require_matrix_credentials(&config).expect("complete credentials");
+        assert_eq!(credentials.homeserver_url, "https://mx.example.com");
+        assert_eq!(credentials.access_token, "tok");
+        assert_eq!(credentials.room_id, "!room:example.com");
+    }
+
+    // ── systemctl path + PATH quoting ──────────────────────────────────────
+
+    #[test]
+    #[allow(
+        unsafe_code,
+        reason = "test mutates COUCHDB_FILE_SYNC_SYSTEMCTL under INSTALL_ENV_LOCK; std::env::set_var is unsafe in edition 2024"
+    )]
+    fn systemctl_path_env_override_and_empty_fallback() {
+        let _guard = INSTALL_ENV_LOCK.lock();
+        let old = std::env::var_os("COUCHDB_FILE_SYNC_SYSTEMCTL");
+
+        // SAFETY: INSTALL_ENV_LOCK serializes env mutation; no concurrent test
+        // reads or writes env vars.
+        unsafe {
+            std::env::set_var("COUCHDB_FILE_SYNC_SYSTEMCTL", "/opt/custom/systemctl");
+        }
+        assert_eq!(systemctl_path(), PathBuf::from("/opt/custom/systemctl"));
+
+        // SAFETY: INSTALL_ENV_LOCK serializes env mutation; no concurrent test
+        // reads or writes env vars.
+        unsafe {
+            std::env::set_var("COUCHDB_FILE_SYNC_SYSTEMCTL", "");
+        }
+        assert_eq!(
+            systemctl_path(),
+            PathBuf::from("systemctl"),
+            "an empty override must fall back to systemctl on PATH"
+        );
+
+        // SAFETY: INSTALL_ENV_LOCK serializes env mutation; no concurrent test
+        // reads or writes env vars.
+        unsafe {
+            std::env::remove_var("COUCHDB_FILE_SYNC_SYSTEMCTL");
+        }
+        assert_eq!(systemctl_path(), PathBuf::from("systemctl"));
+
+        restore_env_var("COUCHDB_FILE_SYNC_SYSTEMCTL", old);
+    }
+
+    #[test]
+    fn systemd_quote_path_list_joins_and_quotes() {
+        let quoted =
+            systemd_quote_path_list(&[PathBuf::from("/opt/bin"), PathBuf::from("/usr/bin")]);
+        assert_eq!(quoted, "\"/opt/bin:/usr/bin\"");
+        assert!(
+            !quoted.is_empty(),
+            "joined PATH list must not be replaced by an empty string"
+        );
+    }
+
+    #[test]
+    fn systemd_quote_path_list_falls_back_when_join_is_invalid() {
+        // On Unix, join_paths rejects a component containing the separator.
+        let quoted = systemd_quote_path_list(&[PathBuf::from("bad:path")]);
+        assert_eq!(quoted, "\"/usr/local/bin:/usr/bin:/bin\"");
+    }
+
+    // ── remove_if_exists ───────────────────────────────────────────────────
+
+    #[test]
+    fn remove_if_exists_removes_file_and_ignores_missing() {
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("artifact");
+        std::fs::write(&file, "data").unwrap();
+
+        remove_if_exists(&file).expect("existing file must be removed");
+        assert!(!file.exists());
+        remove_if_exists(&file).expect("a missing file is a no-op");
+    }
+
+    #[test]
+    fn remove_if_exists_propagates_non_not_found_errors() {
+        let dir = TempDir::new().unwrap();
+        let dir_path = dir.path().join("directory");
+        std::fs::create_dir_all(&dir_path).unwrap();
+
+        let err = remove_if_exists(&dir_path)
+            .expect_err("remove_file on a directory must surface an error");
+        assert!(
+            format!("{err:#}").contains("Failed to remove"),
+            "got: {err:#}"
+        );
+    }
+
+    // ── conflicts_for / status_summary ─────────────────────────────────────
+
+    fn root_with_state_db(dir: &TempDir) -> PathBuf {
+        let root = dir.path().join("sync-root");
+        std::fs::create_dir_all(root.join(".couchdb-file-sync")).unwrap();
+        root
+    }
+
+    #[test]
+    fn conflicts_for_reads_stored_conflicts() {
+        let dir = TempDir::new().unwrap();
+        let root = root_with_state_db(&dir);
+        let db_path = root.join(".couchdb-file-sync").join("state.db");
+        let db = LocalDb::open(&db_path).unwrap();
+        db.store_conflict(&make_conflict("/a.txt", "2-abc"))
+            .unwrap();
+        drop(db);
+
+        let conflicts = conflicts_for(&root).expect("stored conflict must be read");
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(conflicts[0].path, "/a.txt");
+    }
+
+    #[test]
+    fn conflicts_for_errors_when_state_db_cannot_open() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("missing-root");
+        assert!(
+            conflicts_for(&root).is_err(),
+            "a root without a state database must surface an error"
+        );
+    }
+
+    #[test]
+    fn status_summary_reports_counts_conflicts_and_checkpoint() {
+        let dir = TempDir::new().unwrap();
+        let root = root_with_state_db(&dir);
+        std::fs::write(root.join("a.txt"), "a").unwrap();
+        std::fs::write(root.join("b.txt"), "b").unwrap();
+        let db_path = root.join(".couchdb-file-sync").join("state.db");
+        let db = LocalDb::open(&db_path).unwrap();
+        db.save_file_state(&FileState::new(
+            "a.txt".to_string(),
+            "hash-a".to_string(),
+            1,
+            Utc::now(),
+        ))
+        .unwrap();
+        db.store_conflict(&make_conflict("/a.txt", "2-abc"))
+            .unwrap();
+        db.save_checkpoint("7-seq").unwrap();
+        drop(db);
+
+        let summary = status_summary(&root).expect("status must read state");
+        assert_eq!(summary.sync_directory, root);
+        assert_eq!(summary.tracked_files, 1);
+        assert_eq!(summary.pending_conflicts, 1);
+        assert_eq!(summary.last_seq.as_deref(), Some("7-seq"));
+        assert!(summary.last_sync.is_some());
+        // WalkDir counts every regular file, including the state database.
+        assert_eq!(summary.local_files, 3);
+    }
+
+    // ── sync mapping validation / binding ──────────────────────────────────
+
+    #[test]
+    fn validate_sync_mapping_bound_matched_and_mismatched() {
+        let db = LocalDb::open_in_memory().unwrap();
+        let identity = SyncIdentity::new("/root", "db", "uuid-1", "notes/");
+
+        // Fresh state binds conservatively and persists the binding.
+        validate_sync_mapping(&db, &identity, PersistBind::Persist).expect("fresh bind");
+        assert_eq!(db.get_sync_identity().unwrap(), Some(identity.clone()));
+
+        // Same identity matches without error.
+        validate_sync_mapping(&db, &identity, PersistBind::Persist).expect("matched");
+
+        // A changed mapping must fail closed.
+        let changed = SyncIdentity::new("/root", "db", "uuid-2", "notes/");
+        let err = validate_sync_mapping(&db, &changed, PersistBind::Persist)
+            .expect_err("changed mapping must be rejected");
+        assert!(
+            format!("{err:#}").contains("Sync mapping changed"),
+            "got: {err:#}"
+        );
+    }
+
+    #[test]
+    fn validate_sync_mapping_read_only_does_not_persist_bind() {
+        let db = LocalDb::open_in_memory().unwrap();
+        let identity = SyncIdentity::new("/root", "db", "uuid-1", "notes/");
+
+        validate_sync_mapping(&db, &identity, PersistBind::ReadOnly)
+            .expect("read-only validation of fresh state");
+        assert_eq!(
+            db.get_sync_identity().unwrap(),
+            None,
+            "read-only validation must never write the binding"
+        );
+    }
+
+    #[test]
+    fn bind_sync_mapping_persists_identity() {
+        let db = LocalDb::open_in_memory().unwrap();
+        let identity = SyncIdentity::new("/root", "db", "uuid-1", "notes/");
+        bind_sync_mapping(&db, &identity).expect("bind");
+        assert_eq!(db.get_sync_identity().unwrap(), Some(identity));
+    }
+
+    // ── install helpers ────────────────────────────────────────────────────
+
+    fn install_paths_in(dir: &TempDir) -> InstallPaths {
+        let base = dir.path();
+        InstallPaths {
+            bin_dir: base.join("bin"),
+            binary_path: base.join("bin").join("couchdb-file-sync"),
+            config_dir: base.join("config"),
+            config_file: base.join("config").join("couchdb-file-sync.yaml"),
+            systemd_user_dir: base.join("systemd").join("user"),
+            service_file: base.join("systemd").join("user").join(SYSTEMD_UNIT_NAME),
+        }
+    }
+
+    #[test]
+    fn write_service_file_writes_rendered_unit() {
+        let dir = TempDir::new().unwrap();
+        let paths = install_paths_in(&dir);
+        std::fs::create_dir_all(&paths.systemd_user_dir).unwrap();
+
+        write_service_file(&paths).expect("service file must be written");
+
+        let content = std::fs::read_to_string(&paths.service_file).unwrap();
+        assert!(content.contains("ExecStart="), "got: {content}");
+        assert!(content.contains("Environment=PATH="), "got: {content}");
+        assert!(content.contains("[Service]"), "got: {content}");
+        assert!(content.contains("daemon"), "got: {content}");
+    }
+
+    #[test]
+    #[allow(
+        unsafe_code,
+        reason = "test mutates COUCHDB_FILE_SYNC_SYSTEMCTL under INSTALL_ENV_LOCK; std::env::set_var is unsafe in edition 2024"
+    )]
+    fn stop_and_disable_service_propagates_manager_failure() {
+        let dir = TempDir::new().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        // The requested disable fails, but `status` succeeds: the unit exists,
+        // so the failure is a real manager error and must not be ignored.
+        let fake = bin.join("systemctl");
+        std::fs::write(
+            &fake,
+            "#!/bin/sh\n[ \"$2\" = \"status\" ] && exit 0 || exit 1\n",
+        )
+        .unwrap();
+        set_mode(&fake, 0o755).unwrap();
+
+        let _guard = INSTALL_ENV_LOCK.lock();
+        let old = std::env::var_os("COUCHDB_FILE_SYNC_SYSTEMCTL");
+        // SAFETY: INSTALL_ENV_LOCK serializes env mutation; no concurrent test
+        // reads or writes env vars.
+        unsafe {
+            std::env::set_var("COUCHDB_FILE_SYNC_SYSTEMCTL", &fake);
+        }
+
+        let result = stop_and_disable_service();
+        restore_env_var("COUCHDB_FILE_SYNC_SYSTEMCTL", old);
+
+        assert!(
+            result.is_err(),
+            "a real manager failure must not be swallowed by uninstall"
+        );
+    }
+
+    #[test]
+    #[allow(
+        unsafe_code,
+        reason = "test mutates HOME under INSTALL_ENV_LOCK; std::env::set_var is unsafe in edition 2024"
+    )]
+    fn install_paths_detect_treats_empty_xdg_vars_as_unset() {
+        let dir = TempDir::new().unwrap();
+        let _guard = INSTALL_ENV_LOCK.lock();
+        let old_home = std::env::var_os("HOME");
+        let old_bin = std::env::var_os("XDG_BIN_HOME");
+        let old_config = std::env::var_os("XDG_CONFIG_HOME");
+
+        // SAFETY: INSTALL_ENV_LOCK serializes env mutation; no concurrent test
+        // reads or writes env vars.
+        unsafe {
+            std::env::set_var("HOME", dir.path());
+            std::env::set_var("XDG_BIN_HOME", "");
+            std::env::set_var("XDG_CONFIG_HOME", "");
+        }
+
+        let paths = InstallPaths::detect().expect("HOME is set");
+        assert_eq!(paths.bin_dir, dir.path().join(".local").join("bin"));
+        assert_eq!(
+            paths.systemd_user_dir,
+            dir.path().join(".config").join("systemd").join("user")
+        );
+        assert_eq!(
+            paths.binary_path,
+            dir.path().join(".local/bin/couchdb-file-sync")
+        );
+
+        restore_env_var("HOME", old_home);
+        restore_env_var("XDG_BIN_HOME", old_bin);
+        restore_env_var("XDG_CONFIG_HOME", old_config);
+    }
+
+    #[test]
+    #[allow(
+        unsafe_code,
+        reason = "test removes HOME under INSTALL_ENV_LOCK; std::env::remove_var is unsafe in edition 2024"
+    )]
+    fn install_and_uninstall_services_fail_closed_without_home() {
+        let _guard = INSTALL_ENV_LOCK.lock();
+        let old_home = std::env::var_os("HOME");
+        // SAFETY: INSTALL_ENV_LOCK serializes env mutation; no concurrent test
+        // reads or writes env vars.
+        unsafe {
+            std::env::remove_var("HOME");
+        }
+
+        let install = install_user_service();
+        let uninstall = uninstall_user_service();
+        restore_env_var("HOME", old_home);
+
+        assert!(
+            install.is_err(),
+            "install must fail closed when HOME is unavailable"
+        );
+        assert!(
+            uninstall.is_err(),
+            "uninstall must fail closed when HOME is unavailable"
+        );
+    }
+
+    // ── Live reconciliation / producer guard ──────────────────────────────
+
+    #[test]
+    fn reconcile_mark_dirty_records_path_as_pending() {
+        let mut reconcile = Reconcile::new(Duration::ZERO);
+        assert!(!reconcile.pending());
+        reconcile.mark_dirty("failed.txt");
+        assert!(reconcile.pending());
+        assert!(reconcile.dirty.contains("failed.txt"));
+    }
+
+    #[tokio::test]
+    async fn live_producer_guard_shutdown_cancels_and_joins_tasks() {
+        let completed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let completed_clone = completed.clone();
+        let handle = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            completed_clone.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        let mut guard = LiveProducerGuard::new(vec![handle]);
+
+        guard.shutdown().await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            !completed.load(std::sync::atomic::Ordering::SeqCst),
+            "shutdown must abort owned producer tasks before they complete"
+        );
+    }
+
+    #[tokio::test]
+    async fn attempt_live_reconciliation_runs_due_pending_sync_and_resets() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = SyncDirPath::new(dir.path()).unwrap();
+        std::fs::write(root.as_path().join("pending.txt"), "data").unwrap();
+        let mut engine = SyncEngine::with_ignore(
+            CouchDb::for_test_with_canned("prefix/", CannedCouch::default()),
+            LocalDb::open_in_memory().unwrap(),
+            root.clone(),
+            IgnoreMatcher::empty(),
+        );
+        let mut reconcile = Reconcile::new(Duration::ZERO);
+        reconcile.mark_dirty("pending.txt");
+        let config = AppConfig::default();
+        let ignore_policy = Arc::new(RwLock::new(IgnoreMatcher::empty()));
+
+        attempt_live_reconciliation(
+            &mut engine,
+            Some(&mut reconcile),
+            &config,
+            dir.path(),
+            &ignore_policy,
+        )
+        .await;
+
+        assert!(
+            !reconcile.pending(),
+            "a successful reconciliation must clear pending work"
+        );
+        assert!(
+            engine
+                .get_file_state("pending.txt")
+                .await
+                .unwrap()
+                .is_some(),
+            "the pending local file must be synced by the reconciliation pass"
+        );
+    }
+
+    #[tokio::test]
+    async fn attempt_live_reconciliation_skips_when_nothing_is_pending() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = SyncDirPath::new(dir.path()).unwrap();
+        std::fs::write(root.as_path().join("untracked.txt"), "data").unwrap();
+        let mut engine = SyncEngine::with_ignore(
+            CouchDb::for_test_with_canned("prefix/", CannedCouch::default()),
+            LocalDb::open_in_memory().unwrap(),
+            root.clone(),
+            IgnoreMatcher::empty(),
+        );
+        // Due but not pending: no reconciliation work should run.
+        let mut reconcile = Reconcile::new(Duration::ZERO);
+        assert!(reconcile.due());
+        assert!(!reconcile.pending());
+        let config = AppConfig::default();
+        let ignore_policy = Arc::new(RwLock::new(IgnoreMatcher::empty()));
+
+        attempt_live_reconciliation(
+            &mut engine,
+            Some(&mut reconcile),
+            &config,
+            dir.path(),
+            &ignore_policy,
+        )
+        .await;
+
+        assert!(
+            engine
+                .get_file_state("untracked.txt")
+                .await
+                .unwrap()
+                .is_none(),
+            "a non-pending reconciliation must not run a sync cycle"
+        );
+    }
+
+    #[tokio::test]
+    async fn apply_live_remote_write_materializes_remote_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = SyncDirPath::new(dir.path()).unwrap();
+        let remote = "prefix/a.txt";
+        let content = b"abc";
+        let canned = CannedCouch {
+            metadata: std::collections::HashMap::from([(
+                remote.to_string(),
+                FileDoc::new(remote.to_string(), String::new(), 3),
+            )]),
+            contents: std::collections::HashMap::from([(remote.to_string(), content.to_vec())]),
+            ..Default::default()
+        };
+        let mut engine = SyncEngine::with_ignore(
+            CouchDb::for_test_with_canned("prefix/", canned),
+            LocalDb::open_in_memory().unwrap(),
+            root.clone(),
+            IgnoreMatcher::empty(),
+        );
+        let mut touched = TouchTracker::new();
+        let change = Change::remote_created(
+            remote.to_string(),
+            "remote-hash".to_string(),
+            3,
+            Utc::now(),
+            "1-a".to_string(),
+        );
+
+        apply_live_remote_write(&mut engine, &mut touched, "a.txt", &change)
+            .await
+            .expect("live remote write");
+
+        assert_eq!(
+            std::fs::read(root.as_path().join("a.txt")).unwrap(),
+            content,
+            "an applied remote write must materialize the remote bytes locally"
+        );
+    }
+
+    #[tokio::test]
+    async fn live_sync_path_surfaces_unreachable_couchdb() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = SyncDirPath::new(dir.path()).unwrap();
+        let mut config = AppConfig::default();
+        config.couchdb.url = "http://127.0.0.1:1".to_string();
+        let result = live_sync_path(root.as_path().to_path_buf(), config).await;
+        assert!(
+            result.is_err(),
+            "live sync must fail closed when the CouchDB connection fails"
+        );
+    }
+
+    // ── build_live_sync_engine / sync_identity_for ────────────────────────
+
+    fn spawn_db_info_couch(
+        uuid: &'static str,
+    ) -> (
+        String,
+        std::thread::JoinHandle<()>,
+        Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind db info couch");
+        let addr = listener.local_addr().expect("db info couch addr");
+        let base_db_url = format!("http://{addr}");
+        let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let shutdown_thread = shutdown.clone();
+        let handle = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("db info couch runtime");
+            runtime.block_on(async move {
+                listener
+                    .set_nonblocking(true)
+                    .expect("set db info couch nonblocking");
+                let listener =
+                    tokio::net::TcpListener::from_std(listener).expect("db info couch listener");
+                loop {
+                    if shutdown_thread.load(std::sync::atomic::Ordering::SeqCst) {
+                        break;
+                    }
+                    match tokio::time::timeout(Duration::from_millis(10), listener.accept()).await {
+                        Ok(Ok((stream, _))) => {
+                            let service = hyper::service::service_fn(move |req| {
+                                handle_db_info_couch_req(req, uuid)
+                            });
+                            tokio::spawn(async move {
+                                let io = hyper_util::rt::TokioIo::new(stream);
+                                let _ = hyper::server::conn::http1::Builder::new()
+                                    .serve_connection(io, service)
+                                    .await;
+                            });
+                        }
+                        Ok(Err(_)) => break,
+                        Err(_elapsed) => {}
+                    }
+                }
+            });
+        });
+        (base_db_url, handle, shutdown)
+    }
+
+    #[allow(
+        clippy::unused_async,
+        reason = "fake HTTP handlers must be async to satisfy hyper's `service_fn`"
+    )]
+    async fn handle_db_info_couch_req(
+        req: hyper::Request<hyper::body::Incoming>,
+        uuid: &'static str,
+    ) -> Result<hyper::Response<http_body_util::Full<hyper::body::Bytes>>, hyper::Error> {
+        let mut response =
+            hyper::Response::new(http_body_util::Full::new(hyper::body::Bytes::new()));
+        match req.method().clone() {
+            hyper::Method::GET => {
+                *response.body_mut() = http_body_util::Full::new(hyper::body::Bytes::from(
+                    format!(r#"{{"uuid":"{uuid}","update_seq":0}}"#),
+                ));
+            }
+            hyper::Method::PUT => {
+                *response.status_mut() = hyper::StatusCode::CREATED;
+                *response.body_mut() =
+                    http_body_util::Full::new(hyper::body::Bytes::from_static(br#"{"ok":true}"#));
+            }
+            hyper::Method::DELETE => {
+                *response.body_mut() =
+                    http_body_util::Full::new(hyper::body::Bytes::from_static(br#"{"ok":true}"#));
+            }
+            _ => {
+                *response.status_mut() = hyper::StatusCode::NOT_FOUND;
+            }
+        }
+        Ok(response)
+    }
+
+    #[tokio::test]
+    async fn sync_identity_for_uses_couchdb_uuid_and_normalized_prefix() {
+        let (base, server, shutdown) = spawn_db_info_couch("uuid-123");
+        let couch = CouchDb::new(&base, None, None, "test_db", "prefix/", 30, 3)
+            .await
+            .expect("connect to fake db");
+        let dir = TempDir::new().unwrap();
+        let root = SyncDirPath::new(dir.path()).unwrap();
+
+        let identity = sync_identity_for(&couch, &root, "test_db", "/notes/")
+            .await
+            .expect("identity");
+
+        shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
+        server.join().expect("db info couch join");
+
+        assert_eq!(identity.db_uuid, "uuid-123");
+        assert_eq!(identity.database, "test_db");
+        assert_eq!(identity.prefix, "notes/");
+        assert_eq!(identity.root, root.as_path().display().to_string());
+    }
+
+    #[tokio::test]
+    async fn build_live_sync_engine_applies_retention_and_orphan_grace_bounds() {
+        let (base, server, shutdown) = spawn_db_info_couch("uuid-123");
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("root");
+        std::fs::create_dir_all(root.join(".couchdb-file-sync")).unwrap();
+
+        // Zero means disabled for both optional windows.
+        let mut config = AppConfig::default();
+        config.couchdb.url = base.clone();
+        config.couchdb.database = "test_db".to_string();
+        config.couchdb.remote_path = "prefix/".to_string();
+        config.sync.tombstone_retention_secs = 0;
+        config.sync.orphan_chunk_grace_secs = 0;
+        let (_, engine) = build_live_sync_engine(&root, &config)
+            .await
+            .expect("build live engine");
+        let debug = format!("{engine:?}");
+        assert!(debug.contains("tombstone_retention: None"), "got: {debug}");
+        assert!(debug.contains("orphan_chunk_grace: None"), "got: {debug}");
+
+        // A positive window enables the bound.
+        config.sync.tombstone_retention_secs = 1;
+        config.sync.orphan_chunk_grace_secs = 2;
+        let (_, engine) = build_live_sync_engine(&root, &config)
+            .await
+            .expect("build live engine");
+        let debug = format!("{engine:?}");
+        assert!(
+            debug.contains("tombstone_retention: Some(1s)"),
+            "got: {debug}"
+        );
+        assert!(
+            debug.contains("orphan_chunk_grace: Some(2s)"),
+            "got: {debug}"
+        );
+
+        shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
+        server.join().expect("db info couch join");
+    }
+
+    // ── run_remote_changes ───────────────────────────────────────────────
+
+    fn spawn_changes_couch() -> (
+        String,
+        std::thread::JoinHandle<()>,
+        Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind changes couch");
+        let addr = listener.local_addr().expect("changes couch addr");
+        let base_db_url = format!("http://{addr}");
+        let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let shutdown_thread = shutdown.clone();
+        let handle = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("changes couch runtime");
+            runtime.block_on(async move {
+                listener
+                    .set_nonblocking(true)
+                    .expect("set changes couch nonblocking");
+                let listener =
+                    tokio::net::TcpListener::from_std(listener).expect("changes couch listener");
+                loop {
+                    if shutdown_thread.load(std::sync::atomic::Ordering::SeqCst) {
+                        break;
+                    }
+                    match tokio::time::timeout(Duration::from_millis(10), listener.accept()).await {
+                        Ok(Ok((stream, _))) => {
+                            let service = hyper::service::service_fn(handle_changes_couch_req);
+                            tokio::spawn(async move {
+                                let io = hyper_util::rt::TokioIo::new(stream);
+                                let _ = hyper::server::conn::http1::Builder::new()
+                                    .serve_connection(io, service)
+                                    .await;
+                            });
+                        }
+                        Ok(Err(_)) => break,
+                        Err(_elapsed) => {}
+                    }
+                }
+            });
+        });
+        (base_db_url, handle, shutdown)
+    }
+
+    #[allow(
+        clippy::unused_async,
+        reason = "fake HTTP handlers must be async to satisfy hyper's `service_fn`"
+    )]
+    async fn handle_changes_couch_req(
+        req: hyper::Request<hyper::body::Incoming>,
+    ) -> Result<hyper::Response<http_body_util::Full<hyper::body::Bytes>>, hyper::Error> {
+        let mut response =
+            hyper::Response::new(http_body_util::Full::new(hyper::body::Bytes::new()));
+        let path = req.uri().path().to_string();
+        match req.method().clone() {
+            hyper::Method::GET if path.ends_with("/_changes") => {
+                *response.body_mut() = http_body_util::Full::new(hyper::body::Bytes::from_static(
+                    br#"{"results":[{"id":"prefix/a.txt","seq":"1-a","doc":{"_id":"prefix/a.txt","_rev":"1-a","path":"prefix/a.txt","type":"plain","hash":"h","size":3,"children":[],"ctime":1,"mtime":1,"deleted_at":0,"deleted":false},"changes":[{"rev":"1-a"}]}],"last_seq":"1-a"}"#,
+                ));
+            }
+            hyper::Method::GET => {
+                *response.body_mut() = http_body_util::Full::new(hyper::body::Bytes::from_static(
+                    br#"{"uuid":"uuid-123","update_seq":0}"#,
+                ));
+            }
+            hyper::Method::PUT => {
+                *response.status_mut() = hyper::StatusCode::CREATED;
+                *response.body_mut() =
+                    http_body_util::Full::new(hyper::body::Bytes::from_static(br#"{"ok":true}"#));
+            }
+            _ => {
+                *response.status_mut() = hyper::StatusCode::NOT_FOUND;
+            }
+        }
+        Ok(response)
+    }
+
+    #[tokio::test]
+    async fn run_remote_changes_delivers_entries_and_stops_when_consumer_closes() {
+        let (base, server, shutdown) = spawn_changes_couch();
+        let mut config = AppConfig::default();
+        config.couchdb.url = base;
+        config.couchdb.database = "test_db".to_string();
+        config.couchdb.remote_path = "prefix/".to_string();
+
+        let (tx, mut rx) = mpsc::channel::<ChangeFeedEntry>(1);
+        let (ack_tx, ack_rx) = mpsc::channel::<String>(1);
+        let (reconcile_tx, _reconcile_rx) = mpsc::channel::<()>(1);
+
+        let handle = tokio::spawn(run_remote_changes(
+            config,
+            "0".to_string(),
+            tx,
+            ack_rx,
+            reconcile_tx,
+        ));
+
+        let entry = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("feed must deliver an entry")
+            .expect("entry present");
+        assert_eq!(entry.seq, "1-a");
+        assert_eq!(entry.change.path(), "prefix/a.txt");
+
+        // Acknowledge the applied entry so the feed advances, then close the
+        // consumer channel so the next send fails and the feed exits cleanly.
+        ack_tx.send("1-a".to_string()).await.unwrap();
+        drop(rx);
+        let result = tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("feed must exit when the consumer closes")
+            .expect("join");
+        assert!(result.is_ok(), "a closed consumer is a clean exit");
+
+        shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
+        server.join().expect("changes couch join");
+    }
+
+    #[tokio::test]
+    async fn run_local_watcher_emits_a_change_and_exits_when_consumer_closes() {
+        let dir = TempDir::new().unwrap();
+        let root = SyncDirPath::new(dir.path()).unwrap();
+        let policy = Arc::new(RwLock::new(IgnoreMatcher::empty()));
+        let reload: Arc<dyn Fn() -> anyhow::Result<IgnoreMatcher> + Send + Sync> =
+            Arc::new(|| Ok(IgnoreMatcher::empty()));
+        let (tx, mut rx) = mpsc::channel::<Change>(10);
+        let (overflow_tx, _overflow_rx) = mpsc::channel::<()>(1);
+
+        let handle = tokio::spawn(run_local_watcher(
+            root.clone(),
+            policy,
+            Vec::new(),
+            reload,
+            20,
+            tx,
+            overflow_tx,
+        ));
+
+        // Let the watcher initialize before mutating the tree.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        std::fs::write(root.as_path().join("new.txt"), "data").unwrap();
+
+        let change = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .expect("watcher must emit a change")
+            .expect("change present");
+        assert_eq!(change.path(), "new.txt");
+
+        drop(rx);
+        // A further event is needed so the loop attempts a send to the closed
+        // consumer and exits instead of blocking on the next watcher event.
+        std::fs::write(root.as_path().join("second.txt"), "more").unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(3), handle)
+            .await
+            .expect("watcher must exit when the consumer closes")
+            .expect("join");
+        assert!(result.is_ok(), "a closed consumer is a clean exit");
+    }
+
+    // ── TouchTracker membership/bounds ───────────────────────────────────
+
+    #[test]
+    fn touch_tracker_contains_only_marked_paths() {
+        let mut t = TouchTracker::new();
+        assert!(!t.contains("a.txt"));
+        t.mark_content("a.txt", "hash".to_string());
+        assert!(t.contains("a.txt"));
+        assert!(!t.contains("b.txt"));
+    }
+
+    #[test]
+    fn touch_tracker_mark_bounds_entries_to_exactly_fifty() {
+        let mut t = TouchTracker::new();
+        for i in 0..80 {
+            t.mark_content(&format!("f{i}.txt"), format!("hash-{i}"));
+        }
+        assert_eq!(t.entries.len(), 50);
+        assert!(t.contains("f79.txt"));
+        assert!(!t.contains("f0.txt"));
+    }
+
+    // ── handle_remote_change revision/delete arbitration ─────────────────
+
+    fn remote_file_canned(remote: &str, content: &[u8]) -> CannedCouch {
+        CannedCouch {
+            metadata: std::collections::HashMap::from([(
+                remote.to_string(),
+                FileDoc::new(remote.to_string(), String::new(), content.len() as u64),
+            )]),
+            contents: std::collections::HashMap::from([(remote.to_string(), content.to_vec())]),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn handle_remote_change_skips_echo_when_revision_matches() {
+        let dir = TempDir::new().unwrap();
+        let root = SyncDirPath::new(dir.path()).unwrap();
+        let local = LocalDb::open_in_memory().unwrap();
+        local
+            .save_file_state(&FileState {
+                path: "a.txt".to_string(),
+                hash: "local".to_string(),
+                size: 3,
+                modified_at: Utc::now(),
+                couch_rev: Some(CouchRev::new("1-a").unwrap()),
+                last_sync_at: Utc::now(),
+                change_fingerprint: None,
+            })
+            .unwrap();
+        let mut engine = SyncEngine::with_ignore(
+            CouchDb::for_test_with_canned("prefix/", remote_file_canned("prefix/a.txt", b"abc")),
+            local,
+            root.clone(),
+            IgnoreMatcher::empty(),
+        );
+        let mut touched = TouchTracker::new();
+        let entry = ChangeFeedEntry {
+            change: Change::remote_created(
+                "prefix/a.txt".to_string(),
+                "h".to_string(),
+                3,
+                Utc::now(),
+                "1-a".to_string(),
+            ),
+            seq: "1-a".to_string(),
+        };
+        handle_remote_change(&mut engine, &mut touched, &IgnoreMatcher::empty(), entry)
+            .await
+            .expect("echo handling");
+        assert!(
+            !root.as_path().join("a.txt").exists(),
+            "a remote echo matching the stored revision must not be downloaded"
+        );
+    }
+
+    #[tokio::test]
+    async fn handle_remote_change_applies_edit_when_revision_differs() {
+        let dir = TempDir::new().unwrap();
+        let root = SyncDirPath::new(dir.path()).unwrap();
+        let local = LocalDb::open_in_memory().unwrap();
+        local
+            .save_file_state(&FileState {
+                path: "a.txt".to_string(),
+                hash: "old".to_string(),
+                size: 3,
+                modified_at: Utc::now(),
+                couch_rev: Some(CouchRev::new("1-old").unwrap()),
+                last_sync_at: Utc::now(),
+                change_fingerprint: None,
+            })
+            .unwrap();
+        let mut engine = SyncEngine::with_ignore(
+            CouchDb::for_test_with_canned("prefix/", remote_file_canned("prefix/a.txt", b"abc")),
+            local,
+            root.clone(),
+            IgnoreMatcher::empty(),
+        );
+        let mut touched = TouchTracker::new();
+        let entry = ChangeFeedEntry {
+            change: Change::remote_created(
+                "prefix/a.txt".to_string(),
+                "h".to_string(),
+                3,
+                Utc::now(),
+                "2-new".to_string(),
+            ),
+            seq: "2-new".to_string(),
+        };
+        handle_remote_change(&mut engine, &mut touched, &IgnoreMatcher::empty(), entry)
+            .await
+            .expect("edit handling");
+        assert_eq!(
+            std::fs::read(root.as_path().join("a.txt")).unwrap(),
+            b"abc",
+            "a remote revision change must be downloaded"
+        );
+    }
+
+    #[tokio::test]
+    async fn handle_remote_change_protects_same_mtime_local_edit_on_delete() {
+        let dir = TempDir::new().unwrap();
+        let root = SyncDirPath::new(dir.path()).unwrap();
+        let file = root.as_path().join("a.txt");
+        std::fs::write(&file, "edited").unwrap();
+        let modified_at = std::fs::metadata(&file).unwrap().modified().unwrap().into();
+        let local = LocalDb::open_in_memory().unwrap();
+        local
+            .save_file_state(&FileState {
+                path: "a.txt".to_string(),
+                hash: "stored-old".to_string(),
+                size: 6,
+                modified_at,
+                couch_rev: Some(CouchRev::new("1-old").unwrap()),
+                last_sync_at: Utc::now(),
+                change_fingerprint: None,
+            })
+            .unwrap();
+        let mut engine = SyncEngine::with_ignore(
+            CouchDb::for_test_with_canned("prefix/", CannedCouch::default()),
+            local,
+            root.clone(),
+            IgnoreMatcher::empty(),
+        );
+        let mut touched = TouchTracker::new();
+        let entry = ChangeFeedEntry {
+            change: Change::remote_deleted(
+                "prefix/a.txt".to_string(),
+                Some(Utc::now()),
+                Some("2-del".to_string()),
+            ),
+            seq: "2-del".to_string(),
+        };
+        handle_remote_change(&mut engine, &mut touched, &IgnoreMatcher::empty(), entry)
+            .await
+            .expect("delete arbitration");
+        assert!(
+            file.exists(),
+            "a same-mtime local content edit must be protected from remote deletion"
+        );
+        assert_eq!(
+            engine.get_conflicts().await.unwrap().len(),
+            1,
+            "the delete/edit race must be recorded as a conflict"
+        );
+    }
+
+    #[tokio::test]
+    async fn handle_local_change_arbitrates_delete_against_remote_edit() {
+        let dir = TempDir::new().unwrap();
+        let root = SyncDirPath::new(dir.path()).unwrap();
+        std::fs::write(root.as_path().join("a.txt"), "local").unwrap();
+        let local = LocalDb::open_in_memory().unwrap();
+        local
+            .save_file_state(&FileState {
+                path: "a.txt".to_string(),
+                hash: "local".to_string(),
+                size: 5,
+                modified_at: Utc::now(),
+                couch_rev: Some(CouchRev::new("1-old").unwrap()),
+                last_sync_at: Utc::now(),
+                change_fingerprint: None,
+            })
+            .unwrap();
+        let remote = "prefix/a.txt";
+        let mut remote_doc = FileDoc::new(remote.to_string(), "remote-hash".to_string(), 6);
+        remote_doc.rev = Some("2-new".to_string());
+        let canned = CannedCouch {
+            metadata: std::collections::HashMap::from([(remote.to_string(), remote_doc)]),
+            contents: std::collections::HashMap::from([(remote.to_string(), b"remote".to_vec())]),
+            ..Default::default()
+        };
+        let mut engine = SyncEngine::with_ignore(
+            CouchDb::for_test_with_canned("prefix/", canned),
+            local,
+            root.clone(),
+            IgnoreMatcher::empty(),
+        );
+        let touched = TouchTracker::new();
+        let change = Change::local_deleted("a.txt".to_string());
+
+        handle_local_change(&mut engine, None, &touched, &change)
+            .await
+            .expect("delete arbitration");
+
+        assert_eq!(
+            engine.get_conflicts().await.unwrap().len(),
+            1,
+            "the delete/edit race must be recorded as a conflict"
+        );
+    }
+
+    // ── daemon_sync retention/orphan wiring ──────────────────────────────
+
+    fn spawn_daemon_couch() -> (
+        String,
+        std::thread::JoinHandle<()>,
+        Arc<std::sync::atomic::AtomicBool>,
+        Arc<std::sync::atomic::AtomicUsize>,
+        Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind daemon couch");
+        let addr = listener.local_addr().expect("daemon couch addr");
+        let base_db_url = format!("http://{addr}");
+        let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let shutdown_thread = shutdown.clone();
+        let index_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let delete_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let index_thread = index_count.clone();
+        let delete_thread = delete_count.clone();
+        let handle = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("daemon couch runtime");
+            runtime.block_on(async move {
+                listener
+                    .set_nonblocking(true)
+                    .expect("set daemon couch nonblocking");
+                let listener =
+                    tokio::net::TcpListener::from_std(listener).expect("daemon couch listener");
+                loop {
+                    if shutdown_thread.load(std::sync::atomic::Ordering::SeqCst) {
+                        break;
+                    }
+                    match tokio::time::timeout(Duration::from_millis(10), listener.accept()).await {
+                        Ok(Ok((stream, _))) => {
+                            let index = index_thread.clone();
+                            let delete = delete_thread.clone();
+                            let service = hyper::service::service_fn(move |req| {
+                                handle_daemon_couch_req(req, index.clone(), delete.clone())
+                            });
+                            tokio::spawn(async move {
+                                let io = hyper_util::rt::TokioIo::new(stream);
+                                let _ = hyper::server::conn::http1::Builder::new()
+                                    .serve_connection(io, service)
+                                    .await;
+                            });
+                        }
+                        Ok(Err(_)) => break,
+                        Err(_elapsed) => {}
+                    }
+                }
+            });
+        });
+        (base_db_url, handle, shutdown, index_count, delete_count)
+    }
+
+    #[allow(
+        clippy::unused_async,
+        reason = "fake HTTP handlers must be async to satisfy hyper's `service_fn`"
+    )]
+    async fn handle_daemon_couch_req(
+        req: hyper::Request<hyper::body::Incoming>,
+        index_count: Arc<std::sync::atomic::AtomicUsize>,
+        delete_count: Arc<std::sync::atomic::AtomicUsize>,
+    ) -> Result<hyper::Response<http_body_util::Full<hyper::body::Bytes>>, hyper::Error> {
+        let mut response =
+            hyper::Response::new(http_body_util::Full::new(hyper::body::Bytes::new()));
+        let path = req.uri().path().to_string();
+        match req.method().clone() {
+            hyper::Method::POST if path.ends_with("_all_docs") => {
+                *response.body_mut() =
+                    http_body_util::Full::new(hyper::body::Bytes::from_static(
+                        br#"{"total_rows":1,"offset":0,"rows":[{"id":"prefix/dead.txt","key":"prefix/dead.txt","value":{"rev":"1-a"},"doc":{"_id":"prefix/dead.txt","_rev":"1-a","path":"prefix/dead.txt","type":"plain","hash":"h","size":0,"children":[],"ctime":1,"mtime":1,"deleted_at":1,"deleted":true}}]}"#,
+                    ));
+            }
+            hyper::Method::POST if path.ends_with("_index") => {
+                index_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                *response.status_mut() = hyper::StatusCode::CREATED;
+                *response.body_mut() = http_body_util::Full::new(hyper::body::Bytes::from_static(
+                    br#"{"ok":true,"result":"created"}"#,
+                ));
+            }
+            hyper::Method::GET if path.ends_with("_changes") => {
+                *response.body_mut() =
+                    http_body_util::Full::new(hyper::body::Bytes::from_static(
+                        br#"{"results":[{"id":"prefix/dead.txt","seq":"1-a","deleted":true,"changes":[{"rev":"1-a"}],"doc":{"_id":"prefix/dead.txt","_rev":"1-a","path":"prefix/dead.txt","type":"plain","hash":"h","size":0,"children":[],"ctime":1,"mtime":1,"deleted_at":1,"deleted":true}}],"last_seq":"1-a"}"#,
+                    ));
+            }
+            hyper::Method::GET => {
+                *response.body_mut() =
+                    http_body_util::Full::new(hyper::body::Bytes::from_static(
+                        br#"{"uuid":"uuid-123","cluster":{"q":1,"n":1,"w":1,"r":1},"compact_running":false,"db_name":"test_db","disk_format_version":8,"doc_count":1,"doc_del_count":1,"instance_start_time":"0","purge_seq":"0","sizes":{"file":0,"external":0,"active":0},"update_seq":"1","props":{}}"#,
+                    ));
+            }
+            hyper::Method::DELETE => {
+                delete_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                *response.body_mut() =
+                    http_body_util::Full::new(hyper::body::Bytes::from_static(br#"{"ok":true}"#));
+            }
+            hyper::Method::PUT => {
+                *response.status_mut() = hyper::StatusCode::CREATED;
+                *response.body_mut() = http_body_util::Full::new(hyper::body::Bytes::from_static(
+                    br#"{"ok":true,"id":"prefix/a.txt","rev":"1-abc"}"#,
+                ));
+            }
+            _ => {
+                *response.status_mut() = hyper::StatusCode::NOT_FOUND;
+            }
+        }
+        Ok(response)
+    }
+
+    fn daemon_config(base: String) -> AppConfig {
+        let mut config = AppConfig::default();
+        config.couchdb.url = base;
+        config.couchdb.database = "test_db".to_string();
+        config.couchdb.remote_path = "prefix/".to_string();
+        config
+    }
+
+    #[tokio::test]
+    async fn daemon_sync_disabled_retention_and_grace_skip_prune_and_orphan() {
+        let (base, server, shutdown, index, delete) = spawn_daemon_couch();
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("root");
+        std::fs::create_dir_all(root.join(".couchdb-file-sync")).unwrap();
+        let mut config = daemon_config(base);
+        config.sync.tombstone_retention_secs = 0;
+        config.sync.orphan_chunk_grace_secs = 0;
+
+        daemon_sync(&root, &config).await.expect("daemon sync");
+
+        shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
+        server.join().expect("daemon couch join");
+        assert_eq!(
+            index.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "disabled orphan grace must not create the chunk index"
+        );
+        assert_eq!(
+            delete.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "disabled tombstone retention must not prune"
+        );
+    }
+
+    #[tokio::test]
+    async fn daemon_sync_enabled_retention_and_grace_run_prune_and_orphan() {
+        let (base, server, shutdown, index, delete) = spawn_daemon_couch();
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("root");
+        std::fs::create_dir_all(root.join(".couchdb-file-sync")).unwrap();
+        let mut config = daemon_config(base);
+        config.sync.tombstone_retention_secs = 1;
+        config.sync.orphan_chunk_grace_secs = 1;
+
+        daemon_sync(&root, &config).await.expect("daemon sync");
+
+        shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
+        server.join().expect("daemon couch join");
+        assert_eq!(
+            index.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "enabled orphan grace must create the chunk index once"
+        );
+        assert!(
+            delete.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+            "enabled tombstone retention must prune the old tombstone"
+        );
+    }
+
+    #[tokio::test]
+    async fn live_producer_guard_drop_aborts_owned_tasks() {
+        let completed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let completed_clone = completed.clone();
+        let handle = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            completed_clone.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        {
+            let _guard = LiveProducerGuard::new(vec![handle]);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            !completed.load(std::sync::atomic::Ordering::SeqCst),
+            "dropping the guard must abort owned producer tasks"
+        );
+    }
+
+    #[tokio::test]
+    async fn supervise_live_worker_surfaces_unreachable_couchdb_after_budget() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("root");
+        std::fs::create_dir_all(root.join(".couchdb-file-sync")).unwrap();
+        let mut config = AppConfig::default();
+        config.couchdb.url = "http://127.0.0.1:1".to_string();
+        let result = supervise_live_worker(root.clone(), config).await;
+        assert!(
+            result.is_err(),
+            "the supervisor must surface a source failure after exhausting its restart budget"
+        );
+    }
+
+    #[tokio::test]
+    async fn sync_disabled_retention_and_grace_skip_prune_and_orphan() {
+        let (base, server, shutdown, index, delete) = spawn_daemon_couch();
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut config = daemon_config(base);
+        config.sync.tombstone_retention_secs = 0;
+        config.sync.orphan_chunk_grace_secs = 0;
+
+        sync(root, config, SyncMode::Apply)
+            .await
+            .expect("apply sync");
+
+        shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
+        server.join().expect("daemon couch join");
+        assert_eq!(
+            index.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "disabled orphan grace must not create the chunk index"
+        );
+        assert_eq!(
+            delete.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "disabled tombstone retention must not prune"
+        );
+    }
+
+    #[tokio::test]
+    async fn sync_enabled_retention_and_grace_run_prune_and_orphan() {
+        let (base, server, shutdown, index, delete) = spawn_daemon_couch();
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut config = daemon_config(base);
+        config.sync.tombstone_retention_secs = 1;
+        config.sync.orphan_chunk_grace_secs = 1;
+
+        sync(root, config, SyncMode::Apply)
+            .await
+            .expect("apply sync");
+
+        shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
+        server.join().expect("daemon couch join");
+        assert_eq!(
+            index.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "enabled orphan grace must create the chunk index once"
+        );
+        assert!(
+            delete.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+            "enabled tombstone retention must prune the old tombstone"
+        );
+    }
 }

@@ -5582,4 +5582,855 @@ mod tests {
             "exactly one orphan should be hard-deleted this pass"
         );
     }
+
+    // ── Direct hotspot unit tests (missed-mutant coverage) ───────────────
+
+    fn spawn_json_couch(
+        status: u16,
+        body: &'static str,
+    ) -> (
+        String,
+        std::thread::JoinHandle<()>,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind json couch");
+        let addr = listener.local_addr().expect("json couch addr");
+        let base_db_url = format!("http://{addr}/test_db");
+        let shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let shutdown_thread = shutdown.clone();
+        let handle = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("json couch runtime");
+            runtime.block_on(async move {
+                listener
+                    .set_nonblocking(true)
+                    .expect("set json couch nonblocking");
+                let listener =
+                    tokio::net::TcpListener::from_std(listener).expect("json couch listener");
+                loop {
+                    if shutdown_thread.load(std::sync::atomic::Ordering::SeqCst) {
+                        break;
+                    }
+                    match tokio::time::timeout(Duration::from_millis(10), listener.accept()).await {
+                        Ok(Ok((stream, _))) => {
+                            let service = hyper::service::service_fn(move |req| {
+                                handle_json_couch_req(req, status, body)
+                            });
+                            tokio::spawn(async move {
+                                let io = hyper_util::rt::TokioIo::new(stream);
+                                let _ = hyper::server::conn::http1::Builder::new()
+                                    .serve_connection(io, service)
+                                    .await;
+                            });
+                        }
+                        Ok(Err(_)) => break,
+                        Err(_elapsed) => {}
+                    }
+                }
+            });
+        });
+        (base_db_url, handle, shutdown)
+    }
+
+    #[allow(
+        clippy::unused_async,
+        reason = "fake HTTP handlers must be async to satisfy hyper's `service_fn`"
+    )]
+    async fn handle_json_couch_req(
+        _req: hyper::Request<hyper::body::Incoming>,
+        status: u16,
+        body: &'static str,
+    ) -> Result<hyper::Response<http_body_util::Full<hyper::body::Bytes>>, hyper::Error> {
+        let mut response = hyper::Response::new(http_body_util::Full::new(
+            hyper::body::Bytes::from_static(body.as_bytes()),
+        ));
+        *response.status_mut() = hyper::StatusCode::from_u16(status).expect("valid status");
+        Ok(response)
+    }
+
+    fn spawn_save_couch(
+        fail_first: usize,
+        fail_status: u16,
+    ) -> (
+        String,
+        std::thread::JoinHandle<()>,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind save couch");
+        let addr = listener.local_addr().expect("save couch addr");
+        let base_db_url = format!("http://{addr}/test_db");
+        let shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let shutdown_thread = shutdown.clone();
+        let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count_thread = count.clone();
+        let handle = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("save couch runtime");
+            runtime.block_on(async move {
+                listener
+                    .set_nonblocking(true)
+                    .expect("set save couch nonblocking");
+                let listener =
+                    tokio::net::TcpListener::from_std(listener).expect("save couch listener");
+                loop {
+                    if shutdown_thread.load(std::sync::atomic::Ordering::SeqCst) {
+                        break;
+                    }
+                    match tokio::time::timeout(Duration::from_millis(10), listener.accept()).await {
+                        Ok(Ok((stream, _))) => {
+                            let count = count_thread.clone();
+                            let service = hyper::service::service_fn(move |req| {
+                                handle_save_couch_req(req, fail_first, fail_status, count.clone())
+                            });
+                            tokio::spawn(async move {
+                                let io = hyper_util::rt::TokioIo::new(stream);
+                                let _ = hyper::server::conn::http1::Builder::new()
+                                    .serve_connection(io, service)
+                                    .await;
+                            });
+                        }
+                        Ok(Err(_)) => break,
+                        Err(_elapsed) => {}
+                    }
+                }
+            });
+        });
+        (base_db_url, handle, shutdown, count)
+    }
+
+    #[allow(
+        clippy::unused_async,
+        reason = "fake HTTP handlers must be async to satisfy hyper's `service_fn`"
+    )]
+    async fn handle_save_couch_req(
+        req: hyper::Request<hyper::body::Incoming>,
+        fail_first: usize,
+        fail_status: u16,
+        count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) -> Result<hyper::Response<http_body_util::Full<hyper::body::Bytes>>, hyper::Error> {
+        let mut response =
+            hyper::Response::new(http_body_util::Full::new(hyper::body::Bytes::new()));
+        if req.method() == hyper::Method::PUT {
+            let attempt = count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if attempt < fail_first {
+                *response.status_mut() =
+                    hyper::StatusCode::from_u16(fail_status).expect("valid fail status");
+                *response.body_mut() = http_body_util::Full::new(hyper::body::Bytes::from_static(
+                    br#"{"error":"simulated"}"#,
+                ));
+            } else {
+                *response.status_mut() = hyper::StatusCode::CREATED;
+                *response.body_mut() = http_body_util::Full::new(hyper::body::Bytes::from_static(
+                    br#"{"ok":true,"id":"notes/a.md","rev":"1-abc"}"#,
+                ));
+            }
+        } else {
+            *response.status_mut() = hyper::StatusCode::NOT_FOUND;
+        }
+        Ok(response)
+    }
+
+    #[test]
+    fn is_system_doc_id_rejects_design_and_local_docs() {
+        assert!(is_system_doc_id("_design/files"));
+        assert!(is_system_doc_id("_local/checkpoint"));
+        assert!(!is_system_doc_id("notes/a.md"));
+        assert!(!is_system_doc_id("_designdocs/a.md"));
+    }
+
+    #[test]
+    fn remote_prefix_returns_configured_prefix() {
+        let db = test_couchdb("notes/");
+        assert_eq!(db.remote_prefix(), "notes/");
+        let db = test_couchdb("");
+        assert_eq!(db.remote_prefix(), "");
+    }
+
+    #[test]
+    fn backoff_returns_the_test_backoff() {
+        let db = test_couchdb_with_settings(30, 3);
+        assert_eq!(db.backoff(1), db.test_backoff);
+        assert_eq!(db.backoff(3), db.test_backoff);
+    }
+
+    #[tokio::test]
+    async fn get_db_uuid_returns_uuid_from_read_only_success() {
+        let (base, server, shutdown) = spawn_json_couch(200, r#"{"uuid":"uuid-123"}"#);
+        let db = CouchDb::new_read_only(&base, None, None, "test_db", "", 30, 3)
+            .await
+            .expect("read-only client");
+        let uuid = db.get_db_uuid().await.expect("uuid read");
+        shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
+        server.join().expect("json couch join");
+        assert_eq!(uuid, "uuid-123");
+    }
+
+    #[tokio::test]
+    async fn get_db_uuid_read_only_missing_db_surfaces_explicit_error() {
+        let (base, server, shutdown) = spawn_json_couch(404, r#"{"error":"not_found"}"#);
+        let db = CouchDb::new_read_only(&base, None, None, "test_db", "", 30, 3)
+            .await
+            .expect("read-only client");
+        let err = db
+            .get_db_uuid()
+            .await
+            .expect_err("read-only missing DB must error");
+        shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
+        server.join().expect("json couch join");
+        assert!(
+            format!("{err:#}").contains("does not exist"),
+            "got: {err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn save_file_retries_one_transient_failure_then_succeeds() {
+        let (base, server, shutdown, count) = spawn_save_couch(1, 500);
+        let db = couchdb_at_full(&base, "");
+        let mut doc = FileDoc::new("notes/a.md".to_string(), "hash".to_string(), 4);
+        db.save_file(&mut doc)
+            .await
+            .expect("transient failure retried");
+        shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
+        server.join().expect("save couch join");
+        assert_eq!(
+            count.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "one transient failure plus one success"
+        );
+    }
+
+    #[tokio::test]
+    async fn save_file_does_not_retry_permanent_failure() {
+        let (base, server, shutdown, count) = spawn_save_couch(usize::MAX, 400);
+        let db = couchdb_at_full(&base, "");
+        let mut doc = FileDoc::new("notes/a.md".to_string(), "hash".to_string(), 4);
+        let err = db
+            .save_file(&mut doc)
+            .await
+            .expect_err("permanent failure must not be retried");
+        shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
+        server.join().expect("save couch join");
+        assert_eq!(
+            count.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "permanent failure gets exactly one attempt"
+        );
+        assert!(format!("{err:#}").contains("simulated") || format!("{err:#}").contains("400"));
+    }
+
+    #[tokio::test]
+    async fn save_file_gives_up_after_retry_attempts_transient_failures() {
+        let (base, server, shutdown, count) = spawn_save_couch(usize::MAX, 500);
+        let db = couchdb_at_full(&base, "");
+        let mut doc = FileDoc::new("notes/a.md".to_string(), "hash".to_string(), 4);
+        db.save_file(&mut doc)
+            .await
+            .expect_err("persistent transient failure must give up");
+        shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
+        server.join().expect("save couch join");
+        assert_eq!(
+            count.load(std::sync::atomic::Ordering::SeqCst),
+            3,
+            "exactly retry_attempts total attempts"
+        );
+    }
+
+    #[tokio::test]
+    async fn save_file_three_transient_failures_then_success_still_gives_up() {
+        let (base, server, shutdown, count) = spawn_save_couch(3, 500);
+        let db = couchdb_at_full(&base, "");
+        let mut doc = FileDoc::new("notes/a.md".to_string(), "hash".to_string(), 4);
+        db.save_file(&mut doc)
+            .await
+            .expect_err("the third transient failure exhausts the budget");
+        shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
+        server.join().expect("save couch join");
+        assert_eq!(
+            count.load(std::sync::atomic::Ordering::SeqCst),
+            3,
+            "the success that follows the budget must never be attempted"
+        );
+    }
+
+    fn spawn_count_post_couch() -> (
+        String,
+        std::thread::JoinHandle<()>,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind post couch");
+        let addr = listener.local_addr().expect("post couch addr");
+        let base_db_url = format!("http://{addr}/test_db");
+        let shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let shutdown_thread = shutdown.clone();
+        let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count_thread = count.clone();
+        let handle = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("post couch runtime");
+            runtime.block_on(async move {
+                listener
+                    .set_nonblocking(true)
+                    .expect("set post couch nonblocking");
+                let listener =
+                    tokio::net::TcpListener::from_std(listener).expect("post couch listener");
+                loop {
+                    if shutdown_thread.load(std::sync::atomic::Ordering::SeqCst) {
+                        break;
+                    }
+                    match tokio::time::timeout(Duration::from_millis(10), listener.accept()).await {
+                        Ok(Ok((stream, _))) => {
+                            let count = count_thread.clone();
+                            let service = hyper::service::service_fn(move |req| {
+                                handle_count_post_req(req, count.clone())
+                            });
+                            tokio::spawn(async move {
+                                let io = hyper_util::rt::TokioIo::new(stream);
+                                let _ = hyper::server::conn::http1::Builder::new()
+                                    .serve_connection(io, service)
+                                    .await;
+                            });
+                        }
+                        Ok(Err(_)) => break,
+                        Err(_elapsed) => {}
+                    }
+                }
+            });
+        });
+        (base_db_url, handle, shutdown, count)
+    }
+
+    #[allow(
+        clippy::unused_async,
+        reason = "fake HTTP handlers must be async to satisfy hyper's `service_fn`"
+    )]
+    async fn handle_count_post_req(
+        req: hyper::Request<hyper::body::Incoming>,
+        count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) -> Result<hyper::Response<http_body_util::Full<hyper::body::Bytes>>, hyper::Error> {
+        let mut response =
+            hyper::Response::new(http_body_util::Full::new(hyper::body::Bytes::new()));
+        if req.method().clone() == hyper::Method::POST {
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            *response.status_mut() = hyper::StatusCode::CREATED;
+            *response.body_mut() = http_body_util::Full::new(hyper::body::Bytes::from_static(
+                br#"{"ok":true,"result":"created"}"#,
+            ));
+        } else {
+            *response.status_mut() = hyper::StatusCode::NOT_FOUND;
+        }
+        Ok(response)
+    }
+
+    #[test]
+    fn generate_chunk_id_is_hex_prefixed_and_unique() {
+        let first = CouchDb::generate_chunk_id();
+        let second = CouchDb::generate_chunk_id();
+        assert!(first.starts_with("h:"));
+        let suffix = &first[2..];
+        assert_ne!(suffix, "");
+        assert!(suffix.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_ne!(first, second);
+    }
+
+    #[tokio::test]
+    async fn delete_file_saves_tombstone_and_counts_write() {
+        let remote = "prefix/a.txt";
+        let canned = CannedCouch {
+            metadata: std::collections::HashMap::from([(
+                remote.to_string(),
+                FileDoc::new(remote.to_string(), "hash".to_string(), 3),
+            )]),
+            ..Default::default()
+        };
+        let db = CouchDb::for_test_with_canned("prefix/", canned);
+        db.delete_file(remote).await.expect("delete");
+        assert_eq!(
+            db.test_write_calls(),
+            1,
+            "deleting a file must save the tombstone metadata"
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_file_transient_failure_is_retryable_once() {
+        let remote = "prefix/a.txt";
+        let canned = CannedCouch {
+            metadata: std::collections::HashMap::from([(
+                remote.to_string(),
+                FileDoc::new(remote.to_string(), "hash".to_string(), 3),
+            )]),
+            delete_errors_once: std::sync::Arc::new(std::sync::Mutex::new(
+                std::collections::HashSet::from([remote.to_string()]),
+            )),
+            ..Default::default()
+        };
+        let db = CouchDb::for_test_with_canned("prefix/", canned);
+        db.delete_file(remote)
+            .await
+            .expect_err("the injected transient delete must fail");
+        db.delete_file(remote)
+            .await
+            .expect("the retry must succeed");
+    }
+
+    #[tokio::test]
+    async fn ensure_chunk_type_index_posts_the_index() {
+        let (base, server, shutdown, count) = spawn_count_post_couch();
+        let db = couchdb_at_full(&base, "");
+        db.ensure_chunk_type_index().await.expect("index creation");
+        shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
+        server.join().expect("post couch join");
+        assert_eq!(
+            count.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the chunk-type index must be requested exactly once"
+        );
+    }
+
+    #[test]
+    fn max_chunk_data_bytes_is_exactly_two_mib() {
+        assert_eq!(MAX_CHUNK_DATA_BYTES, 2 * 1024 * 1024);
+    }
+
+    fn spawn_status_sequence_couch(
+        statuses: Vec<u16>,
+        body: &'static str,
+    ) -> (
+        String,
+        std::thread::JoinHandle<()>,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind sequence couch");
+        let addr = listener.local_addr().expect("sequence couch addr");
+        let base_db_url = format!("http://{addr}/test_db");
+        let shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let shutdown_thread = shutdown.clone();
+        let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count_thread = count.clone();
+        let handle = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("sequence couch runtime");
+            runtime.block_on(async move {
+                listener
+                    .set_nonblocking(true)
+                    .expect("set sequence couch nonblocking");
+                let listener =
+                    tokio::net::TcpListener::from_std(listener).expect("sequence couch listener");
+                loop {
+                    if shutdown_thread.load(std::sync::atomic::Ordering::SeqCst) {
+                        break;
+                    }
+                    match tokio::time::timeout(Duration::from_millis(10), listener.accept()).await {
+                        Ok(Ok((stream, _))) => {
+                            let statuses = statuses.clone();
+                            let count = count_thread.clone();
+                            let service = hyper::service::service_fn(move |req| {
+                                handle_sequence_couch_req(
+                                    req,
+                                    statuses.clone(),
+                                    body,
+                                    count.clone(),
+                                )
+                            });
+                            tokio::spawn(async move {
+                                let io = hyper_util::rt::TokioIo::new(stream);
+                                let _ = hyper::server::conn::http1::Builder::new()
+                                    .serve_connection(io, service)
+                                    .await;
+                            });
+                        }
+                        Ok(Err(_)) => break,
+                        Err(_elapsed) => {}
+                    }
+                }
+            });
+        });
+        (base_db_url, handle, shutdown, count)
+    }
+
+    #[allow(
+        clippy::unused_async,
+        reason = "fake HTTP handlers must be async to satisfy hyper's `service_fn`"
+    )]
+    async fn handle_sequence_couch_req(
+        _req: hyper::Request<hyper::body::Incoming>,
+        statuses: Vec<u16>,
+        body: &'static str,
+        count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) -> Result<hyper::Response<http_body_util::Full<hyper::body::Bytes>>, hyper::Error> {
+        let attempt = count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let fallback = *statuses.last().expect("nonempty status sequence");
+        let status = statuses.get(attempt).copied().unwrap_or(fallback);
+        let mut response = hyper::Response::new(http_body_util::Full::new(
+            hyper::body::Bytes::from_static(body.as_bytes()),
+        ));
+        *response.status_mut() = hyper::StatusCode::from_u16(status).expect("valid status");
+        Ok(response)
+    }
+
+    fn spawn_ping_couch(
+        all_docs_status: u16,
+    ) -> (
+        String,
+        std::thread::JoinHandle<()>,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ping couch");
+        let addr = listener.local_addr().expect("ping couch addr");
+        let base_db_url = format!("http://{addr}");
+        let shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let shutdown_thread = shutdown.clone();
+        let handle = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("ping couch runtime");
+            runtime.block_on(async move {
+                listener
+                    .set_nonblocking(true)
+                    .expect("set ping couch nonblocking");
+                let listener =
+                    tokio::net::TcpListener::from_std(listener).expect("ping couch listener");
+                loop {
+                    if shutdown_thread.load(std::sync::atomic::Ordering::SeqCst) {
+                        break;
+                    }
+                    match tokio::time::timeout(Duration::from_millis(10), listener.accept()).await {
+                        Ok(Ok((stream, _))) => {
+                            let service = hyper::service::service_fn(move |req| {
+                                handle_ping_couch_req(req, all_docs_status)
+                            });
+                            tokio::spawn(async move {
+                                let io = hyper_util::rt::TokioIo::new(stream);
+                                let _ = hyper::server::conn::http1::Builder::new()
+                                    .serve_connection(io, service)
+                                    .await;
+                            });
+                        }
+                        Ok(Err(_)) => break,
+                        Err(_elapsed) => {}
+                    }
+                }
+            });
+        });
+        (base_db_url, handle, shutdown)
+    }
+
+    #[allow(
+        clippy::unused_async,
+        reason = "fake HTTP handlers must be async to satisfy hyper's `service_fn`"
+    )]
+    async fn handle_ping_couch_req(
+        req: hyper::Request<hyper::body::Incoming>,
+        all_docs_status: u16,
+    ) -> Result<hyper::Response<http_body_util::Full<hyper::body::Bytes>>, hyper::Error> {
+        let mut response =
+            hyper::Response::new(http_body_util::Full::new(hyper::body::Bytes::new()));
+        let path = req.uri().path().to_string();
+        match req.method().clone() {
+            hyper::Method::POST if path.ends_with("_all_docs") => {
+                *response.status_mut() =
+                    hyper::StatusCode::from_u16(all_docs_status).expect("valid status");
+                if all_docs_status == 200 {
+                    *response.body_mut() =
+                        http_body_util::Full::new(hyper::body::Bytes::from_static(
+                            br#"{"total_rows":0,"offset":0,"rows":[]}"#,
+                        ));
+                } else {
+                    *response.body_mut() = http_body_util::Full::new(
+                        hyper::body::Bytes::from_static(br#"{"error":"simulated"}"#),
+                    );
+                }
+            }
+            hyper::Method::GET => {
+                *response.body_mut() =
+                    http_body_util::Full::new(hyper::body::Bytes::from_static(
+                        br#"{"uuid":"uuid-123","cluster":{"q":1,"n":1,"w":1,"r":1},"compact_running":false,"db_name":"test_db","disk_format_version":8,"doc_count":0,"doc_del_count":0,"instance_start_time":"0","purge_seq":"0","sizes":{"file":0,"external":0,"active":0},"update_seq":"0","props":{}}"#,
+                    ));
+            }
+            _ => {
+                *response.status_mut() = hyper::StatusCode::NOT_FOUND;
+            }
+        }
+        Ok(response)
+    }
+
+    #[tokio::test]
+    async fn get_all_files_filters_to_in_scope_file_docs() {
+        let in_scope = FileDoc::new("prefix/a.txt".to_string(), "h".to_string(), 1);
+        let mut chunk = FileDoc::new("prefix/chunk".to_string(), "h".to_string(), 1);
+        chunk.doc_type = crate::models::DocType::Leaf;
+        let out_of_scope = FileDoc::new("other/b.txt".to_string(), "h".to_string(), 1);
+        let canned = CannedCouch {
+            all_files: vec![in_scope, chunk, out_of_scope],
+            ..Default::default()
+        };
+        let db = CouchDb::for_test_with_canned("prefix/", canned);
+        let files = db.get_all_files().await.expect("list");
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].id, "prefix/a.txt");
+    }
+
+    #[tokio::test]
+    async fn ping_reports_true_on_success_and_false_on_failure() {
+        let (base, server, shutdown) = spawn_ping_couch(200);
+        let db = couchdb_at_full(&base, "");
+        assert!(db.ping().await.expect("ping success"));
+        shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
+        server.join().expect("ping couch join");
+
+        let (base, server, shutdown) = spawn_ping_couch(500);
+        let db = couchdb_at_full(&base, "");
+        assert!(!db.ping().await.expect("ping failure returns false"));
+        shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
+        server.join().expect("ping couch join");
+    }
+
+    #[tokio::test]
+    async fn connect_records_basic_auth_when_username_and_password_supplied() {
+        let (base, server, shutdown) = spawn_json_couch(
+            200,
+            r#"{"uuid":"uuid-123","cluster":{"q":1,"n":1,"w":1,"r":1},"compact_running":false,"db_name":"test_db","disk_format_version":8,"doc_count":0,"doc_del_count":0,"instance_start_time":"0","purge_seq":"0","sizes":{"file":0,"external":0,"active":0},"update_seq":"0","props":{}}"#,
+        );
+        let db = CouchDb::new(&base, Some("alice"), Some("secret"), "test_db", "", 30, 3)
+            .await
+            .expect("connect");
+        shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
+        server.join().expect("json couch join");
+        assert_eq!(db.auth, Some(("alice".to_string(), "secret".to_string())));
+    }
+
+    #[tokio::test]
+    async fn get_db_uuid_retries_429_and_500_but_not_404() {
+        let uuid_body = r#"{"uuid":"uuid-123"}"#;
+        let (base, server, shutdown, count) =
+            spawn_status_sequence_couch(vec![429, 200], uuid_body);
+        let db = couchdb_at_full(&base, "");
+        let uuid = db.get_db_uuid().await.expect("429 retry succeeds");
+        shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
+        server.join().expect("sequence couch join");
+        assert_eq!(uuid, "uuid-123");
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        let (base, server, shutdown, count) =
+            spawn_status_sequence_couch(vec![500, 200], uuid_body);
+        let db = couchdb_at_full(&base, "");
+        let uuid = db.get_db_uuid().await.expect("500 retry succeeds");
+        shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
+        server.join().expect("sequence couch join");
+        assert_eq!(uuid, "uuid-123");
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        let (base, server, shutdown, count) =
+            spawn_status_sequence_couch(vec![404, 200], uuid_body);
+        let db = couchdb_at_full(&base, "");
+        db.get_db_uuid().await.expect_err("404 must not be retried");
+        shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
+        server.join().expect("sequence couch join");
+        assert_eq!(
+            count.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "a permanent 404 gets exactly one attempt"
+        );
+    }
+
+    #[allow(
+        clippy::type_complexity,
+        reason = "fake server helper returns URL, thread, shutdown flag, and captured auth header"
+    )]
+    fn spawn_auth_couch() -> (
+        String,
+        std::thread::JoinHandle<()>,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    ) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind auth couch");
+        let addr = listener.local_addr().expect("auth couch addr");
+        let base_db_url = format!("http://{addr}");
+        let shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let shutdown_thread = shutdown.clone();
+        let auth_header = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let auth_thread = auth_header.clone();
+        let handle = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("auth couch runtime");
+            runtime.block_on(async move {
+                listener
+                    .set_nonblocking(true)
+                    .expect("set auth couch nonblocking");
+                let listener =
+                    tokio::net::TcpListener::from_std(listener).expect("auth couch listener");
+                loop {
+                    if shutdown_thread.load(std::sync::atomic::Ordering::SeqCst) {
+                        break;
+                    }
+                    match tokio::time::timeout(Duration::from_millis(10), listener.accept()).await {
+                        Ok(Ok((stream, _))) => {
+                            let auth = auth_thread.clone();
+                            let service = hyper::service::service_fn(move |req| {
+                                handle_auth_couch_req(req, auth.clone())
+                            });
+                            tokio::spawn(async move {
+                                let io = hyper_util::rt::TokioIo::new(stream);
+                                let _ = hyper::server::conn::http1::Builder::new()
+                                    .serve_connection(io, service)
+                                    .await;
+                            });
+                        }
+                        Ok(Err(_)) => break,
+                        Err(_elapsed) => {}
+                    }
+                }
+            });
+        });
+        (base_db_url, handle, shutdown, auth_header)
+    }
+
+    #[allow(
+        clippy::unused_async,
+        reason = "fake HTTP handlers must be async to satisfy hyper's `service_fn`"
+    )]
+    async fn handle_auth_couch_req(
+        req: hyper::Request<hyper::body::Incoming>,
+        auth_header: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    ) -> Result<hyper::Response<http_body_util::Full<hyper::body::Bytes>>, hyper::Error> {
+        if let Some(value) = req.headers().get("Authorization") {
+            *auth_header.lock().unwrap() = Some(value.to_str().unwrap_or_default().to_string());
+        }
+        let mut response =
+            hyper::Response::new(http_body_util::Full::new(hyper::body::Bytes::new()));
+        if req.method().clone() == hyper::Method::HEAD {
+            *response.status_mut() = hyper::StatusCode::OK;
+        } else if req.method().clone() == hyper::Method::GET {
+            *response.body_mut() =
+                http_body_util::Full::new(hyper::body::Bytes::from_static(
+                    br#"{"uuid":"uuid-123","cluster":{"q":1,"n":1,"w":1,"r":1},"compact_running":false,"db_name":"test_db","disk_format_version":8,"doc_count":0,"doc_del_count":0,"instance_start_time":"0","purge_seq":"0","sizes":{"file":0,"external":0,"active":0},"update_seq":"0","props":{}}"#,
+                ));
+        } else {
+            *response.status_mut() = hyper::StatusCode::NOT_FOUND;
+        }
+        Ok(response)
+    }
+
+    #[tokio::test]
+    async fn connect_sends_basic_auth_header_to_couchdb() {
+        let (base, server, shutdown, auth_header) = spawn_auth_couch();
+        let db = CouchDb::new(&base, Some("alice"), Some("secret"), "test_db", "", 30, 3)
+            .await
+            .expect("connect");
+        shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
+        server.join().expect("auth couch join");
+        let header = auth_header
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("auth header sent");
+        assert!(
+            header.starts_with("Basic "),
+            "the client must send basic auth on connect: {header}"
+        );
+        assert_eq!(db.auth, Some(("alice".to_string(), "secret".to_string())));
+    }
+
+    fn spawn_all_docs_couch() -> (
+        String,
+        std::thread::JoinHandle<()>,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind all-docs couch");
+        let addr = listener.local_addr().expect("all-docs couch addr");
+        let base_db_url = format!("http://{addr}");
+        let shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let shutdown_thread = shutdown.clone();
+        let handle = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("all-docs couch runtime");
+            runtime.block_on(async move {
+                listener
+                    .set_nonblocking(true)
+                    .expect("set all-docs couch nonblocking");
+                let listener =
+                    tokio::net::TcpListener::from_std(listener).expect("all-docs couch listener");
+                loop {
+                    if shutdown_thread.load(std::sync::atomic::Ordering::SeqCst) {
+                        break;
+                    }
+                    match tokio::time::timeout(Duration::from_millis(10), listener.accept()).await {
+                        Ok(Ok((stream, _))) => {
+                            let service = hyper::service::service_fn(handle_all_docs_couch_req);
+                            tokio::spawn(async move {
+                                let io = hyper_util::rt::TokioIo::new(stream);
+                                let _ = hyper::server::conn::http1::Builder::new()
+                                    .serve_connection(io, service)
+                                    .await;
+                            });
+                        }
+                        Ok(Err(_)) => break,
+                        Err(_elapsed) => {}
+                    }
+                }
+            });
+        });
+        (base_db_url, handle, shutdown)
+    }
+
+    #[allow(
+        clippy::unused_async,
+        reason = "fake HTTP handlers must be async to satisfy hyper's `service_fn`"
+    )]
+    async fn handle_all_docs_couch_req(
+        req: hyper::Request<hyper::body::Incoming>,
+    ) -> Result<hyper::Response<http_body_util::Full<hyper::body::Bytes>>, hyper::Error> {
+        let mut response =
+            hyper::Response::new(http_body_util::Full::new(hyper::body::Bytes::new()));
+        let path = req.uri().path().to_string();
+        match req.method().clone() {
+            hyper::Method::POST if path.ends_with("_all_docs") => {
+                *response.body_mut() =
+                    http_body_util::Full::new(hyper::body::Bytes::from_static(
+                        br#"{"total_rows":3,"offset":0,"rows":[{"id":"prefix/a.txt","key":"prefix/a.txt","value":{"rev":"1-a"},"doc":{"_id":"prefix/a.txt","_rev":"1-a","path":"prefix/a.txt","type":"plain","hash":"h","size":1,"children":[],"ctime":1,"mtime":1,"deleted_at":0,"deleted":false}},{"id":"prefix/chunk","key":"prefix/chunk","value":{"rev":"1-b"},"doc":{"_id":"prefix/chunk","_rev":"1-b","path":"prefix/chunk","type":"leaf","hash":"h","size":1,"children":[],"ctime":1,"mtime":1,"deleted_at":0,"deleted":false}},{"id":"other/b.txt","key":"other/b.txt","value":{"rev":"1-c"},"doc":{"_id":"other/b.txt","_rev":"1-c","path":"other/b.txt","type":"plain","hash":"h","size":1,"children":[],"ctime":1,"mtime":1,"deleted_at":0,"deleted":false}}]}"#,
+                    ));
+            }
+            hyper::Method::HEAD => {
+                *response.status_mut() = hyper::StatusCode::OK;
+            }
+            hyper::Method::GET => {
+                *response.body_mut() =
+                    http_body_util::Full::new(hyper::body::Bytes::from_static(
+                        br#"{"uuid":"uuid-123","cluster":{"q":1,"n":1,"w":1,"r":1},"compact_running":false,"db_name":"test_db","disk_format_version":8,"doc_count":3,"doc_del_count":0,"instance_start_time":"0","purge_seq":"0","sizes":{"file":0,"external":0,"active":0},"update_seq":"3","props":{}}"#,
+                    ));
+            }
+            _ => {
+                *response.status_mut() = hyper::StatusCode::NOT_FOUND;
+            }
+        }
+        Ok(response)
+    }
+
+    #[tokio::test]
+    async fn get_all_files_production_filter_drops_chunks_and_out_of_scope_docs() {
+        let (base, server, shutdown) = spawn_all_docs_couch();
+        let db = couchdb_at_full(&base, "prefix/");
+        let files = db.get_all_files().await.expect("list");
+        shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
+        server.join().expect("all-docs couch join");
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].id, "prefix/a.txt");
+    }
 }
