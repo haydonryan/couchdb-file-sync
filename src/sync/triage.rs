@@ -2,6 +2,24 @@ use crate::models::{Change, ChangeType, ExpectedRemote, FileState};
 use chrono::{DateTime, Utc};
 use std::collections::HashMap;
 
+/// Whether the on-disk content hash matches the stored hash.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContentMatch {
+    /// The on-disk content equals the stored hash.
+    Matches,
+    /// The on-disk content differs from the stored hash.
+    Differs,
+}
+
+/// Whether the local file exists on disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalPresence {
+    /// The local file exists.
+    Present,
+    /// The local file is absent.
+    Absent,
+}
+
 /// Outcome of triaging a change pair
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TriageOutcome {
@@ -176,7 +194,7 @@ pub enum RemoteDeleteVerdict {
 /// * `remote_rev` — the deletion's `CouchDB` revision, when available.
 /// * `remote_delete_time` — the tombstone's authoritative deletion time.
 /// * `local_mtime` — the current on-disk local mtime, when the file exists.
-/// * `local_content_matches` — whether the on-disk content hash equals the
+/// * `local_content_match` — whether the on-disk content hash equals the
 ///   stored hash (protects same-mtime/preserved-mtime content edits).
 #[must_use]
 pub fn arbitrate_remote_delete(
@@ -184,7 +202,7 @@ pub fn arbitrate_remote_delete(
     remote_rev: Option<&str>,
     remote_delete_time: Option<DateTime<Utc>>,
     local_mtime: Option<DateTime<Utc>>,
-    local_content_matches: bool,
+    local_content_match: ContentMatch,
 ) -> RemoteDeleteVerdict {
     let Some(state) = stored_state else {
         // Untracked local file: no base state to prove it unchanged, so a
@@ -198,7 +216,9 @@ pub fn arbitrate_remote_delete(
     };
     // A locally-edited file (mtime changed OR a same-mtime content edit) is
     // protected: the deletion races the local edit → conflict.
-    if local_mtime.is_some_and(|m| m != state.modified_at) || !local_content_matches {
+    if local_mtime.is_some_and(|m| m != state.modified_at)
+        || local_content_match == ContentMatch::Differs
+    {
         return RemoteDeleteVerdict::Conflict;
     }
     // Local file unchanged since last sync: apply the delete only when it is
@@ -249,7 +269,7 @@ pub fn remote_revision_changed(remote_rev: Option<&str>, stored_rev: Option<&str
 /// * `remote_rev` — revision of the incoming remote change
 /// * `stored_state` — last tracked local state (its `couch_rev` and
 ///   `modified_at` record the last sync)
-/// * `local_exists` — whether the local file exists on disk
+/// * `local_presence` — whether the local file exists on disk
 /// * `local_mtime` — the current on-disk local mtime
 ///
 /// Returns `true` (download the remote change) when there is nothing local to
@@ -260,10 +280,10 @@ pub fn remote_revision_changed(remote_rev: Option<&str>, stored_rev: Option<&str
 pub fn live_should_apply_remote(
     remote_rev: Option<&str>,
     stored_state: Option<&FileState>,
-    local_exists: bool,
+    local_presence: LocalPresence,
     local_mtime: DateTime<Utc>,
 ) -> bool {
-    if !local_exists {
+    if local_presence == LocalPresence::Absent {
         // Nothing local to preserve — the remote change is authoritative.
         return true;
     }
@@ -352,7 +372,7 @@ fn triage_remote_delete(
         rc.rev(),
         rc.mtime().copied(),
         local_mtime,
-        true,
+        ContentMatch::Matches,
     ) {
         RemoteDeleteVerdict::Apply => result.remote_deletes.push(rc.clone()),
         RemoteDeleteVerdict::Conflict => {
@@ -830,7 +850,7 @@ mod tests {
                 None,
                 Some(remote_delete),
                 Some(state.modified_at),
-                true,
+                ContentMatch::Matches,
             ),
             RemoteDeleteVerdict::Apply
         );
@@ -845,7 +865,13 @@ mod tests {
         let remote_delete = last_sync + Duration::seconds(1);
 
         assert_eq!(
-            arbitrate_remote_delete(Some(&state), None, Some(remote_delete), None, true,),
+            arbitrate_remote_delete(
+                Some(&state),
+                None,
+                Some(remote_delete),
+                None,
+                ContentMatch::Matches,
+            ),
             RemoteDeleteVerdict::Apply
         );
     }
@@ -866,7 +892,7 @@ mod tests {
                 None,
                 Some(remote_delete),
                 Some(edited_local),
-                true,
+                ContentMatch::Matches,
             ),
             RemoteDeleteVerdict::Conflict
         );
@@ -887,7 +913,7 @@ mod tests {
                 None,
                 Some(remote_delete),
                 Some(state.modified_at), // mtime matches
-                false,                   // ...but content differs
+                ContentMatch::Differs,   // ...but content differs
             ),
             RemoteDeleteVerdict::Conflict
         );
@@ -900,12 +926,18 @@ mod tests {
         let remote_delete = utc("2026-03-23 17:12:33");
 
         assert_eq!(
-            arbitrate_remote_delete(None, None, Some(remote_delete), Some(remote_delete), true),
+            arbitrate_remote_delete(
+                None,
+                None,
+                Some(remote_delete),
+                Some(remote_delete),
+                ContentMatch::Matches,
+            ),
             RemoteDeleteVerdict::Conflict
         );
         // No stored state and no local file → nothing to do.
         assert_eq!(
-            arbitrate_remote_delete(None, None, Some(remote_delete), None, true),
+            arbitrate_remote_delete(None, None, Some(remote_delete), None, ContentMatch::Matches,),
             RemoteDeleteVerdict::Skip
         );
     }
@@ -923,7 +955,7 @@ mod tests {
                 None,
                 Some(remote_delete),
                 Some(state.modified_at),
-                true,
+                ContentMatch::Matches,
             ),
             RemoteDeleteVerdict::Skip
         );
@@ -1009,7 +1041,7 @@ mod tests {
         assert!(live_should_apply_remote(
             Some("2-def"), // remote rev advanced past stored "1-abc"
             Some(&state),
-            true,
+            LocalPresence::Present,
             local_mtime,
         ));
     }
@@ -1025,7 +1057,7 @@ mod tests {
         assert!(!live_should_apply_remote(
             Some("2-def"),
             Some(&state),
-            true,
+            LocalPresence::Present,
             local_mtime,
         ));
     }
@@ -1039,7 +1071,7 @@ mod tests {
         assert!(live_should_apply_remote(
             Some("2-def"),
             Some(&state),
-            false,
+            LocalPresence::Absent,
             state.modified_at,
         ));
     }
@@ -1055,7 +1087,7 @@ mod tests {
         assert!(!live_should_apply_remote(
             Some("1-abc"),
             Some(&state),
-            true,
+            LocalPresence::Present,
             state.modified_at,
         ));
     }
@@ -1069,7 +1101,7 @@ mod tests {
         assert!(!live_should_apply_remote(
             Some("2-def"),
             None,
-            true,
+            LocalPresence::Present,
             last_sync
         ));
     }

@@ -12,6 +12,16 @@ pub struct TelegramNotifier {
     sender: Arc<dyn HttpSender>,
 }
 
+impl std::fmt::Debug for TelegramNotifier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TelegramNotifier")
+            .field("bot_token", &"<redacted>")
+            .field("chat_id", &self.chat_id)
+            .field("sender", &"<dyn HttpSender>")
+            .finish()
+    }
+}
+
 impl TelegramNotifier {
     /// Create a new Telegram notifier backed by a timed real HTTP transport.
     #[must_use]

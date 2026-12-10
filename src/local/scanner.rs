@@ -47,8 +47,29 @@ pub struct ScanOutcome {
     pub complete: bool,
 }
 
+/// Whether a scan read every subtree and file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScanCompleteness {
+    /// The walk and every per-file read succeeded.
+    Complete,
+    /// At least one subtree or file could not be read.
+    Incomplete,
+}
+
+impl ScanOutcome {
+    /// Classify this outcome for deletion triage.
+    #[must_use]
+    pub const fn completeness(&self) -> ScanCompleteness {
+        if self.complete {
+            ScanCompleteness::Complete
+        } else {
+            ScanCompleteness::Incomplete
+        }
+    }
+}
+
 /// Scans the filesystem for changes
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct Scanner {
     root_dir: SyncDirPath,
     ignore_matcher: IgnoreMatcher,
@@ -65,7 +86,13 @@ pub struct Scanner {
 impl Scanner {
     /// Create a new scanner for the given root directory
     #[must_use]
-    #[cfg_attr(not(test), allow(clippy::missing_const_for_fn))]
+    #[cfg_attr(
+        not(test),
+        allow(
+            clippy::missing_const_for_fn,
+            reason = "test-only atomic initialization keeps the constructor non-const"
+        )
+    )]
     pub fn new(root_dir: SyncDirPath, ignore_matcher: IgnoreMatcher) -> Self {
         Self {
             root_dir,
@@ -366,15 +393,16 @@ impl Scanner {
 
     /// Detect changes by comparing current state with stored state.
     ///
-    /// `scan_complete` records whether `current_states` came from a complete
-    /// scan ([`ScanOutcome::complete`]). When it is `false`, a stored path
-    /// absent from `current_states` may simply be hidden in an unreadable
-    /// subtree, so no deletion is inferred from its absence.
+    /// `scan_completeness` records whether `current_states` came from a
+    /// complete scan ([`ScanOutcome::completeness`]). When it is
+    /// [`ScanCompleteness::Incomplete`], a stored path absent from
+    /// `current_states` may simply be hidden in an unreadable subtree, so no
+    /// deletion is inferred from its absence.
     pub fn detect_changes(
         &self,
         current_states: &[FileState],
         stored_states: &[FileState],
-        scan_complete: bool,
+        scan_completeness: ScanCompleteness,
     ) -> Vec<Change> {
         let mut changes = Vec::new();
         let stored_map: std::collections::HashMap<_, _> =
@@ -437,7 +465,7 @@ impl Scanner {
             // its remote copy, so absence is only treated as a deletion when
             // the scan was complete AND the file is genuinely gone from the
             // filesystem.
-            if !scan_complete {
+            if scan_completeness == ScanCompleteness::Incomplete {
                 debug!("Scan incomplete; not inferring deletion of {}", stored.path);
                 continue;
             }
@@ -501,7 +529,10 @@ impl Scanner {
 /// # Errors
 ///
 /// Returns an error if the file cannot be opened or read.
-#[allow(clippy::large_stack_arrays)]
+#[allow(
+    clippy::large_stack_arrays,
+    reason = "a fixed 64 KiB read buffer avoids per-chunk heap allocation"
+)]
 pub fn compute_file_hash(path: &Path) -> Result<String> {
     let mut file = std::fs::File::open(path)?;
     let mut hasher = Sha256::new();
@@ -624,7 +655,7 @@ mod tests {
         assert_eq!(state.modified_at, stored.modified_at);
 
         // Change detection against the stored state reports no change.
-        let changes = scanner.detect_changes(&[state], &[stored], true);
+        let changes = scanner.detect_changes(&[state], &[stored], ScanCompleteness::Complete);
         assert!(changes.is_empty(), "unchanged file must produce no changes");
     }
 
@@ -664,7 +695,7 @@ mod tests {
         assert_ne!(state.hash, stored.hash, "hash must be recomputed");
         assert_eq!(state.hash, compute_file_hash(&file_path).unwrap());
 
-        let changes = scanner.detect_changes(&[state], &[stored], true);
+        let changes = scanner.detect_changes(&[state], &[stored], ScanCompleteness::Complete);
         assert_eq!(changes.len(), 1);
         assert_eq!(changes[0].path(), "edit.txt");
         assert_eq!(changes[0].change_type(), ChangeType::Modified);
@@ -706,7 +737,7 @@ mod tests {
         assert_ne!(state.hash, stored.hash, "hash must be recomputed");
         assert_eq!(state.hash, compute_file_hash(&file_path).unwrap());
 
-        let changes = scanner.detect_changes(&[state], &[stored], true);
+        let changes = scanner.detect_changes(&[state], &[stored], ScanCompleteness::Complete);
         assert_eq!(changes.len(), 1);
         assert_eq!(changes[0].change_type(), ChangeType::Modified);
     }
@@ -760,7 +791,7 @@ mod tests {
         );
         assert_eq!(state.hash, compute_file_hash(&file_path).unwrap());
 
-        let changes = scanner.detect_changes(&[state], &[stored], true);
+        let changes = scanner.detect_changes(&[state], &[stored], ScanCompleteness::Complete);
         assert_eq!(changes.len(), 1);
         assert_eq!(changes[0].path(), "racy.txt");
         assert_eq!(changes[0].change_type(), ChangeType::Modified);
@@ -836,7 +867,7 @@ mod tests {
         );
         assert_eq!(state.hash, compute_file_hash(&file_path).unwrap());
 
-        let changes = scanner.detect_changes(&[state], &[stored], true);
+        let changes = scanner.detect_changes(&[state], &[stored], ScanCompleteness::Complete);
         assert_eq!(changes.len(), 1);
         assert_eq!(changes[0].path(), "preserved.txt");
         assert_eq!(changes[0].change_type(), ChangeType::Modified);
@@ -901,7 +932,8 @@ mod tests {
             assert_eq!(state.modified_at, stored.modified_at);
         }
         // And change detection sees no changes.
-        let changes = scanner.detect_changes(&current.states, &stored_states, current.complete);
+        let changes =
+            scanner.detect_changes(&current.states, &stored_states, current.completeness());
         assert!(changes.is_empty());
     }
 
@@ -944,7 +976,7 @@ mod tests {
         // The marker hash proves the stored hash was reused even though the
         // mtime is older than last_sync_at (the ctime fingerprint matched).
         assert_eq!(state.hash, stored.hash, "synced file hash must be reused");
-        let changes = scanner.detect_changes(&[state], &[stored], true);
+        let changes = scanner.detect_changes(&[state], &[stored], ScanCompleteness::Complete);
         assert!(
             changes.is_empty(),
             "unchanged synced file must produce no changes"
@@ -1371,7 +1403,7 @@ mod tests {
         let current = vec![state.clone()];
         let stored = vec![state];
 
-        let changes = scanner.detect_changes(&current, &stored, true);
+        let changes = scanner.detect_changes(&current, &stored, ScanCompleteness::Complete);
         assert!(changes.is_empty(), "No changes expected when states match");
     }
 
@@ -1391,7 +1423,7 @@ mod tests {
         )];
         let stored: Vec<FileState> = vec![];
 
-        let changes = scanner.detect_changes(&current, &stored, true);
+        let changes = scanner.detect_changes(&current, &stored, ScanCompleteness::Complete);
         assert_eq!(changes.len(), 1);
         assert_eq!(changes[0].path(), "new.txt");
         assert_eq!(changes[0].change_type(), ChangeType::Created);
@@ -1421,7 +1453,7 @@ mod tests {
             Utc::now(),
         )];
 
-        let changes = scanner.detect_changes(&current, &stored, true);
+        let changes = scanner.detect_changes(&current, &stored, ScanCompleteness::Complete);
         assert_eq!(changes.len(), 1);
         assert_eq!(changes[0].path(), "edit.txt");
         assert_eq!(changes[0].change_type(), ChangeType::Modified);
@@ -1446,7 +1478,7 @@ mod tests {
         )];
         let current: Vec<FileState> = vec![];
 
-        let changes = scanner.detect_changes(&current, &stored, true);
+        let changes = scanner.detect_changes(&current, &stored, ScanCompleteness::Complete);
         assert_eq!(changes.len(), 1);
         assert_eq!(changes[0].path(), "gone.txt");
         assert_eq!(changes[0].change_type(), ChangeType::Deleted);
@@ -1474,7 +1506,7 @@ mod tests {
         // The file is missing from `current` (as when its scan errored).
         let current: Vec<FileState> = vec![];
 
-        let changes = scanner.detect_changes(&current, &stored, true);
+        let changes = scanner.detect_changes(&current, &stored, ScanCompleteness::Complete);
         assert!(
             changes.is_empty(),
             "present-but-unscanned file must not be reported deleted"
@@ -1505,7 +1537,7 @@ mod tests {
             FileState::new("create.txt".to_string(), "h4".to_string(), 4, Utc::now()),
         ];
 
-        let changes = scanner.detect_changes(&current, &stored, true);
+        let changes = scanner.detect_changes(&current, &stored, ScanCompleteness::Complete);
         assert_eq!(changes.len(), 3);
         let change_paths: Vec<&str> = changes
             .iter()
@@ -1537,7 +1569,7 @@ mod tests {
         // The file does not exist on disk AND the scan was incomplete. Absence
         // may still be an artifact of the incomplete scan, so no deletion.
         let current: Vec<FileState> = vec![];
-        let changes = scanner.detect_changes(&current, &stored, false);
+        let changes = scanner.detect_changes(&current, &stored, ScanCompleteness::Incomplete);
         assert!(
             changes.is_empty(),
             "incomplete scan must not infer a deletion for an absent stored path"
@@ -1573,7 +1605,7 @@ mod tests {
         )];
         let current: Vec<FileState> = vec![];
 
-        let changes = scanner.detect_changes(&current, &stored, true);
+        let changes = scanner.detect_changes(&current, &stored, ScanCompleteness::Complete);
         assert!(
             changes.is_empty(),
             "inaccessible metadata must not be treated as a deletion"
@@ -1639,7 +1671,7 @@ mod tests {
             6,
             Utc::now(),
         )];
-        let changes = scanner.detect_changes(&outcome.states, &stored, outcome.complete);
+        let changes = scanner.detect_changes(&outcome.states, &stored, outcome.completeness());
         assert!(
             !changes
                 .iter()

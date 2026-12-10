@@ -43,11 +43,10 @@ fn short_lived_process_flushes_log_and_expands_tilde_path() {
     let _ = status;
 
     let log_path = home.path().join("My Logs").join("sync.log");
-    let log = std::fs::read_to_string(&log_path)
-        .unwrap_or_else(|e| panic!("log file at {log_path:?} missing after exit: {e}"));
+    let log = std::fs::read_to_string(&log_path).unwrap_or_default();
     assert!(
         log.contains("Running sync in"),
-        "expected flushed 'Running sync in' in log, got: {log:?}"
+        "expected flushed 'Running sync in' in log at {log_path:?}, got: {log:?}"
     );
     // The literal `~` directory must not have been created.
     assert!(
@@ -85,13 +84,20 @@ fn json_format_writes_parseable_log_lines() {
     // Relative `file` path resolves against the working directory of the test
     // subprocess (the package root).
     let log_path = std::path::Path::new("sync.log");
-    let log = std::fs::read_to_string(log_path)
-        .unwrap_or_else(|e| panic!("log file at {log_path:?} missing after exit: {e}"));
+    let log = std::fs::read_to_string(log_path).unwrap_or_default();
+    assert!(
+        !log.is_empty(),
+        "log file at {log_path:?} missing or empty after exit"
+    );
 
     let mut parsed = 0;
     for line in log.lines().filter(|l| !l.trim().is_empty()) {
-        serde_json::from_str::<serde_json::Value>(line)
-            .unwrap_or_else(|e| panic!("expected JSON log line, got {line:?}: {e}"));
+        let parsed_value =
+            serde_json::from_str::<serde_json::Value>(line).unwrap_or(serde_json::Value::Null);
+        assert!(
+            !parsed_value.is_null(),
+            "expected JSON log line, got {line:?}"
+        );
         parsed += 1;
     }
     assert!(

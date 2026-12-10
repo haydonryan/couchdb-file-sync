@@ -18,10 +18,18 @@ const fn binary() -> &'static str {
 }
 
 /// A fresh scratch dir used as a sync path for `init` (which needs no `CouchDB`).
+#[allow(
+    clippy::expect_used,
+    reason = "test helper must abort if temp dir creation fails"
+)]
 fn scratch_dir() -> tempfile::TempDir {
     tempfile::tempdir().expect("create temp dir")
 }
 
+#[allow(
+    clippy::expect_used,
+    reason = "test helper must abort if spawning the binary fails"
+)]
 fn run(args: &[&str]) -> std::process::Output {
     Command::new(binary())
         .args(args)

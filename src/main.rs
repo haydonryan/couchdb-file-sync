@@ -3,11 +3,23 @@ use argy::FromArgs;
 use std::path::PathBuf;
 use tracing::info;
 
-use couchdb_file_sync::cli;
+use couchdb_file_sync::cli::{self, LiveMode, OutputFormat, SyncMode};
 use couchdb_file_sync::config::{
     AppConfig, LogFormat, SyncPath, default_log_file, default_user_config_file,
 };
 use couchdb_file_sync::logging::AppLogWriter;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FileLogging {
+    Enabled,
+    Disabled,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AnsiMode {
+    Enabled,
+    Disabled,
+}
 
 #[derive(FromArgs, Debug)]
 /// filesystem-to-CouchDB sync engine
@@ -196,13 +208,22 @@ async fn run() -> Result<()> {
 
     // Dry-run sync must never create a log file: it is a no-write contract, so
     // its logging is routed to stdout only.
-    let dry_run = matches!(&cli.command, Commands::Sync(cmd) if cmd.dry_run);
-    let enable_file_logging = should_enable_file_logging(&cli.command, dry_run);
+    let sync_mode = if matches!(&cli.command, Commands::Sync(cmd) if cmd.dry_run) {
+        SyncMode::DryRun
+    } else {
+        SyncMode::Apply
+    };
+    let enable_file_logging = should_enable_file_logging(&cli.command, sync_mode);
+    let file_logging = if enable_file_logging {
+        FileLogging::Enabled
+    } else {
+        FileLogging::Disabled
+    };
 
     // Initialize logging. The returned guard owns the non-blocking file writer
     // and flushes it when dropped at the end of `run`, so normal shutdown does
     // not lose buffered diagnostics.
-    let _logging_guard = init_logging(cli.verbose, &config, enable_file_logging);
+    let _logging_guard = init_logging(cli.verbose, &config, file_logging);
 
     // Execute command
     dispatch_command(cli.command, config).await
@@ -264,13 +285,41 @@ async fn dispatch_command(command: Commands, config: AppConfig) -> Result<()> {
         Commands::Init(cmd) => {
             run_init(cmd.path, cmd.db_url.as_ref(), cmd.db_name.as_ref(), &config)?;
         }
-        Commands::Sync(cmd) => run_sync(cmd.path, cmd.dry_run, &config).await?,
+        Commands::Sync(cmd) => {
+            let mode = if cmd.dry_run {
+                SyncMode::DryRun
+            } else {
+                SyncMode::Apply
+            };
+            run_sync(cmd.path, mode, &config).await?;
+        }
         Commands::RebuildRemote(cmd) => run_rebuild_remote(cmd.path, &config).await?,
         Commands::RebuildLocal(cmd) => run_rebuild_local(cmd.path, &config).await?,
-        Commands::Daemon(cmd) => run_daemon(cmd.path, cmd.interval, cmd.live, config).await?,
-        Commands::Conflicts(cmd) => run_conflicts(cmd.path, cmd.json, &config)?,
+        Commands::Daemon(cmd) => {
+            let live_mode = if cmd.live {
+                LiveMode::Live
+            } else {
+                LiveMode::Poll
+            };
+            run_daemon(cmd.path, cmd.interval, live_mode, config).await?;
+        }
+        Commands::Conflicts(cmd) => {
+            let format = if cmd.json {
+                OutputFormat::Json
+            } else {
+                OutputFormat::Human
+            };
+            run_conflicts(cmd.path, format, &config)?;
+        }
         Commands::Resolve(cmd) => run_resolve(cmd.path, &config).await?,
-        Commands::Status(cmd) => run_status(cmd.path, cmd.json, &config)?,
+        Commands::Status(cmd) => {
+            let format = if cmd.json {
+                OutputFormat::Json
+            } else {
+                OutputFormat::Human
+            };
+            run_status(cmd.path, format, &config)?;
+        }
         Commands::Install(_) => {
             cli::install_user_service()?;
         }
@@ -278,7 +327,12 @@ async fn dispatch_command(command: Commands, config: AppConfig) -> Result<()> {
             cli::uninstall_user_service()?;
         }
         Commands::NotifyTest(cmd) => {
-            cli::notify_test(&config, cmd.json).await?;
+            let format = if cmd.json {
+                OutputFormat::Json
+            } else {
+                OutputFormat::Human
+            };
+            cli::notify_test(&config, format).await?;
         }
     }
     Ok(())
@@ -318,13 +372,17 @@ fn run_init(
             &sync_path.local,
             db_url.cloned(),
             db_name.cloned(),
-            path_configured,
+            if path_configured {
+                cli::PathConfigured::Configured
+            } else {
+                cli::PathConfigured::Unconfigured
+            },
         )?;
     }
     Ok(())
 }
 
-async fn run_sync(path: Option<PathBuf>, dry_run: bool, config: &AppConfig) -> Result<()> {
+async fn run_sync(path: Option<PathBuf>, mode: SyncMode, config: &AppConfig) -> Result<()> {
     let paths = resolve_paths_or_bail(path, config)?;
     cli::validate_unique_mappings(&paths)?;
     // Every root is processed and reported before the aggregate outcome is
@@ -340,8 +398,8 @@ async fn run_sync(path: Option<PathBuf>, dry_run: bool, config: &AppConfig) -> R
             sync_path.local.display(),
             path_config.couchdb.remote_path
         );
-        let report = cli::sync(sync_path.local, path_config, dry_run).await?;
-        if !dry_run && !report.errors.is_empty() {
+        let report = cli::sync(sync_path.local, path_config, mode).await?;
+        if mode == SyncMode::Apply && !report.errors.is_empty() {
             failed = true;
         }
     }
@@ -386,7 +444,7 @@ async fn run_rebuild_local(path: Option<PathBuf>, config: &AppConfig) -> Result<
 async fn run_daemon(
     path: Option<PathBuf>,
     interval: Option<u64>,
-    live: bool,
+    live_mode: LiveMode,
     config: AppConfig,
 ) -> Result<()> {
     // Resolve the effective polling interval once: an explicit CLI value wins,
@@ -395,11 +453,11 @@ async fn run_daemon(
     // Reject a zero/invalid polling interval before any worker or timer starts
     // in polling mode; `tokio::time::interval` panics on a zero duration, so
     // fail closed here instead. Live mode does not use the polling interval.
-    if !live {
+    if live_mode == LiveMode::Poll {
         validate_daemon_interval(interval)?;
     }
     let paths = resolve_paths_or_bail(path, &config)?;
-    cli::daemon(paths, config, interval, live).await
+    cli::daemon(paths, config, interval, live_mode).await
 }
 
 /// Resolve the effective daemon polling interval. An explicit CLI value takes
@@ -419,9 +477,9 @@ fn validate_daemon_interval(interval: u64) -> Result<()> {
     Ok(())
 }
 
-fn run_conflicts(path: Option<PathBuf>, json: bool, config: &AppConfig) -> Result<()> {
+fn run_conflicts(path: Option<PathBuf>, format: OutputFormat, config: &AppConfig) -> Result<()> {
     let paths = resolve_paths_or_bail(path, config)?;
-    if json && paths.len() > 1 {
+    if format == OutputFormat::Json && paths.len() > 1 {
         // Multi-root JSON: emit one aggregate document carrying per-root results
         // or errors so stdout stays a single parseable JSON value even when a
         // root's state DB cannot be read.
@@ -450,7 +508,7 @@ fn run_conflicts(path: Option<PathBuf>, json: bool, config: &AppConfig) -> Resul
             // clean even in human-readable mode.
             eprintln!("\n=== {} ===", sync_path.local.display());
         }
-        cli::conflicts(&sync_path.local, json)?;
+        cli::conflicts(&sync_path.local, format)?;
     }
     Ok(())
 }
@@ -469,9 +527,9 @@ async fn run_resolve(path: Option<PathBuf>, config: &AppConfig) -> Result<()> {
     Ok(())
 }
 
-fn run_status(path: Option<PathBuf>, json: bool, config: &AppConfig) -> Result<()> {
+fn run_status(path: Option<PathBuf>, format: OutputFormat, config: &AppConfig) -> Result<()> {
     let paths = resolve_paths_or_bail(path, config)?;
-    if json && paths.len() > 1 {
+    if format == OutputFormat::Json && paths.len() > 1 {
         // Multi-root JSON: emit one aggregate document carrying per-root results
         // or errors so stdout stays a single parseable JSON value even when a
         // root's state DB cannot be read.
@@ -500,7 +558,7 @@ fn run_status(path: Option<PathBuf>, json: bool, config: &AppConfig) -> Result<(
             // clean even in human-readable mode.
             eprintln!("\n=== {} ===", sync_path.local.display());
         }
-        cli::status(&sync_path.local, json, config)?;
+        cli::status(&sync_path.local, format, config)?;
     }
     Ok(())
 }
@@ -593,8 +651,8 @@ const fn command_enables_file_logging(command: &Commands) -> bool {
 ///
 /// A dry-run sync never writes a log file: it is a no-write contract, so its
 /// logging is routed to stdout only.
-const fn should_enable_file_logging(command: &Commands, dry_run: bool) -> bool {
-    !dry_run && command_enables_file_logging(command)
+const fn should_enable_file_logging(command: &Commands, mode: SyncMode) -> bool {
+    matches!(mode, SyncMode::Apply) && command_enables_file_logging(command)
 }
 
 /// Initialize logging based on verbosity or `RUST_LOG` env var.
@@ -606,7 +664,7 @@ const fn should_enable_file_logging(command: &Commands, dry_run: bool) -> bool {
 fn init_logging(
     verbose: u8,
     config: &AppConfig,
-    enable_file_logging: bool,
+    file_logging: FileLogging,
 ) -> Option<tracing_appender::non_blocking::WorkerGuard> {
     use tracing_subscriber::EnvFilter;
     use tracing_subscriber::layer::SubscriberExt;
@@ -626,9 +684,14 @@ fn init_logging(
         EnvFilter::new(format!("couchdb_file_sync={}", level.as_filter_str()))
     };
 
-    let stderr_layer = fmt_layer(config.logging.format, std::io::stderr, true, filter);
+    let stderr_layer = fmt_layer(
+        config.logging.format,
+        std::io::stderr,
+        AnsiMode::Enabled,
+        filter,
+    );
 
-    if enable_file_logging {
+    if file_logging == FileLogging::Enabled {
         let log_path = config
             .logging
             .file
@@ -648,7 +711,12 @@ fn init_logging(
         };
 
         let file_filter = EnvFilter::new("couchdb_file_sync=trace");
-        let file_layer = fmt_layer(config.logging.format, non_blocking, false, file_filter);
+        let file_layer = fmt_layer(
+            config.logging.format,
+            non_blocking,
+            AnsiMode::Disabled,
+            file_filter,
+        );
 
         tracing_subscriber::registry()
             .with(stderr_layer)
@@ -671,7 +739,7 @@ fn init_logging(
 fn fmt_layer<S, W>(
     format: LogFormat,
     writer: W,
-    ansi: bool,
+    ansi: AnsiMode,
     filter: tracing_subscriber::EnvFilter,
 ) -> Box<dyn tracing_subscriber::Layer<S> + Send + Sync>
 where
@@ -679,24 +747,25 @@ where
     W: for<'a> tracing_subscriber::fmt::MakeWriter<'a> + Send + Sync + 'static,
 {
     use tracing_subscriber::Layer;
+    let ansi_enabled = ansi == AnsiMode::Enabled;
     match format {
         LogFormat::Pretty => Box::new(
             tracing_subscriber::fmt::Layer::new()
                 .with_writer(writer)
-                .with_ansi(ansi)
+                .with_ansi(ansi_enabled)
                 .with_filter(filter),
         ),
         LogFormat::Json => Box::new(
             tracing_subscriber::fmt::Layer::new()
                 .with_writer(writer)
-                .with_ansi(ansi)
+                .with_ansi(ansi_enabled)
                 .json()
                 .with_filter(filter),
         ),
         LogFormat::Compact => Box::new(
             tracing_subscriber::fmt::Layer::new()
                 .with_writer(writer)
-                .with_ansi(ansi)
+                .with_ansi(ansi_enabled)
                 .compact()
                 .with_filter(filter),
         ),
@@ -706,8 +775,9 @@ where
 #[cfg(test)]
 mod tests {
     use super::{
-        Cli, Commands, ConflictsCommand, DaemonCommand, RebuildLocalCommand, RebuildRemoteCommand,
-        StatusCommand, SyncCommand, init_logging, should_enable_file_logging,
+        Cli, Commands, ConflictsCommand, DaemonCommand, FileLogging, RebuildLocalCommand,
+        RebuildRemoteCommand, StatusCommand, SyncCommand, SyncMode, init_logging,
+        should_enable_file_logging,
     };
     use super::{
         apply_cli_overrides, default_user_config_file_if_exists, load_config, paths_match,
@@ -725,6 +795,10 @@ mod tests {
     static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     /// Helper to run an env-dependent test with a saved HOME.
+    #[allow(
+        unsafe_code,
+        reason = "test helper mutates HOME/XDG_CONFIG_HOME under ENV_LOCK; std::env::set_var is unsafe in edition 2024"
+    )]
     fn with_saved_home<F>(f: F)
     where
         F: FnOnce(),
@@ -733,25 +807,30 @@ mod tests {
         let old_home = std::env::var_os("HOME");
         let old_xdg = std::env::var_os("XDG_CONFIG_HOME");
         // Avoid letting a previous test's XDG_CONFIG_HOME leak through
+        // SAFETY: ENV_LOCK serializes env mutation; no concurrent test reads or writes env vars.
         unsafe {
             std::env::remove_var("XDG_CONFIG_HOME");
         }
         f();
         // Restore
-        if let Some(ref h) = old_home {
+        if let Some(h) = &old_home {
+            // SAFETY: ENV_LOCK serializes env mutation; no concurrent test reads or writes env vars.
             unsafe {
                 std::env::set_var("HOME", h);
             }
         } else {
+            // SAFETY: ENV_LOCK serializes env mutation; no concurrent test reads or writes env vars.
             unsafe {
                 std::env::remove_var("HOME");
             }
         }
-        if let Some(ref x) = old_xdg {
+        if let Some(x) = &old_xdg {
+            // SAFETY: ENV_LOCK serializes env mutation; no concurrent test reads or writes env vars.
             unsafe {
                 std::env::set_var("XDG_CONFIG_HOME", x);
             }
         } else {
+            // SAFETY: ENV_LOCK serializes env mutation; no concurrent test reads or writes env vars.
             unsafe {
                 std::env::remove_var("XDG_CONFIG_HOME");
             }
@@ -901,14 +980,20 @@ mod tests {
     // ============================================================
 
     #[test]
+    #[allow(
+        unsafe_code,
+        reason = "test mutates HOME/XDG_CONFIG_HOME under ENV_LOCK; std::env::set_var is unsafe in edition 2024"
+    )]
     fn default_user_config_file_if_exists_returns_none_for_missing() {
         with_saved_home(|| {
             let tmp = TempDir::new().unwrap();
             let fake_home = tmp.path().join("home");
             std::fs::create_dir_all(&fake_home).unwrap();
+            // SAFETY: ENV_LOCK serializes env mutation; no concurrent test reads or writes env vars.
             unsafe {
                 std::env::set_var("HOME", &fake_home);
             }
+            // SAFETY: ENV_LOCK serializes env mutation; no concurrent test reads or writes env vars.
             unsafe {
                 std::env::remove_var("XDG_CONFIG_HOME");
             }
@@ -922,6 +1007,10 @@ mod tests {
     }
 
     #[test]
+    #[allow(
+        unsafe_code,
+        reason = "test mutates HOME/XDG_CONFIG_HOME under ENV_LOCK; std::env::set_var is unsafe in edition 2024"
+    )]
     fn default_user_config_file_if_exists_finds_yaml() {
         with_saved_home(|| {
             let tmp = TempDir::new().unwrap();
@@ -930,9 +1019,11 @@ mod tests {
             let yaml_path = config_dir.join("couchdb-file-sync.yaml");
             std::fs::write(&yaml_path, "").unwrap();
 
+            // SAFETY: ENV_LOCK serializes env mutation; no concurrent test reads or writes env vars.
             unsafe {
                 std::env::set_var("HOME", tmp.path());
             }
+            // SAFETY: ENV_LOCK serializes env mutation; no concurrent test reads or writes env vars.
             unsafe {
                 std::env::remove_var("XDG_CONFIG_HOME");
             }
@@ -947,6 +1038,10 @@ mod tests {
     }
 
     #[test]
+    #[allow(
+        unsafe_code,
+        reason = "test mutates HOME/XDG_CONFIG_HOME under ENV_LOCK; std::env::set_var is unsafe in edition 2024"
+    )]
     fn default_user_config_file_if_exists_finds_yml_fallback() {
         with_saved_home(|| {
             let tmp = TempDir::new().unwrap();
@@ -955,9 +1050,11 @@ mod tests {
             let yml_path = config_dir.join("couchdb-file-sync.yml");
             std::fs::write(&yml_path, "").unwrap();
 
+            // SAFETY: ENV_LOCK serializes env mutation; no concurrent test reads or writes env vars.
             unsafe {
                 std::env::set_var("HOME", tmp.path());
             }
+            // SAFETY: ENV_LOCK serializes env mutation; no concurrent test reads or writes env vars.
             unsafe {
                 std::env::remove_var("XDG_CONFIG_HOME");
             }
@@ -969,6 +1066,10 @@ mod tests {
     }
 
     #[test]
+    #[allow(
+        unsafe_code,
+        reason = "test mutates HOME/XDG_CONFIG_HOME under ENV_LOCK; std::env::set_var is unsafe in edition 2024"
+    )]
     fn default_user_config_file_if_exists_prefers_yaml_over_yml() {
         with_saved_home(|| {
             let tmp = TempDir::new().unwrap();
@@ -979,9 +1080,11 @@ mod tests {
             std::fs::write(&yaml_path, "yaml").unwrap();
             std::fs::write(&yml_path, "yml").unwrap();
 
+            // SAFETY: ENV_LOCK serializes env mutation; no concurrent test reads or writes env vars.
             unsafe {
                 std::env::set_var("HOME", tmp.path());
             }
+            // SAFETY: ENV_LOCK serializes env mutation; no concurrent test reads or writes env vars.
             unsafe {
                 std::env::remove_var("XDG_CONFIG_HOME");
             }
@@ -1006,14 +1109,20 @@ mod tests {
     }
 
     #[test]
+    #[allow(
+        unsafe_code,
+        reason = "test mutates HOME/XDG_CONFIG_HOME under ENV_LOCK; std::env::set_var is unsafe in edition 2024"
+    )]
     fn resolved_config_path_returns_none_when_no_file_and_no_explicit() {
         with_saved_home(|| {
             let tmp = TempDir::new().unwrap();
             let fake_home = tmp.path().join("home");
             std::fs::create_dir_all(&fake_home).unwrap();
+            // SAFETY: ENV_LOCK serializes env mutation; no concurrent test reads or writes env vars.
             unsafe {
                 std::env::set_var("HOME", &fake_home);
             }
+            // SAFETY: ENV_LOCK serializes env mutation; no concurrent test reads or writes env vars.
             unsafe {
                 std::env::remove_var("XDG_CONFIG_HOME");
             }
@@ -1034,7 +1143,7 @@ mod tests {
     #[test]
     fn init_logging_smoke_test_default_verbose() {
         let config = AppConfig::default();
-        init_logging(0, &config, false);
+        init_logging(0, &config, FileLogging::Disabled);
     }
 
     // ============================================================
@@ -1047,7 +1156,7 @@ mod tests {
             path: None,
             dry_run: false,
         });
-        assert!(should_enable_file_logging(&cmd, false));
+        assert!(should_enable_file_logging(&cmd, SyncMode::Apply));
     }
 
     #[test]
@@ -1057,7 +1166,7 @@ mod tests {
             dry_run: true,
         });
         assert!(
-            !should_enable_file_logging(&cmd, true),
+            !should_enable_file_logging(&cmd, SyncMode::DryRun),
             "dry-run sync must never write a log file"
         );
     }
@@ -1070,15 +1179,15 @@ mod tests {
                 interval: None,
                 live: false,
             }),
-            false,
+            SyncMode::Apply,
         ));
         assert!(should_enable_file_logging(
             &Commands::RebuildRemote(RebuildRemoteCommand { path: None }),
-            false,
+            SyncMode::Apply,
         ));
         assert!(should_enable_file_logging(
             &Commands::RebuildLocal(RebuildLocalCommand { path: None }),
-            false,
+            SyncMode::Apply,
         ));
     }
 
@@ -1089,14 +1198,14 @@ mod tests {
                 path: None,
                 json: false,
             }),
-            false,
+            SyncMode::Apply,
         ));
         assert!(!should_enable_file_logging(
             &Commands::Conflicts(ConflictsCommand {
                 path: None,
                 json: false,
             }),
-            false,
+            SyncMode::Apply,
         ));
     }
 
@@ -1469,15 +1578,21 @@ mod tests {
         assert!(matches!(cli.command, Commands::Sync(ref cmd) if cmd.dry_run));
     }
     #[test]
+    #[allow(
+        unsafe_code,
+        reason = "test mutates DB env vars under ENV_LOCK; std::env::set_var is unsafe in edition 2024"
+    )]
     fn cli_reads_db_env_vars_when_not_provided_on_cli() {
         // argy sources `env`-declared options from the environment when the
         // CLI value is absent.
         let _guard = ENV_LOCK.lock().unwrap();
+        // SAFETY: ENV_LOCK serializes env mutation; no concurrent test reads or writes env vars.
         unsafe {
             std::env::set_var("COUCHDB_FILE_SYNC_DB_URL", "https://env.example.com:5984");
             std::env::set_var("COUCHDB_FILE_SYNC_DB_NAME", "envdb");
         }
         let cli = Cli::from_args(&["couchdb-file-sync"], &["status"]).unwrap();
+        // SAFETY: ENV_LOCK serializes env mutation; no concurrent test reads or writes env vars.
         unsafe {
             std::env::remove_var("COUCHDB_FILE_SYNC_DB_URL");
             std::env::remove_var("COUCHDB_FILE_SYNC_DB_NAME");
@@ -1598,6 +1713,10 @@ mod tests {
     }
 
     #[test]
+    #[allow(
+        unsafe_code,
+        reason = "test mutates config env vars under ENV_LOCK; std::env::set_var is unsafe in edition 2024"
+    )]
     fn load_config_cli_wins_over_env_precedence() {
         let _guard = ENV_LOCK.lock().unwrap();
         let old_url = std::env::var_os("COUCHDB_FILE_SYNC__COUCHDB__URL");
@@ -1606,6 +1725,7 @@ mod tests {
 
         // Env supplies credentials; CLI supplies the URL. CLI must win for the
         // overlapping key, env fills the ones CLI leaves untouched.
+        // SAFETY: ENV_LOCK serializes env mutation; no concurrent test reads or writes env vars.
         unsafe {
             std::env::set_var("COUCHDB_FILE_SYNC__COUCHDB__URL", "http://env:5984");
             std::env::set_var("COUCHDB_FILE_SYNC__COUCHDB__AUTH__USERNAME", "env-user");
@@ -1625,7 +1745,9 @@ mod tests {
         assert_eq!(auth.password, "env-pass");
 
         let restore = |old: Option<std::ffi::OsString>, name: &str| match old {
+            // SAFETY: ENV_LOCK serializes env mutation; no concurrent test reads or writes env vars.
             Some(v) => unsafe { std::env::set_var(name, v) },
+            // SAFETY: ENV_LOCK serializes env mutation; no concurrent test reads or writes env vars.
             None => unsafe { std::env::remove_var(name) },
         };
         restore(old_url, "COUCHDB_FILE_SYNC__COUCHDB__URL");

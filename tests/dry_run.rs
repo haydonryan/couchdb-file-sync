@@ -37,7 +37,10 @@ impl Drop for TestDir {
 
 #[tokio::test]
 #[ignore = "requires a running CouchDB server (see COUCHDB_FILE_SYNC_TEST_DB_* env vars)"]
-#[allow(clippy::too_many_lines)]
+#[allow(
+    clippy::too_many_lines,
+    reason = "single end-to-end dry-run scenario keeps setup and assertions cohesive"
+)]
 async fn dry_run_does_not_modify_state_db_or_remote_couchdb() -> Result<()> {
     let test_dir = TestDir::new("dry-run")?;
     let state_dir = test_dir.join(".couchdb-file-sync");
@@ -244,17 +247,30 @@ const DB_INFO_OK: &str = r#"{"db_name":"test_db","update_seq":"0-1","uuid":"fake
 /// A `CouchDB`-shaped "database does not exist" body.
 const DB_MISSING: &str = r#"{"error":"not_found","reason":"Database does not exist."}"#;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DatabaseState {
+    Existing,
+    Missing,
+}
+
 /// Serve one fake-`CouchDB` request, recording the method into `methods`.
 ///
-/// When `existing` is false the database is absent, so the database-info
+/// When `DatabaseState::Missing` the database is absent, so the database-info
 /// endpoint (and everything else) 404s — the client must surface the absence
-/// explicitly and never create the database. When `existing` is true an empty
+/// explicitly and never create the database. When `DatabaseState::Existing` an empty
 /// database is served: info on `GET /test_db`, an empty `_all_docs`, an empty
 /// `_changes` feed, and empty `_find`/`_index` responses.
-#[allow(clippy::unused_async)]
+#[allow(
+    clippy::unused_async,
+    reason = "fake hyper service must match the async handler signature"
+)]
+#[allow(
+    clippy::expect_used,
+    reason = "test fake server setup must abort if the method lock is poisoned"
+)]
 async fn handle_fake_req(
     req: hyper::Request<hyper::body::Incoming>,
-    existing: bool,
+    database: DatabaseState,
     methods: Arc<Mutex<Vec<String>>>,
 ) -> Result<hyper::Response<http_body_util::Full<hyper::body::Bytes>>, hyper::Error> {
     use hyper::Method;
@@ -273,7 +289,7 @@ async fn handle_fake_req(
     let mut response = hyper::Response::new(http_body_util::Full::new(hyper::body::Bytes::new()));
 
     if parts.method == Method::GET && path == "/test_db" {
-        if existing {
+        if database == DatabaseState::Existing {
             *response.body_mut() =
                 http_body_util::Full::new(hyper::body::Bytes::from_static(DB_INFO_OK.as_bytes()));
         } else {
@@ -284,7 +300,7 @@ async fn handle_fake_req(
         return Ok(response);
     }
 
-    if !existing {
+    if database == DatabaseState::Missing {
         *response.status_mut() = StatusCode::NOT_FOUND;
         return Ok(response);
     }
@@ -326,7 +342,11 @@ struct FakeCouch {
 }
 
 impl FakeCouch {
-    fn start(existing: bool) -> Self {
+    #[allow(
+        clippy::expect_used,
+        reason = "test fake server setup must abort on bind/runtime failure"
+    )]
+    fn start(database: DatabaseState) -> Self {
         let listener =
             std::net::TcpListener::bind("127.0.0.1:0").expect("bind fake couchdb server");
         let addr = listener.local_addr().expect("fake couchdb addr");
@@ -355,7 +375,7 @@ impl FakeCouch {
                             let methods_thread = methods_thread.clone();
                             let service = hyper::service::service_fn(move |req| {
                                 let methods_thread = methods_thread.clone();
-                                async move { handle_fake_req(req, existing, methods_thread).await }
+                                async move { handle_fake_req(req, database, methods_thread).await }
                             });
                             tokio::spawn(async move {
                                 let io = hyper_util::rt::TokioIo::new(stream);
@@ -379,6 +399,10 @@ impl FakeCouch {
     }
 
     /// Every HTTP method observed, in order.
+    #[allow(
+        clippy::expect_used,
+        reason = "test recorder lock poisoning must abort the test"
+    )]
     fn methods(&self) -> Vec<String> {
         self.methods
             .lock()
@@ -424,11 +448,16 @@ fn dry_run_config(base_url: &str) -> AppConfig {
 /// issue any mutating remote request, and still reports what would happen.
 #[tokio::test]
 async fn dry_run_absent_state_creates_no_state_and_no_remote_writes() -> Result<()> {
-    let fake = FakeCouch::start(true);
+    let fake = FakeCouch::start(DatabaseState::Existing);
     let test_dir = TestDir::new("dry-run-absent")?;
     fs::write(test_dir.join("a.txt"), "hello\n")?;
 
-    let report = cli::sync(test_dir.path.clone(), dry_run_config(&fake.base_url), true).await?;
+    let report = cli::sync(
+        test_dir.path.clone(),
+        dry_run_config(&fake.base_url),
+        cli::SyncMode::DryRun,
+    )
+    .await?;
     assert_eq!(report.uploaded.0, 1, "a.txt would be uploaded");
 
     assert!(
@@ -451,7 +480,7 @@ async fn dry_run_absent_state_creates_no_state_and_no_remote_writes() -> Result<
 /// file must be byte-identical afterwards and no remote write may be issued.
 #[tokio::test]
 async fn dry_run_existing_state_is_used_read_only_and_unchanged() -> Result<()> {
-    let fake = FakeCouch::start(true);
+    let fake = FakeCouch::start(DatabaseState::Existing);
     let test_dir = TestDir::new("dry-run-legacy")?;
     fs::write(test_dir.join("a.txt"), "hello\n")?;
 
@@ -469,7 +498,12 @@ async fn dry_run_existing_state_is_used_read_only_and_unchanged() -> Result<()> 
     }
     let before = fs::read(&state_db)?;
 
-    let report = cli::sync(test_dir.path.clone(), dry_run_config(&fake.base_url), true).await?;
+    let report = cli::sync(
+        test_dir.path.clone(),
+        dry_run_config(&fake.base_url),
+        cli::SyncMode::DryRun,
+    )
+    .await?;
     let after = fs::read(&state_db)?;
 
     assert_eq!(report.uploaded.0, 1, "a.txt would be uploaded");
@@ -490,13 +524,17 @@ async fn dry_run_existing_state_is_used_read_only_and_unchanged() -> Result<()> 
 /// requests.
 #[tokio::test]
 async fn dry_run_absent_remote_db_errors_explicitly_without_writes() -> Result<()> {
-    let fake = FakeCouch::start(false);
+    let fake = FakeCouch::start(DatabaseState::Missing);
     let test_dir = TestDir::new("dry-run-noremote")?;
     fs::write(test_dir.join("a.txt"), "hello\n")?;
 
-    let err = cli::sync(test_dir.path.clone(), dry_run_config(&fake.base_url), true)
-        .await
-        .expect_err("absent remote DB must fail the dry run explicitly");
+    let err = cli::sync(
+        test_dir.path.clone(),
+        dry_run_config(&fake.base_url),
+        cli::SyncMode::DryRun,
+    )
+    .await
+    .expect_err("absent remote DB must fail the dry run explicitly");
     let msg = format!("{err:#}");
     assert!(
         msg.contains("does not exist"),
@@ -521,7 +559,7 @@ async fn dry_run_absent_remote_db_errors_explicitly_without_writes() -> Result<(
 fn dry_run_with_configured_file_logging_creates_no_log_file() -> Result<()> {
     use std::process::Command;
 
-    let fake = FakeCouch::start(true);
+    let fake = FakeCouch::start(DatabaseState::Existing);
     let dir = tempfile::TempDir::new()?;
     let sync_root = dir.path().join("root");
     fs::create_dir_all(&sync_root)?;

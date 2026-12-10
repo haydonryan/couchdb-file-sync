@@ -43,7 +43,10 @@ impl Drop for TestDir {
 /// nonempty untracked local directory is preserved rather than removed.
 #[tokio::test]
 #[ignore = "requires a running CouchDB server (see COUCHDB_FILE_SYNC_TEST_DB_* env vars)"]
-#[allow(clippy::too_many_lines)] // end-to-end scenario mirrors remote_move.rs
+#[allow(
+    clippy::too_many_lines,
+    reason = "end-to-end directory move scenario mirrors remote_move.rs and stays cohesive"
+)]
 async fn directory_move_and_type_transitions_converge() -> Result<()> {
     let test_dir = TestDir::new("dir-moves")?;
     let state_dir = test_dir.join(".couchdb-file-sync");

@@ -14,6 +14,97 @@ use std::sync::{Arc, Mutex};
 use tokio::io::AsyncWriteExt;
 use tracing::{debug, error, info, warn};
 
+/// Whether a sync cycle applies writes (`Apply`) or only reports what would
+/// happen (`Dry`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DryRun {
+    Dry,
+    Apply,
+}
+
+impl DryRun {
+    const fn is_dry(self) -> bool {
+        matches!(self, Self::Dry)
+    }
+
+    const fn is_apply(self) -> bool {
+        matches!(self, Self::Apply)
+    }
+}
+
+/// Whether per-file applies may overlap (`Parallel`) or must run serially
+/// (`Sequential`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Parallelism {
+    Parallel,
+    Sequential,
+}
+
+impl Parallelism {
+    const fn is_parallel(self) -> bool {
+        matches!(self, Self::Parallel)
+    }
+}
+
+/// Whether a missing/deleted remote document is an error (`Required`) or a
+/// skipped download (`Optional`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DocRequirement {
+    Required,
+    Optional,
+}
+
+impl DocRequirement {
+    const fn requires_doc(self) -> bool {
+        matches!(self, Self::Required)
+    }
+}
+
+/// Whether an atomic download replacement revalidates the local baseline to
+/// preserve concurrent user edits (`Preserve`) or overwrites unconditionally
+/// (`Overwrite`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LocalEditKind {
+    Preserve,
+    Overwrite,
+}
+
+impl LocalEditKind {
+    const fn preserves_local_edits(self) -> bool {
+        matches!(self, Self::Preserve)
+    }
+}
+
+/// Whether the fake test server fails `DELETE` requests (`Fail`) or succeeds
+/// (`Succeed`).
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeleteMode {
+    Fail,
+    Succeed,
+}
+
+#[cfg(test)]
+impl DeleteMode {
+    const fn fails_delete(self) -> bool {
+        matches!(self, Self::Fail)
+    }
+}
+
+/// Whether a triage decision's local change is a deletion (`Delete`) or an
+/// edit (`Edit`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LocalDeleteKind {
+    Delete,
+    Edit,
+}
+
+impl LocalDeleteKind {
+    const fn is_delete(self) -> bool {
+        matches!(self, Self::Delete)
+    }
+}
+
 /// The main sync engine
 pub struct SyncEngine {
     /// Shared `CouchDB` client; all operations are `&self` so the same client is
@@ -58,6 +149,23 @@ pub struct SyncEngine {
     /// dot-prefixed copy next to the original file. The directory is excluded
     /// from sync so preserved copies can never reenter a cycle accidentally.
     conflict_dir: Option<PathBuf>,
+}
+
+impl std::fmt::Debug for SyncEngine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SyncEngine")
+            .field("root_dir", &self.root_dir)
+            .field("ignore_matcher", &self.ignore_matcher)
+            .field("tombstone_retention", &self.tombstone_retention)
+            .field("orphan_chunk_grace", &self.orphan_chunk_grace)
+            .field("orphan_chunk_batch", &self.orphan_chunk_batch)
+            .field("max_file_size", &self.max_file_size)
+            .field("apply_parallel", &self.apply_parallel)
+            .field("apply_max_parallel", &self.apply_max_parallel)
+            .field("apply_batch_size", &self.apply_batch_size)
+            .field("conflict_dir", &self.conflict_dir)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Report from a sync operation
@@ -452,16 +560,19 @@ impl ApplyWorker {
         Ok((content_len, doc.rev))
     }
 
-    #[allow(clippy::too_many_lines)] // staged-download pipeline spans many sequential steps
+    #[allow(
+        clippy::too_many_lines,
+        reason = "staged-download pipeline spans many sequential steps"
+    )]
     async fn download_remote_file(
         &self,
         remote_path: &str,
         local_path: &str,
-        require_doc: bool,
-        protect_local_edits: bool,
+        require_doc: DocRequirement,
+        protect_local_edits: LocalEditKind,
     ) -> Result<Option<usize>> {
         let Some(doc) = self.couchdb.fetch_metadata(remote_path).await? else {
-            if require_doc {
+            if require_doc.requires_doc() {
                 anyhow::bail!("Document not found in CouchDB: {remote_path}");
             }
             warn!("Document not found in CouchDB: {}", remote_path);
@@ -473,7 +584,7 @@ impl ApplyWorker {
         // stream surfaces deletions as `Deleted` changes (routed elsewhere), but
         // guard here too so a deleted doc can never be installed as a file.
         if doc.deleted {
-            if require_doc {
+            if require_doc.requires_doc() {
                 anyhow::bail!("Document deleted in CouchDB: {remote_path}");
             }
             warn!("Document deleted in CouchDB: {}", remote_path);
@@ -587,7 +698,7 @@ impl ApplyWorker {
         // user's version. On any failure, clean up the staging file so no
         // temp residue is left behind.
         let replace = async {
-            if protect_local_edits {
+            if protect_local_edits.preserves_local_edits() {
                 revalidate_local_baseline(local_path, &file_path, stored_state.as_ref()).await?;
             }
             tokio::fs::rename(&staging, &file_path).await?;
@@ -672,7 +783,12 @@ impl ApplyWorker {
         match change.change_type() {
             ChangeType::Created | ChangeType::Modified => {
                 if let Some(bytes) = self
-                    .download_remote_file(remote_path, &local_path, false, true)
+                    .download_remote_file(
+                        remote_path,
+                        &local_path,
+                        DocRequirement::Optional,
+                        LocalEditKind::Preserve,
+                    )
                     .await?
                 {
                     info!(
@@ -768,7 +884,7 @@ struct DownloadOutcome {
 async fn apply_one_upload(
     worker: ApplyWorker,
     change: Change,
-    dry_run: bool,
+    dry_run: DryRun,
 ) -> Result<UploadOutcome> {
     debug!(
         "  Preparing to upload: {} -> {}",
@@ -780,7 +896,7 @@ async fn apply_one_upload(
 
     // Dry-run reports the *planned* outcome (what would happen) without
     // applying anything, so counters retain the full planned counts.
-    if dry_run {
+    if dry_run.is_dry() {
         return Ok(UploadOutcome {
             uploaded: usize::from(!is_deleted),
             deleted_remote: usize::from(is_deleted),
@@ -830,7 +946,7 @@ async fn apply_one_upload(
 async fn apply_upload_batch(
     worker: ApplyWorker,
     changes: Vec<Change>,
-    dry_run: bool,
+    dry_run: DryRun,
     concurrency: usize,
     batch_size: usize,
     report: &mut SyncReport,
@@ -870,7 +986,7 @@ async fn apply_upload_batch(
 async fn apply_one_download(
     worker: ApplyWorker,
     change: Change,
-    dry_run: bool,
+    dry_run: DryRun,
 ) -> Result<DownloadOutcome> {
     debug!(
         "  Preparing to download: {} -> {}",
@@ -882,7 +998,7 @@ async fn apply_one_download(
 
     // Dry-run reports the *planned* outcome (what would happen) without
     // applying anything, so counters retain the full planned counts.
-    if dry_run {
+    if dry_run.is_dry() {
         return Ok(DownloadOutcome {
             downloaded: usize::from(!is_deleted),
             deleted_local: usize::from(is_deleted),
@@ -922,7 +1038,7 @@ async fn apply_one_download(
 async fn apply_download_batch(
     worker: ApplyWorker,
     changes: Vec<Change>,
-    dry_run: bool,
+    dry_run: DryRun,
     concurrency: usize,
     batch_size: usize,
     report: &mut SyncReport,
@@ -1062,24 +1178,25 @@ impl SyncEngine {
 
     /// Configure the effective per-file apply parallelism and batching.
     ///
-    /// * `parallel` — when `false`, uploads and downloads are applied strictly
-    ///   serially (one file at a time) regardless of `max_parallel`.
+    /// * `parallelism` — [`Parallelism::Sequential`] applies uploads and
+    ///   downloads strictly serially (one file at a time) regardless of
+    ///   `max_parallel`; [`Parallelism::Parallel`] allows overlap.
     /// * `max_parallel` — maximum number of per-file applies in flight at once
-    ///   when `parallel` is enabled. Must be `>= 1` (validated before apply).
+    ///   when parallelism is enabled. Must be `>= 1` (validated before apply).
     /// * `batch_size` — number of queued changes applied per scheduling wave.
     ///   Must be `>= 1` (validated before apply).
     ///
-    /// Invalid bounds (`max_parallel == 0` with parallel enabled, or
+    /// Invalid bounds (`max_parallel == 0` with parallelism enabled, or
     /// `batch_size == 0`) are rejected by [`SyncEngine::run_cycle`] before any
     /// apply work runs.
     #[must_use]
     pub const fn with_apply_settings(
         mut self,
-        parallel: bool,
+        parallelism: Parallelism,
         max_parallel: usize,
         batch_size: usize,
     ) -> Self {
-        self.apply_parallel = parallel;
+        self.apply_parallel = parallelism.is_parallel();
         self.apply_max_parallel = max_parallel;
         self.apply_batch_size = batch_size;
         self
@@ -1156,7 +1273,7 @@ impl SyncEngine {
     ///
     /// Returns an error if any stage of the sync pipeline fails.
     pub async fn sync(&mut self) -> Result<SyncReport> {
-        self.run_cycle(false).await
+        self.run_cycle(DryRun::Apply).await
     }
 
     /// Perform a dry-run sync cycle.
@@ -1171,16 +1288,20 @@ impl SyncEngine {
     ///
     /// Returns an error if any read-only stage of the sync pipeline fails.
     pub async fn sync_dry_run(&mut self) -> Result<SyncReport> {
-        self.run_cycle(true).await
+        self.run_cycle(DryRun::Dry).await
     }
 
     /// Shared sync-cycle implementation.
     ///
-    /// When `dry_run` is true every write operation (`CouchDB` writes, local
-    /// filesystem writes, and state-DB saves) is skipped while the read-only
-    /// triage, conflict detection, and report generation still run.
-    #[allow(clippy::too_many_lines)] // full sync pipeline spans many sequential steps
-    async fn run_cycle(&self, dry_run: bool) -> Result<SyncReport> {
+    /// When `dry_run` is [`DryRun::Dry`] every write operation (`CouchDB`
+    /// writes, local filesystem writes, and state-DB saves) is skipped while
+    /// the read-only triage, conflict detection, and report generation still
+    /// run.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "full sync pipeline spans many sequential steps"
+    )]
+    async fn run_cycle(&self, dry_run: DryRun) -> Result<SyncReport> {
         // Fail fast on invalid apply/batch bounds before any work runs.
         self.validate_apply_settings()?;
 
@@ -1191,7 +1312,9 @@ impl SyncEngine {
         // surviving remote data as new edits or conflicts. The user must
         // resume (and the rebuild will reconcile) the declared plan via
         // `rebuild-remote`. A dry-run is read-only and safe to inspect.
-        if !dry_run && let Some(journal) = self.local_db.get_remote_rebuild_journal().await? {
+        if dry_run.is_apply()
+            && let Some(journal) = self.local_db.get_remote_rebuild_journal().await?
+        {
             anyhow::bail!(
                 "A remote rebuild is incomplete ({}/{} uploads, {}/{} deletes \
                  published). Run `couchdb-file-sync rebuild-remote` to resume or \
@@ -1204,7 +1327,7 @@ impl SyncEngine {
             );
         }
 
-        if dry_run {
+        if dry_run.is_dry() {
             info!("========== DRY-RUN SYNC CYCLE STARTING ==========");
         } else {
             info!("========== SYNC CYCLE STARTING ==========");
@@ -1276,7 +1399,7 @@ impl SyncEngine {
         // 4. Store conflicts (skipped in dry-run)
         for conflict in &conflicts {
             info!("CONFLICT: {}", conflict.path);
-            if !dry_run {
+            if dry_run.is_apply() {
                 self.local_db.store_conflict(conflict).await?;
             }
         }
@@ -1322,9 +1445,9 @@ impl SyncEngine {
         //    so advancing past it would permanently drop the change; uploads
         //    also self-heal via the next local scan, so retrying the whole
         //    batch after any failure is always safe and idempotent.
-        if !dry_run && report.errors.is_empty() {
+        if dry_run.is_apply() && report.errors.is_empty() {
             self.local_db.save_checkpoint(&last_seq).await?;
-        } else if !dry_run {
+        } else if dry_run.is_apply() {
             warn!(
                 "Not advancing sync checkpoint: {} change(s) failed to apply and will be retried",
                 report.errors.len()
@@ -1333,7 +1456,9 @@ impl SyncEngine {
 
         // 8. Prune obsolete soft-delete tombstones (skipped in dry-run).
         //    Best-effort: a pruning failure is logged, not fatal to the sync.
-        if !dry_run && let Some(retention) = self.tombstone_retention {
+        if dry_run.is_apply()
+            && let Some(retention) = self.tombstone_retention
+        {
             match self.couchdb.prune_tombstones(retention).await {
                 Ok(pruned) if pruned > 0 => {
                     info!("Pruned {pruned} obsolete delete tombstone(s)");
@@ -1348,11 +1473,11 @@ impl SyncEngine {
         //    and a failed metadata publication leaves freshly-uploaded chunks
         //    unreferenced. Reclaim those unreferenced chunks without touching
         //    live, shared, recoverable, or in-flight content.
-        if !dry_run {
+        if dry_run.is_apply() {
             self.collect_orphans().await;
         }
 
-        if dry_run {
+        if dry_run.is_dry() {
             info!(
                 "========== DRY-RUN COMPLETE: {} would upload, {} would download, {} conflicts ==========",
                 report.uploaded, report.downloaded, report.conflicts
@@ -1897,7 +2022,7 @@ impl SyncEngine {
     /// cleanups (removing ignored entries, running the one-time pollution
     /// migration, and re-saving unchanged states) are skipped so that nothing
     /// is written to the state DB.
-    async fn scan_local_changes(&self, dry_run: bool) -> Result<Vec<Change>> {
+    async fn scan_local_changes(&self, dry_run: DryRun) -> Result<Vec<Change>> {
         let stored_states = self.local_db.get_all_file_states().await?;
         let remote_prefix = self.couchdb.remote_prefix();
         let mut valid_stored_states = Vec::with_capacity(stored_states.len());
@@ -1911,7 +2036,7 @@ impl SyncEngine {
         // explicit filesystem evidence of pollution, never a valid baseline.
         // Skipped in dry-run so the migration is a real (written) change only
         // when state DB writes are actually permitted.
-        if !dry_run {
+        if dry_run.is_apply() {
             self.migrate_historical_pollution(&stored_states, remote_prefix)
                 .await?;
         }
@@ -1925,7 +2050,7 @@ impl SyncEngine {
                     "Removing ignored state entry from local database: {}",
                     state.path
                 );
-                if !dry_run {
+                if dry_run.is_apply() {
                     self.local_db.delete_file_state(&state.path).await?;
                 }
             } else {
@@ -1942,14 +2067,15 @@ impl SyncEngine {
             .scanner
             .full_scan_with_stored(stored_states.clone())
             .await?;
+        let completeness = outcome.completeness();
         let current_states = outcome.states;
 
         debug!("Scanned {} files on disk", current_states.len());
         debug!("Found {} files in local database", stored_states.len());
 
-        let changes =
-            self.scanner
-                .detect_changes(&current_states, &stored_states, outcome.complete);
+        let changes = self
+            .scanner
+            .detect_changes(&current_states, &stored_states, completeness);
 
         debug!("Detected {} changes from local scan", changes.len());
         for change in &changes {
@@ -1963,7 +2089,7 @@ impl SyncEngine {
         // Only update stored states for files that haven't changed
         // (new and modified files will be updated after successful sync).
         // Skipped entirely in dry-run mode so the state DB is left untouched.
-        if !dry_run {
+        if dry_run.is_apply() {
             // Build a map of stored states to preserve couch_rev
             let stored_map: HashMap<_, _> = stored_states.iter().map(|s| (&s.path, s)).collect();
 
@@ -2026,7 +2152,7 @@ impl SyncEngine {
         &self,
         local_to_upload: Vec<Change>,
         remote_to_apply: Vec<Change>,
-        dry_run: bool,
+        dry_run: DryRun,
         report: &mut SyncReport,
     ) -> Result<(Vec<Change>, Vec<Change>)> {
         let Some(limit) = self.max_file_size else {
@@ -2042,7 +2168,7 @@ impl SyncEngine {
                         change.path(),
                         size
                     ));
-                    if !dry_run {
+                    if dry_run.is_apply() {
                         // Drop any stored sync state so the skipped file never
                         // becomes a deletion candidate nor is treated as synced.
                         self.local_db.delete_file_state(change.path()).await?;
@@ -2086,7 +2212,7 @@ impl SyncEngine {
         &self,
         local_changes: &[Change],
         remote_changes: &[Change],
-        dry_run: bool,
+        dry_run: DryRun,
     ) -> Result<(Vec<Change>, Vec<Change>, Vec<Conflict>)> {
         let stored_states = self
             .load_stored_states(local_changes, remote_changes)
@@ -2324,21 +2450,25 @@ impl SyncEngine {
         &self,
         decisions: &[triage::TriageDecision],
         stored_states: &HashMap<String, FileState>,
-        dry_run: bool,
+        dry_run: DryRun,
         conflicts: &mut Vec<Conflict>,
     ) -> Result<()> {
         for decision in decisions {
             // An edit/delete race (local-delete vs remote-edit, or
             // remote-delete vs local-edit/untracked) is inherently a conflict:
             // there is no shared content to compare. Record it directly.
-            let local_is_delete = matches!(
+            let local_is_delete = if matches!(
                 decision.local_change.as_ref().map(Change::change_type),
                 Some(ChangeType::Deleted)
-            );
+            ) {
+                LocalDeleteKind::Delete
+            } else {
+                LocalDeleteKind::Edit
+            };
             if matches!(
                 decision.remote_change.as_ref().map(Change::change_type),
                 Some(ChangeType::Deleted)
-            ) || local_is_delete
+            ) || local_is_delete.is_delete()
             {
                 self.record_edit_delete_conflict(
                     decision,
@@ -2362,7 +2492,7 @@ impl SyncEngine {
     async fn resolve_content_comparison(
         &self,
         decision: &triage::TriageDecision,
-        dry_run: bool,
+        dry_run: DryRun,
         conflicts: &mut Vec<Conflict>,
     ) -> Result<()> {
         let Some(lc) = &decision.local_change else {
@@ -2415,7 +2545,7 @@ impl SyncEngine {
                 &local_state.hash[..8.min(local_state.hash.len())]
             );
             // Update local state to reflect remote rev (skipped in dry-run)
-            if !dry_run {
+            if dry_run.is_apply() {
                 let updated_state = FileState {
                     path: lc.path().to_string(),
                     hash: local_state.hash,
@@ -2485,16 +2615,22 @@ impl SyncEngine {
             // Protect same-mtime/preserved-mtime content edits: when the on-disk
             // mtime matches the stored sync-time mtime, still compare content so
             // an edit that kept the mtime is not mistaken for "unchanged".
-            let local_content_matches = match (stored_state, file_path.exists()) {
-                (Some(state), true) => compute_file_hash(&file_path)? == state.hash,
-                _ => true,
+            let local_content_match = match (stored_state, file_path.exists()) {
+                (Some(state), true) => {
+                    if compute_file_hash(&file_path)? == state.hash {
+                        triage::ContentMatch::Matches
+                    } else {
+                        triage::ContentMatch::Differs
+                    }
+                }
+                _ => triage::ContentMatch::Matches,
             };
             match triage::arbitrate_remote_delete(
                 stored_state,
                 rc.rev(),
                 rc.mtime().copied(),
                 local_mtime,
-                local_content_matches,
+                local_content_match,
             ) {
                 triage::RemoteDeleteVerdict::Apply => {
                     debug!("  Remote delete is newer than last sync, scheduling local delete");
@@ -2550,7 +2686,7 @@ impl SyncEngine {
     async fn record_edit_delete_conflict(
         &self,
         decision: &triage::TriageDecision,
-        local_is_delete: bool,
+        local_is_delete: LocalDeleteKind,
         stored_states: &HashMap<String, FileState>,
         conflicts: &mut Vec<Conflict>,
     ) -> Result<()> {
@@ -2577,7 +2713,13 @@ impl SyncEngine {
         } else {
             // Remote doc gone (e.g. a hard delete with no tombstone body):
             // fall back to the incoming change's metadata.
-            let rc = decision.remote_change.as_ref().unwrap();
+            let rc = decision.remote_change.as_ref().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "edit/delete conflict for {} has no remote change to describe \
+                     the deleted remote state",
+                    decision.path
+                )
+            })?;
             RemoteState {
                 hash: String::new(),
                 size: 0,
@@ -2610,10 +2752,10 @@ impl SyncEngine {
     async fn local_state_for_decision(
         &self,
         path: &str,
-        local_is_delete: bool,
+        local_is_delete: LocalDeleteKind,
         stored_states: &HashMap<String, FileState>,
     ) -> Result<Option<FileState>> {
-        if local_is_delete {
+        if local_is_delete.is_delete() {
             return Ok(stored_states.get(path).cloned());
         }
         if let Ok(state) = self.get_local_state(path).await {
@@ -2666,8 +2808,8 @@ impl SyncEngine {
         &self,
         remote_path: &str,
         local_path: &str,
-        require_doc: bool,
-        protect_local_edits: bool,
+        require_doc: DocRequirement,
+        protect_local_edits: LocalEditKind,
     ) -> Result<Option<usize>> {
         self.apply_worker()
             .download_remote_file(remote_path, local_path, require_doc, protect_local_edits)
@@ -3136,8 +3278,13 @@ impl SyncEngine {
                     );
                 } else {
                     // Force download remote version
-                    self.download_remote_file(&remote_path, local_path, true, false)
-                        .await?;
+                    self.download_remote_file(
+                        &remote_path,
+                        local_path,
+                        DocRequirement::Required,
+                        LocalEditKind::Overwrite,
+                    )
+                    .await?;
                     info!("Resolved conflict (keep-remote): {}", local_path);
                 }
             }
@@ -4225,7 +4372,7 @@ mod tests {
                 .collect::<Vec<_>>();
 
             let (uploads, downloads, conflicts) = engine
-                .detect_conflicts(&local_changes, &remote_changes, true)
+                .detect_conflicts(&local_changes, &remote_changes, DryRun::Dry)
                 .await
                 .expect("detect_conflicts should succeed");
 
@@ -4813,13 +4960,13 @@ mod tests {
 
     /// Spawn an in-process fake `CouchDB` that stores file documents and chunks
     /// in memory, so a document overwrite can be exercised through the real HTTP
-    /// path. `seed` is the initial `{id -> JSON doc}` store. When `fail_delete`
-    /// is set, any DELETE returns 500, simulating a best-effort cleanup failure.
+    /// path. `seed` is the initial `{id -> JSON doc}` store. [`DeleteMode::Fail`]
+    /// makes any DELETE return 500, simulating a best-effort cleanup failure.
     /// Returns the base database URL, the server thread handle, and a shutdown
     /// flag.
     fn spawn_stateful_couch(
         seed: HashMap<String, serde_json::Value>,
-        fail_delete: bool,
+        fail_delete: DeleteMode,
     ) -> (
         String,
         std::thread::JoinHandle<()>,
@@ -4878,12 +5025,16 @@ mod tests {
 
     /// Serve `GET`/`PUT`/`DELETE` for document ids under `/test_db/` from the
     /// in-memory store. `PUT` upserts the JSON body; `GET` returns it (or 404);
-    /// `DELETE` removes it (or fails with 500 when `fail_delete`).
-    #[allow(clippy::unused_async)]
+    /// `DELETE` removes it (or fails with 500 when `fail_delete` is
+    /// [`DeleteMode::Fail`]).
+    #[allow(
+        clippy::unused_async,
+        reason = "the hyper service closure awaits this handler, so it must return a future even though its body performs no awaits"
+    )]
     async fn handle_stateful_couch_req(
         req: hyper::Request<hyper::body::Incoming>,
         store: std::sync::Arc<parking_lot::Mutex<HashMap<String, serde_json::Value>>>,
-        fail_delete: bool,
+        fail_delete: DeleteMode,
     ) -> Result<hyper::Response<http_body_util::Full<hyper::body::Bytes>>, hyper::Error> {
         let (parts, body) = req.into_parts();
         let mut response =
@@ -4915,7 +5066,7 @@ mod tests {
                 }
             }
             (hyper::Method::DELETE, _) if !id.is_empty() => {
-                if fail_delete {
+                if fail_delete.fails_delete() {
                     *response.status_mut() = hyper::StatusCode::INTERNAL_SERVER_ERROR;
                     *response.body_mut() = http_body_util::Full::new(
                         hyper::body::Bytes::from_static(br#"{"error":"simulated delete failure"}"#),
@@ -4971,7 +5122,7 @@ mod tests {
         );
 
         // Best-effort cleanup failures are injected: a DELETE on any chunk fails.
-        let (base_db_url, server, shutdown) = spawn_stateful_couch(seed, true);
+        let (base_db_url, server, shutdown) = spawn_stateful_couch(seed, DeleteMode::Fail);
 
         let dir = tempfile::tempdir().unwrap();
         let root = SyncDirPath::new(dir.path()).unwrap();
@@ -5160,7 +5311,12 @@ mod tests {
         );
 
         let bytes_written = engine
-            .download_remote_file(remote_path, "dl.txt", true, true)
+            .download_remote_file(
+                remote_path,
+                "dl.txt",
+                DocRequirement::Required,
+                LocalEditKind::Preserve,
+            )
             .await
             .expect("download should succeed")
             .expect("download should write content");
@@ -5225,7 +5381,12 @@ mod tests {
         );
 
         let err = engine_a
-            .download_remote_file(remote_path, local_path, true, true)
+            .download_remote_file(
+                remote_path,
+                local_path,
+                DocRequirement::Required,
+                LocalEditKind::Preserve,
+            )
             .await
             .expect_err("content fetch failure should propagate as Err");
         assert!(
@@ -5273,7 +5434,12 @@ mod tests {
         );
 
         engine_b
-            .download_remote_file(remote_path2, local_path2, true, true)
+            .download_remote_file(
+                remote_path2,
+                local_path2,
+                DocRequirement::Required,
+                LocalEditKind::Preserve,
+            )
             .await
             .expect_err("content fetch failure should propagate as Err");
         assert!(
@@ -5322,7 +5488,12 @@ mod tests {
         );
 
         let bytes = engine
-            .download_remote_file(remote_path, "empty.txt", true, true)
+            .download_remote_file(
+                remote_path,
+                "empty.txt",
+                DocRequirement::Required,
+                LocalEditKind::Preserve,
+            )
             .await
             .expect("empty-content download should succeed")
             .expect("empty-content download should write a file");
@@ -5375,7 +5546,12 @@ mod tests {
         );
 
         engine
-            .download_remote_file(remote_path, "corrupt.txt", true, true)
+            .download_remote_file(
+                remote_path,
+                "corrupt.txt",
+                DocRequirement::Required,
+                LocalEditKind::Preserve,
+            )
             .await
             .expect_err("hash mismatch must fail the download");
 
@@ -5430,7 +5606,12 @@ mod tests {
         );
 
         let bytes = engine
-            .download_remote_file(remote_path, "good.txt", true, true)
+            .download_remote_file(
+                remote_path,
+                "good.txt",
+                DocRequirement::Required,
+                LocalEditKind::Preserve,
+            )
             .await
             .expect("matching hash download should succeed")
             .expect("matching hash download should write a file");
@@ -5485,7 +5666,7 @@ mod tests {
             "ghost.txt".to_string(),
             serde_json::to_value(stateful_doc("ghost.txt", 123, vec![])).unwrap(),
         );
-        let (base_db_url, server, shutdown) = spawn_stateful_couch(seed, false);
+        let (base_db_url, server, shutdown) = spawn_stateful_couch(seed, DeleteMode::Succeed);
         let dir = tempfile::tempdir().unwrap();
         let root = SyncDirPath::new(dir.path()).unwrap();
         let engine = SyncEngine::with_ignore(
@@ -5496,7 +5677,12 @@ mod tests {
         );
 
         let result = engine
-            .download_remote_file("ghost.txt", "ghost.txt", true, true)
+            .download_remote_file(
+                "ghost.txt",
+                "ghost.txt",
+                DocRequirement::Required,
+                LocalEditKind::Preserve,
+            )
             .await;
         shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
         server.join().expect("stateful couch server join");
@@ -5534,7 +5720,7 @@ mod tests {
             "h:c2".to_string(),
             serde_json::to_value(stateful_chunk("h:c2", b"def")).unwrap(),
         );
-        let (base_db_url, server, shutdown) = spawn_stateful_couch(seed, false);
+        let (base_db_url, server, shutdown) = spawn_stateful_couch(seed, DeleteMode::Succeed);
         let dir = tempfile::tempdir().unwrap();
         let root = SyncDirPath::new(dir.path()).unwrap();
         let engine = SyncEngine::with_ignore(
@@ -5545,7 +5731,12 @@ mod tests {
         );
 
         let result = engine
-            .download_remote_file("trunc.txt", "trunc.txt", true, true)
+            .download_remote_file(
+                "trunc.txt",
+                "trunc.txt",
+                DocRequirement::Required,
+                LocalEditKind::Preserve,
+            )
             .await;
         shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
         server.join().expect("stateful couch server join");
@@ -5571,7 +5762,7 @@ mod tests {
         let mut bad = stateful_chunk("h:c1", b"abc");
         bad.doc_type = DocType::Plain;
         seed.insert("h:c1".to_string(), serde_json::to_value(bad).unwrap());
-        let (base_db_url, server, shutdown) = spawn_stateful_couch(seed, false);
+        let (base_db_url, server, shutdown) = spawn_stateful_couch(seed, DeleteMode::Succeed);
         let dir = tempfile::tempdir().unwrap();
         let root = SyncDirPath::new(dir.path()).unwrap();
         let engine = SyncEngine::with_ignore(
@@ -5582,7 +5773,12 @@ mod tests {
         );
 
         let result = engine
-            .download_remote_file("wt.txt", "wt.txt", true, true)
+            .download_remote_file(
+                "wt.txt",
+                "wt.txt",
+                DocRequirement::Required,
+                LocalEditKind::Preserve,
+            )
             .await;
         shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
         server.join().expect("stateful couch server join");
@@ -5609,7 +5805,7 @@ mod tests {
             "h:c1".to_string(),
             serde_json::to_value(stateful_chunk("h:c1", b"abc")).unwrap(),
         );
-        let (base_db_url, server, shutdown) = spawn_stateful_couch(seed, false);
+        let (base_db_url, server, shutdown) = spawn_stateful_couch(seed, DeleteMode::Succeed);
         let dir = tempfile::tempdir().unwrap();
         let root = SyncDirPath::new(dir.path()).unwrap();
         let engine = SyncEngine::with_ignore(
@@ -5620,7 +5816,12 @@ mod tests {
         );
 
         let result = engine
-            .download_remote_file("dup.txt", "dup.txt", true, true)
+            .download_remote_file(
+                "dup.txt",
+                "dup.txt",
+                DocRequirement::Required,
+                LocalEditKind::Preserve,
+            )
             .await;
         shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
         server.join().expect("stateful couch server join");
@@ -5643,7 +5844,7 @@ mod tests {
             "empty.txt".to_string(),
             serde_json::to_value(stateful_doc("empty.txt", 0, vec![])).unwrap(),
         );
-        let (base_db_url, server, shutdown) = spawn_stateful_couch(seed, false);
+        let (base_db_url, server, shutdown) = spawn_stateful_couch(seed, DeleteMode::Succeed);
         let dir = tempfile::tempdir().unwrap();
         let root = SyncDirPath::new(dir.path()).unwrap();
         let engine = SyncEngine::with_ignore(
@@ -5654,7 +5855,12 @@ mod tests {
         );
 
         let bytes = engine
-            .download_remote_file("empty.txt", "empty.txt", true, true)
+            .download_remote_file(
+                "empty.txt",
+                "empty.txt",
+                DocRequirement::Required,
+                LocalEditKind::Preserve,
+            )
             .await
             .expect("zero-length download should succeed")
             .expect("zero-length download should write a file");
@@ -5683,7 +5889,7 @@ mod tests {
         doc.deleted = true;
         let mut seed = HashMap::new();
         seed.insert("gone.txt".to_string(), serde_json::to_value(doc).unwrap());
-        let (base_db_url, server, shutdown) = spawn_stateful_couch(seed, false);
+        let (base_db_url, server, shutdown) = spawn_stateful_couch(seed, DeleteMode::Succeed);
         let dir = tempfile::tempdir().unwrap();
         let root = SyncDirPath::new(dir.path()).unwrap();
         let engine = SyncEngine::with_ignore(
@@ -5694,7 +5900,12 @@ mod tests {
         );
 
         let result = engine
-            .download_remote_file("gone.txt", "gone.txt", false, true)
+            .download_remote_file(
+                "gone.txt",
+                "gone.txt",
+                DocRequirement::Optional,
+                LocalEditKind::Preserve,
+            )
             .await
             .expect("a deleted doc must not error");
         shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -5888,7 +6099,12 @@ mod tests {
         .with_max_file_size(Some(100));
 
         let err = engine
-            .download_remote_file(remote_path, "huge.txt", true, true)
+            .download_remote_file(
+                remote_path,
+                "huge.txt",
+                DocRequirement::Required,
+                LocalEditKind::Preserve,
+            )
             .await
             .expect_err("oversized remote metadata must be rejected");
         let msg = format!("{err:#}");
@@ -6060,7 +6276,12 @@ mod tests {
         );
 
         let bytes = engine
-            .download_remote_file(remote_path, "dl.txt", true, true)
+            .download_remote_file(
+                remote_path,
+                "dl.txt",
+                DocRequirement::Required,
+                LocalEditKind::Preserve,
+            )
             .await
             .expect("download should succeed")
             .expect("download should write content");
@@ -6109,7 +6330,12 @@ mod tests {
         );
 
         let result = engine
-            .download_remote_file(remote_path, "dl.txt", true, true)
+            .download_remote_file(
+                remote_path,
+                "dl.txt",
+                DocRequirement::Required,
+                LocalEditKind::Preserve,
+            )
             .await
             .expect("preserving a nonempty directory must not error");
 
@@ -6261,7 +6487,12 @@ mod tests {
         });
 
         let err = engine
-            .download_remote_file(remote_path, local_path, true, true)
+            .download_remote_file(
+                remote_path,
+                local_path,
+                DocRequirement::Required,
+                LocalEditKind::Preserve,
+            )
             .await
             .expect_err("download must abort rather than clobber the user edit");
         assert!(
@@ -6329,7 +6560,12 @@ mod tests {
         );
 
         let err = engine
-            .download_remote_file(remote_path, local_path, true, true)
+            .download_remote_file(
+                remote_path,
+                local_path,
+                DocRequirement::Required,
+                LocalEditKind::Preserve,
+            )
             .await
             .expect_err("download must abort to protect the untracked local file");
         assert!(
@@ -6426,7 +6662,9 @@ mod tests {
                 );
             }
             (None, None) => {}
-            (a, d) => panic!(
+            (a, d) => assert_eq!(
+                a.is_some(),
+                d.is_some(),
                 "checkpoint presence differs after moving SQLite off the executor: {a:?} vs {d:?}"
             ),
         }
@@ -6875,9 +7113,16 @@ mod tests {
         );
 
         let mut report = SyncReport::default();
-        apply_upload_batch(engine.apply_worker(), changes, false, 4, 100, &mut report)
-            .await
-            .expect("batch upload must not abort the sync");
+        apply_upload_batch(
+            engine.apply_worker(),
+            changes,
+            DryRun::Apply,
+            4,
+            100,
+            &mut report,
+        )
+        .await
+        .expect("batch upload must not abort the sync");
 
         // Every failure is collected and only the successful uploads count.
         assert_eq!(report.uploaded.0, N - 2, "only successful uploads counted");
@@ -6950,9 +7195,16 @@ mod tests {
         );
 
         let mut report = SyncReport::default();
-        apply_download_batch(engine.apply_worker(), changes, false, 4, 100, &mut report)
-            .await
-            .expect("batch download must not abort the sync");
+        apply_download_batch(
+            engine.apply_worker(),
+            changes,
+            DryRun::Apply,
+            4,
+            100,
+            &mut report,
+        )
+        .await
+        .expect("batch download must not abort the sync");
 
         assert_eq!(
             report.downloaded.0,
@@ -7018,9 +7270,16 @@ mod tests {
         let mut report = SyncReport::default();
         // Concurrency 1 (what the engine derives when parallel=false) means
         // applies never overlap: max in-flight is exactly one.
-        apply_upload_batch(engine.apply_worker(), changes, false, 1, 100, &mut report)
-            .await
-            .expect("batch upload must not abort the sync");
+        apply_upload_batch(
+            engine.apply_worker(),
+            changes,
+            DryRun::Apply,
+            1,
+            100,
+            &mut report,
+        )
+        .await
+        .expect("batch upload must not abort the sync");
 
         assert_eq!(report.uploaded.0, N - 2, "only successful uploads counted");
         assert_eq!(
@@ -7075,7 +7334,7 @@ mod tests {
         apply_upload_batch(
             engine.apply_worker(),
             changes,
-            false,
+            DryRun::Apply,
             CONCURRENCY,
             BATCH,
             &mut report,
@@ -7117,7 +7376,7 @@ mod tests {
             test_local_db(),
             test_root("/tmp/apply-zbatch"),
         )
-        .with_apply_settings(true, 4, 0);
+        .with_apply_settings(Parallelism::Parallel, 4, 0);
         let err = engine
             .sync()
             .await
@@ -7135,7 +7394,7 @@ mod tests {
             test_local_db(),
             test_root("/tmp/apply-zmax"),
         )
-        .with_apply_settings(true, 0, 100);
+        .with_apply_settings(Parallelism::Parallel, 0, 100);
         let err = engine
             .sync()
             .await
@@ -7155,7 +7414,7 @@ mod tests {
             test_local_db(),
             test_root("/tmp/apply-serial-zmax"),
         )
-        .with_apply_settings(false, 0, 100);
+        .with_apply_settings(Parallelism::Sequential, 0, 100);
         let report = engine
             .sync()
             .await
@@ -7340,7 +7599,7 @@ mod tests {
         )];
 
         let (uploads, _downloads, conflicts) = engine
-            .detect_conflicts(&local_changes, &remote_changes, true)
+            .detect_conflicts(&local_changes, &remote_changes, DryRun::Dry)
             .await
             .expect("detect_conflicts should succeed");
 

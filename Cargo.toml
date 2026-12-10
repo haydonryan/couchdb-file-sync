@@ -18,7 +18,7 @@ tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "sync", "ti
 # CouchDB client
 # Use rustls (no OpenSSL/system TLS) so the Nix source build stays hermetic —
 # the default native-tls feature pulls openssl-sys.
-couch_rs = { version = "0.13", default-features = false, features = ["derive", "rustls-tls"] }
+couch_rs = { version = "0.14", default-features = false, features = ["derive", "rustls-tls"] }
 
 # Serialization
 serde = { version = "1.0", features = ["derive"] }
@@ -64,13 +64,13 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 tracing-appender = "0.2"
 
 # Path utilities
-walkdir = "2.5"
+walkdir = "3.1"
 
 # OS-backed file locking (root/state ownership guard)
 fs4 = "1.1"
 
 # Random generation
-rand = "0.10.4"
+rand = "0.10.5"
 
 [dev-dependencies]
 tempfile = "3.27"
@@ -78,13 +78,30 @@ serde_norway = "0.9.42"
 tokio-test = "0.4"
 hyper = { version = "1.13", features = ["server", "http1"] }
 http-body-util = "0.1.5"
-hyper-util = { version = "0.1.21", features = ["tokio"] }
+hyper-util = { version = "0.1.22", features = ["tokio"] }
 parking_lot = "0.13"
+
+[lints.rust]
+unsafe_code = "warn"
+missing_debug_implementations = "warn"
 
 [lints.clippy]
 all = { level = "warn", priority = -1 }
 pedantic = { level = "warn", priority = -1 }
 nursery = { level = "warn", priority = -1 }
+undocumented_unsafe_blocks = "deny"
+allow_attributes_without_reason = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+cast_possible_truncation = "warn"
+cast_sign_loss = "warn"
+cast_lossless = "warn"
+await_holding_lock = "deny"
+large_futures = "warn"
+fn_params_excessive_bools = "deny"
+dbg_macro = "deny"
+todo = "warn"
 
 [package.metadata.release]
 allow-branch = ["main", "master"]

@@ -8,6 +8,7 @@ use std::time::{Duration as StdDuration, Instant};
 const ROTATION_INTERVAL: StdDuration = StdDuration::from_hours(24);
 
 /// State of the underlying log file.
+#[derive(Debug)]
 enum LogFileState {
     /// The log file is open and ready for writing.
     Open(File),
@@ -15,6 +16,7 @@ enum LogFileState {
     Closed,
 }
 
+#[derive(Debug)]
 pub struct AppLogWriter {
     path: PathBuf,
     rotation: RotationConfig,
@@ -317,6 +319,10 @@ mod tests {
     }
 
     #[test]
+    #[allow(
+        unsafe_code,
+        reason = "test mutates HOME under ENV_LOCK; std::env::set_var is unsafe in edition 2024"
+    )]
     fn expands_tilde_and_preserves_spaces_in_log_path() {
         // Serialize HOME mutation against other logging tests.
         static ENV_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
@@ -324,6 +330,7 @@ mod tests {
 
         let tempdir = tempfile::tempdir().unwrap();
         let old_home = std::env::var_os("HOME");
+        // SAFETY: HOME mutation is serialized by ENV_LOCK, so no other logging test reads or writes HOME concurrently.
         unsafe {
             std::env::set_var("HOME", tempdir.path());
         }
@@ -342,7 +349,9 @@ mod tests {
         assert!(!tempdir.path().join("~").exists());
 
         match old_home {
+            // SAFETY: serialized by ENV_LOCK; no other logging test touches HOME.
             Some(home) => unsafe { std::env::set_var("HOME", home) },
+            // SAFETY: serialized by ENV_LOCK; no other logging test touches HOME.
             None => unsafe { std::env::remove_var("HOME") },
         }
     }

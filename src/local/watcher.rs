@@ -11,6 +11,7 @@ use tokio::sync::mpsc;
 use tracing::{debug, error, info, trace, warn};
 
 /// File system watcher with debouncing
+#[derive(Debug)]
 pub struct FileWatcher {
     root_dir: SyncDirPath,
     /// The debouncer is stored to keep the watcher alive; dropped on `FileWatcher::drop`.
@@ -19,7 +20,7 @@ pub struct FileWatcher {
 }
 
 /// Events emitted by the file watcher
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WatcherEvent {
     FileCreated(PathBuf),
     FileModified(PathBuf),
@@ -372,6 +373,7 @@ fn should_ignore(path: &Path, matcher: &IgnoreMatcher, root: &Path) -> bool {
 }
 
 /// Async file watcher that integrates with tokio
+#[derive(Debug)]
 pub struct AsyncFileWatcher {
     inner: FileWatcher,
 }
@@ -686,10 +688,10 @@ mod tests {
         process_event(&event, &sender, &matcher, root);
 
         let received = rx.try_recv().unwrap();
-        match received {
-            WatcherEvent::FileCreated(path) => assert_eq!(path, PathBuf::from("/root/new.txt")),
-            other => panic!("Expected FileCreated, got {other:?}"),
-        }
+        assert_eq!(
+            received,
+            WatcherEvent::FileCreated(PathBuf::from("/root/new.txt"))
+        );
     }
 
     #[test]
@@ -744,10 +746,10 @@ mod tests {
         process_event(&event, &sender, &matcher, root);
 
         let received = rx.try_recv().unwrap();
-        match received {
-            WatcherEvent::FileModified(path) => assert_eq!(path, PathBuf::from("/root/file.txt")),
-            other => panic!("Expected FileModified, got {other:?}"),
-        }
+        assert_eq!(
+            received,
+            WatcherEvent::FileModified(PathBuf::from("/root/file.txt"))
+        );
     }
 
     #[test]
@@ -765,10 +767,10 @@ mod tests {
         process_event(&event, &sender, &matcher, root);
 
         let received = rx.try_recv().unwrap();
-        match received {
-            WatcherEvent::FileModified(path) => assert_eq!(path, PathBuf::from("/root/file.txt")),
-            other => panic!("Expected FileModified, got {other:?}"),
-        }
+        assert_eq!(
+            received,
+            WatcherEvent::FileModified(PathBuf::from("/root/file.txt"))
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -789,10 +791,10 @@ mod tests {
         process_event(&event, &sender, &matcher, root);
 
         let received = rx.try_recv().unwrap();
-        match received {
-            WatcherEvent::FileDeleted(path) => assert_eq!(path, PathBuf::from("/root/old.txt")),
-            other => panic!("Expected FileDeleted, got {other:?}"),
-        }
+        assert_eq!(
+            received,
+            WatcherEvent::FileDeleted(PathBuf::from("/root/old.txt"))
+        );
     }
 
     #[test]
@@ -810,10 +812,10 @@ mod tests {
         process_event(&event, &sender, &matcher, root);
 
         let received = rx.try_recv().unwrap();
-        match received {
-            WatcherEvent::FileCreated(path) => assert_eq!(path, PathBuf::from("/root/new.txt")),
-            other => panic!("Expected FileCreated, got {other:?}"),
-        }
+        assert_eq!(
+            received,
+            WatcherEvent::FileCreated(PathBuf::from("/root/new.txt"))
+        );
     }
 
     #[test]
@@ -846,7 +848,13 @@ mod tests {
                     assert_eq!(p, PathBuf::from("/root/new.txt"));
                     created = true;
                 }
-                other => panic!("Unexpected event: {other:?}"),
+                other => assert!(
+                    matches!(
+                        other,
+                        WatcherEvent::FileDeleted(_) | WatcherEvent::FileCreated(_)
+                    ),
+                    "Unexpected event: {other:?}"
+                ),
             }
         }
         assert!(deleted, "Expected FileDeleted for old path");
@@ -940,10 +948,10 @@ mod tests {
         process_event(&event, &sender, &matcher, root);
 
         let received = rx.try_recv().unwrap();
-        match received {
-            WatcherEvent::FileDeleted(path) => assert_eq!(path, PathBuf::from("/root/gone.txt")),
-            other => panic!("Expected FileDeleted, got {other:?}"),
-        }
+        assert_eq!(
+            received,
+            WatcherEvent::FileDeleted(PathBuf::from("/root/gone.txt"))
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -987,7 +995,10 @@ mod tests {
     // Debouncer ownership (story #2663 regression guard)
     // -----------------------------------------------------------------------
     #[test]
-    #[allow(clippy::used_underscore_binding)]
+    #[allow(
+        clippy::used_underscore_binding,
+        reason = "the test reads the underscore-prefixed debouncer field to prove ownership"
+    )]
     fn file_watcher_owns_debouncer() {
         // FileWatcher must own the notify Debouncer (not Box::leak it) so the
         // watcher thread is cleaned up when FileWatcher is dropped. If the
@@ -1204,7 +1215,9 @@ mod tests {
                 .last
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            panic!("poison the rate-limit lock");
+            // Intentionally fail an assertion to poison the mutex while
+            // catch_unwind contains the panic.
+            assert!(std::thread::panicking(), "poison the rate-limit lock");
         }));
 
         // should_emit must not panic on the poisoned lock: the first call has
