@@ -1,5 +1,8 @@
 use crate::couchdb::CouchDb;
-use crate::local::{LocalDb, RemoteRebuildJournal, Scanner, compute_bytes_hash, compute_file_hash};
+use crate::local::{
+    LocalDb, RemoteRebuildJournal, Scanner, compute_bytes_hash, compute_file_hash,
+    compute_file_hash_blocking, metadata_len,
+};
 use crate::models::{
     Change, ChangeFingerprint, ChangeType, Checkpoint, Conflict, CouchRev, DownloadCount,
     ExpectedRemote, FileDoc, FileState, IgnoreMatcher, RemoteState, ResolutionStrategy,
@@ -2103,9 +2106,18 @@ impl SyncEngine {
         debug!("Scanned {} files on disk", current_states.len());
         debug!("Found {} files in local database", stored_states.len());
 
-        let changes = self
-            .scanner
-            .detect_changes(&current_states, &stored_states, completeness);
+        let scanner = self.scanner.clone();
+        let stored_states_for_detect = Arc::clone(&stored_states);
+        let (changes, current_states) = tokio::task::spawn_blocking(move || {
+            let changes = scanner.detect_changes(
+                &current_states,
+                stored_states_for_detect.as_slice(),
+                completeness,
+            );
+            (changes, current_states)
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("change detection blocking task panicked: {e}"))?;
 
         debug!("Detected {} changes from local scan", changes.len());
         for change in &changes {
@@ -2314,7 +2326,8 @@ impl SyncEngine {
             &stored_states,
             &mut remote_to_apply,
             &mut conflicts,
-        )?;
+        )
+        .await?;
 
         // Hold back any remote change for a path that still has an unresolved
         // conflict: overwriting the local file with the remote version would
@@ -2626,7 +2639,7 @@ impl SyncEngine {
         Ok(())
     }
 
-    fn handle_remote_deletes(
+    async fn handle_remote_deletes(
         &self,
         remote_deletes: Vec<Change>,
         stored_states: &HashMap<String, FileState>,
@@ -2637,17 +2650,18 @@ impl SyncEngine {
             let local_path = self.couchdb.get_local_path(rc.path());
             let file_path = self.root_dir.join_contained(&local_path)?;
             let stored_state = stored_states.get(&local_path);
-            let local_mtime = file_path
-                .metadata()
-                .ok()
+            let local_meta = tokio::fs::metadata(&file_path).await.ok();
+            let local_mtime = local_meta
+                .as_ref()
                 .and_then(|m| m.modified().ok())
                 .map(Into::into);
+            let local_present = local_meta.is_some();
             // Protect same-mtime/preserved-mtime content edits: when the on-disk
             // mtime matches the stored sync-time mtime, still compare content so
             // an edit that kept the mtime is not mistaken for "unchanged".
-            let local_content_match = match (stored_state, file_path.exists()) {
+            let local_content_match = match (stored_state, local_present) {
                 (Some(state), true) => {
-                    if compute_file_hash(&file_path)? == state.hash {
+                    if compute_file_hash_blocking(&file_path).await? == state.hash {
                         triage::ContentMatch::Matches
                     } else {
                         triage::ContentMatch::Differs
@@ -2671,21 +2685,20 @@ impl SyncEngine {
                     // same-mtime content edit the pure triage pass could not
                     // see): record a conflict so the local edit is preserved.
                     debug!("  Remote delete races a local edit, recording conflict");
-                    let current_hash = if file_path.exists() {
-                        compute_file_hash(&file_path)?
+                    let current_hash = if local_present {
+                        compute_file_hash_blocking(&file_path).await?
                     } else {
                         String::new()
                     };
+                    let local_size = local_meta.as_ref().map_or(0, metadata_len);
                     let local_state = FileState {
                         path: local_path.clone(),
                         hash: current_hash,
-                        size: file_path.metadata().map_or(0, |m| m.len()),
+                        size: local_size,
                         modified_at: local_mtime.unwrap_or_else(Utc::now),
                         couch_rev: stored_state.and_then(|s| s.couch_rev.clone()),
                         last_sync_at: stored_state.map_or_else(Utc::now, |s| s.last_sync_at),
-                        change_fingerprint: file_path
-                            .metadata()
-                            .ok()
+                        change_fingerprint: local_meta
                             .as_ref()
                             .and_then(ChangeFingerprint::from_metadata),
                     };
@@ -7568,6 +7581,7 @@ mod tests {
                 &mut to_apply,
                 &mut conflicts,
             )
+            .await
             .unwrap();
 
         assert_eq!(to_apply.len(), 1, "newer remote delete is scheduled");
@@ -7591,6 +7605,7 @@ mod tests {
                 &mut to_apply,
                 &mut conflicts,
             )
+            .await
             .unwrap();
 
         assert!(to_apply.is_empty(), "stale remote delete is skipped");
@@ -7697,6 +7712,7 @@ mod tests {
                 &mut to_apply,
                 &mut conflicts,
             )
+            .await
             .unwrap();
 
         assert!(to_apply.is_empty(), "same-mtime edit must not be deleted");

@@ -293,7 +293,7 @@ fn apply_cli_overrides(config: &mut AppConfig, cli: &mut Cli) {
 async fn dispatch_command(command: Commands, config: AppConfig) -> Result<()> {
     match command {
         Commands::Init(cmd) => {
-            run_init(cmd.path, cmd.db_url.as_ref(), cmd.db_name.as_ref(), &config)?;
+            run_init(cmd.path, cmd.db_url.as_ref(), cmd.db_name.as_ref(), &config).await?;
         }
         Commands::Sync(cmd) => {
             let mode = if cmd.dry_run {
@@ -319,7 +319,7 @@ async fn dispatch_command(command: Commands, config: AppConfig) -> Result<()> {
             } else {
                 OutputFormat::Human
             };
-            run_conflicts(cmd.path, format, &config)?;
+            run_conflicts(cmd.path, format, &config).await?;
         }
         Commands::Resolve(cmd) => run_resolve(cmd.path, &config).await?,
         Commands::Status(cmd) => {
@@ -328,7 +328,7 @@ async fn dispatch_command(command: Commands, config: AppConfig) -> Result<()> {
             } else {
                 OutputFormat::Human
             };
-            run_status(cmd.path, format, &config)?;
+            run_status(cmd.path, format, &config).await?;
         }
         Commands::Install(_) => {
             cli::install_user_service()?;
@@ -348,8 +348,8 @@ async fn dispatch_command(command: Commands, config: AppConfig) -> Result<()> {
     Ok(())
 }
 
-fn resolve_paths_or_bail(path: Option<PathBuf>, config: &AppConfig) -> Result<Vec<SyncPath>> {
-    let paths = resolve_paths(path, config);
+async fn resolve_paths_or_bail(path: Option<PathBuf>, config: &AppConfig) -> Result<Vec<SyncPath>> {
+    let paths = resolve_paths(path, config).await;
     if paths.is_empty() {
         anyhow::bail!(
             "No sync paths configured. Specify a path or add paths to couchdb-file-sync.yaml"
@@ -368,14 +368,14 @@ const fn should_warn_unconfigured(path_configured: cli::PathConfigured) -> bool 
     matches!(path_configured, cli::PathConfigured::Unconfigured)
 }
 
-fn run_init(
+async fn run_init(
     path: Option<PathBuf>,
     db_url: Option<&String>,
     db_name: Option<&String>,
     config: &AppConfig,
 ) -> Result<()> {
     let cli_path_explicit = path.is_some();
-    let paths = resolve_paths(path, config);
+    let paths = resolve_paths(path, config).await;
     for sync_path in paths {
         let path_configured = if cli_path_explicit {
             if cli_path_is_configured(config, &sync_path.local) {
@@ -397,13 +397,14 @@ fn run_init(
             db_url.cloned(),
             db_name.cloned(),
             path_configured,
-        )?;
+        )
+        .await?;
     }
     Ok(())
 }
 
 async fn run_sync(path: Option<PathBuf>, mode: SyncMode, config: &AppConfig) -> Result<()> {
-    let paths = resolve_paths_or_bail(path, config)?;
+    let paths = resolve_paths_or_bail(path, config).await?;
     cli::validate_unique_mappings(&paths)?;
     // Every root is processed and reported before the aggregate outcome is
     // decided, so a failure on one path never short-circuits the remaining
@@ -427,7 +428,7 @@ async fn run_sync(path: Option<PathBuf>, mode: SyncMode, config: &AppConfig) -> 
 }
 
 async fn run_rebuild_remote(path: Option<PathBuf>, config: &AppConfig) -> Result<()> {
-    let paths = resolve_paths_or_bail(path, config)?;
+    let paths = resolve_paths_or_bail(path, config).await?;
     for sync_path in paths {
         let remote_path = sync_path.remote;
         info!(
@@ -441,7 +442,7 @@ async fn run_rebuild_remote(path: Option<PathBuf>, config: &AppConfig) -> Result
 }
 
 async fn run_rebuild_local(path: Option<PathBuf>, config: &AppConfig) -> Result<()> {
-    let paths = resolve_paths_or_bail(path, config)?;
+    let paths = resolve_paths_or_bail(path, config).await?;
     for sync_path in paths {
         let remote_path = sync_path.remote;
         info!(
@@ -469,7 +470,7 @@ async fn run_daemon(
     if live_mode == LiveMode::Poll {
         validate_daemon_interval(interval)?;
     }
-    let paths = resolve_paths_or_bail(path, &config)?;
+    let paths = resolve_paths_or_bail(path, &config).await?;
     cli::daemon(paths, config, interval, live_mode).await
 }
 
@@ -496,8 +497,12 @@ const fn is_multi_root(paths: &[SyncPath]) -> bool {
     paths.len() > 1
 }
 
-fn run_conflicts(path: Option<PathBuf>, format: OutputFormat, config: &AppConfig) -> Result<()> {
-    let paths = resolve_paths_or_bail(path, config)?;
+async fn run_conflicts(
+    path: Option<PathBuf>,
+    format: OutputFormat,
+    config: &AppConfig,
+) -> Result<()> {
+    let paths = resolve_paths_or_bail(path, config).await?;
     if format == OutputFormat::Json && paths.len() > 1 {
         // Multi-root JSON: emit one aggregate document carrying per-root results
         // or errors so stdout stays a single parseable JSON value even when a
@@ -533,7 +538,7 @@ fn run_conflicts(path: Option<PathBuf>, format: OutputFormat, config: &AppConfig
 }
 
 async fn run_resolve(path: Option<PathBuf>, config: &AppConfig) -> Result<()> {
-    let paths = resolve_paths_or_bail(path, config)?;
+    let paths = resolve_paths_or_bail(path, config).await?;
     let multi = is_multi_root(&paths);
     for sync_path in paths {
         let remote_path = sync_path.remote;
@@ -545,8 +550,8 @@ async fn run_resolve(path: Option<PathBuf>, config: &AppConfig) -> Result<()> {
     Ok(())
 }
 
-fn run_status(path: Option<PathBuf>, format: OutputFormat, config: &AppConfig) -> Result<()> {
-    let paths = resolve_paths_or_bail(path, config)?;
+async fn run_status(path: Option<PathBuf>, format: OutputFormat, config: &AppConfig) -> Result<()> {
+    let paths = resolve_paths_or_bail(path, config).await?;
     if format == OutputFormat::Json && paths.len() > 1 {
         // Multi-root JSON: emit one aggregate document carrying per-root results
         // or errors so stdout stays a single parseable JSON value even when a
@@ -604,16 +609,14 @@ fn default_user_config_file_if_exists() -> Option<PathBuf> {
 }
 
 /// Resolve sync paths from CLI argument or config
-fn resolve_paths(cli_path: Option<PathBuf>, config: &AppConfig) -> Vec<SyncPath> {
+async fn resolve_paths(cli_path: Option<PathBuf>, config: &AppConfig) -> Vec<SyncPath> {
     match cli_path {
         Some(path) => {
             // CLI path specified - prefer the matching configured path mapping.
-            if let Some(sync_path) = config
-                .paths
-                .iter()
-                .find(|sync_path| paths_match(&sync_path.local, &path))
-            {
-                return vec![sync_path.clone()];
+            for sync_path in &config.paths {
+                if paths_match(&sync_path.local, &path).await {
+                    return vec![sync_path.clone()];
+                }
             }
 
             // No configured mapping matched - fall back to the global remote_path.
@@ -643,12 +646,15 @@ fn resolve_paths(cli_path: Option<PathBuf>, config: &AppConfig) -> Vec<SyncPath>
     }
 }
 
-fn paths_match(left: &std::path::Path, right: &std::path::Path) -> bool {
+async fn paths_match(left: &std::path::Path, right: &std::path::Path) -> bool {
     if left == right {
         return true;
     }
 
-    match (std::fs::canonicalize(left), std::fs::canonicalize(right)) {
+    match (
+        tokio::fs::canonicalize(left).await,
+        tokio::fs::canonicalize(right).await,
+    ) {
         (Ok(left), Ok(right)) => left == right,
         _ => false,
     }
@@ -878,8 +884,8 @@ mod tests {
     // resolve_paths tests
     // ============================================================
 
-    #[test]
-    fn cli_path_uses_matching_configured_remote_prefix() {
+    #[tokio::test]
+    async fn cli_path_uses_matching_configured_remote_prefix() {
         let mut config = AppConfig::default();
         config.couchdb.remote_path = "global/".to_string();
         config.paths = vec![SyncPath {
@@ -887,36 +893,36 @@ mod tests {
             remote: "Agents".to_string(),
         }];
 
-        let resolved = resolve_paths(Some(PathBuf::from("/tmp/agents")), &config);
+        let resolved = resolve_paths(Some(PathBuf::from("/tmp/agents")), &config).await;
 
         assert_eq!(resolved.len(), 1);
         assert_eq!(resolved[0].local, PathBuf::from("/tmp/agents"));
         assert_eq!(resolved[0].remote, "Agents");
     }
 
-    #[test]
-    fn cli_path_falls_back_to_global_remote_when_unconfigured() {
+    #[tokio::test]
+    async fn cli_path_falls_back_to_global_remote_when_unconfigured() {
         let mut config = AppConfig::default();
         config.couchdb.remote_path = "global/".to_string();
 
-        let resolved = resolve_paths(Some(PathBuf::from("/tmp/other")), &config);
+        let resolved = resolve_paths(Some(PathBuf::from("/tmp/other")), &config).await;
 
         assert_eq!(resolved.len(), 1);
         assert_eq!(resolved[0].local, PathBuf::from("/tmp/other"));
         assert_eq!(resolved[0].remote, "global/");
     }
 
-    #[test]
-    fn resolve_paths_empty_config_no_cli_path_returns_current_dir() {
+    #[tokio::test]
+    async fn resolve_paths_empty_config_no_cli_path_returns_current_dir() {
         let config = AppConfig::default();
-        let resolved = resolve_paths(None, &config);
+        let resolved = resolve_paths(None, &config).await;
         assert_eq!(resolved.len(), 1);
         assert_eq!(resolved[0].local, PathBuf::from("."));
         assert_eq!(resolved[0].remote, "");
     }
 
-    #[test]
-    fn resolve_paths_empty_config_no_cli_path_uses_root_dir() {
+    #[tokio::test]
+    async fn resolve_paths_empty_config_no_cli_path_uses_root_dir() {
         let config = AppConfig {
             sync: SyncConfig {
                 root_dir: Some(PathBuf::from("/srv/notes")),
@@ -924,14 +930,14 @@ mod tests {
             },
             ..Default::default()
         };
-        let resolved = resolve_paths(None, &config);
+        let resolved = resolve_paths(None, &config).await;
         assert_eq!(resolved.len(), 1);
         assert_eq!(resolved[0].local, PathBuf::from("/srv/notes"));
         assert_eq!(resolved[0].remote, "");
     }
 
-    #[test]
-    fn resolve_paths_configured_paths_beat_root_dir_when_no_cli_path() {
+    #[tokio::test]
+    async fn resolve_paths_configured_paths_beat_root_dir_when_no_cli_path() {
         let config = AppConfig {
             paths: vec![SyncPath {
                 local: PathBuf::from("/home/user/docs"),
@@ -943,21 +949,21 @@ mod tests {
             },
             ..Default::default()
         };
-        let resolved = resolve_paths(None, &config);
+        let resolved = resolve_paths(None, &config).await;
         assert_eq!(resolved.len(), 1);
         assert_eq!(resolved[0].local, PathBuf::from("/home/user/docs"));
     }
 
-    #[test]
-    fn resolve_paths_empty_config_with_cli_path_uses_cli_path() {
+    #[tokio::test]
+    async fn resolve_paths_empty_config_with_cli_path_uses_cli_path() {
         let config = AppConfig::default();
-        let resolved = resolve_paths(Some(PathBuf::from("/custom/path")), &config);
+        let resolved = resolve_paths(Some(PathBuf::from("/custom/path")), &config).await;
         assert_eq!(resolved.len(), 1);
         assert_eq!(resolved[0].local, PathBuf::from("/custom/path"));
     }
 
-    #[test]
-    fn resolve_paths_uses_configured_paths_when_no_cli_path() {
+    #[tokio::test]
+    async fn resolve_paths_uses_configured_paths_when_no_cli_path() {
         let config = AppConfig {
             paths: vec![
                 SyncPath {
@@ -971,7 +977,7 @@ mod tests {
             ],
             ..Default::default()
         };
-        let resolved = resolve_paths(None, &config);
+        let resolved = resolve_paths(None, &config).await;
         assert_eq!(resolved.len(), 2);
         assert_eq!(resolved[0].remote, "docs/");
         assert_eq!(resolved[1].remote, "photos/");
@@ -981,24 +987,30 @@ mod tests {
     // paths_match tests
     // ============================================================
 
-    #[test]
-    fn paths_match_identical_paths() {
-        assert!(paths_match(
-            PathBuf::from("/tmp/test-path").as_path(),
-            PathBuf::from("/tmp/test-path").as_path(),
-        ));
+    #[tokio::test]
+    async fn paths_match_identical_paths() {
+        assert!(
+            paths_match(
+                PathBuf::from("/tmp/test-path").as_path(),
+                PathBuf::from("/tmp/test-path").as_path(),
+            )
+            .await
+        );
     }
 
-    #[test]
-    fn paths_match_different_paths_returns_false() {
-        assert!(!paths_match(
-            PathBuf::from("/tmp/path-a").as_path(),
-            PathBuf::from("/tmp/path-b").as_path(),
-        ));
+    #[tokio::test]
+    async fn paths_match_different_paths_returns_false() {
+        assert!(
+            !paths_match(
+                PathBuf::from("/tmp/path-a").as_path(),
+                PathBuf::from("/tmp/path-b").as_path(),
+            )
+            .await
+        );
     }
 
-    #[test]
-    fn paths_match_canonicalized_paths() {
+    #[tokio::test]
+    async fn paths_match_canonicalized_paths() {
         let tmp = TempDir::new().unwrap();
         let dir_a = tmp.path().join("dir_a");
         let dir_b = tmp.path().join("dir_b");
@@ -1006,9 +1018,9 @@ mod tests {
         std::fs::create_dir_all(&dir_b).unwrap();
 
         // Same path should match
-        assert!(paths_match(&dir_a, &dir_a));
+        assert!(paths_match(&dir_a, &dir_a).await);
         // Different paths should not match
-        assert!(!paths_match(&dir_a, &dir_b));
+        assert!(!paths_match(&dir_a, &dir_b).await);
     }
 
     // ============================================================
@@ -1827,10 +1839,12 @@ mod tests {
         }
     }
 
-    #[test]
-    fn resolve_paths_or_bail_returns_resolved_path_and_never_empty() {
+    #[tokio::test]
+    async fn resolve_paths_or_bail_returns_resolved_path_and_never_empty() {
         let config = AppConfig::default();
-        let resolved = resolve_paths_or_bail(None, &config).expect("default config resolves");
+        let resolved = resolve_paths_or_bail(None, &config)
+            .await
+            .expect("default config resolves");
         assert_eq!(resolved.len(), 1);
         assert_eq!(resolved[0].local, PathBuf::from("."));
         assert_eq!(resolved[0].remote, "");
@@ -1841,7 +1855,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let root = existing_root(&dir, "root");
         let config = AppConfig::default();
-        let result = run_conflicts(Some(root), super::OutputFormat::Json, &config);
+        let result = run_conflicts(Some(root), super::OutputFormat::Json, &config).await;
         assert!(
             result.is_err(),
             "a single-root JSON conflicts read must surface a missing state DB error"
@@ -1863,7 +1877,7 @@ mod tests {
                 remote: "b/".into(),
             },
         ]);
-        let result = run_conflicts(None, super::OutputFormat::Json, &config);
+        let result = run_conflicts(None, super::OutputFormat::Json, &config).await;
         assert!(
             result.is_ok(),
             "multi-root JSON must emit one aggregate document even when roots fail"
@@ -1875,7 +1889,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let root = existing_root(&dir, "root");
         let config = AppConfig::default();
-        let result = run_status(Some(root), super::OutputFormat::Json, &config);
+        let result = run_status(Some(root), super::OutputFormat::Json, &config).await;
         assert!(
             result.is_err(),
             "a single-root JSON status read must surface a missing state DB error"
@@ -1897,7 +1911,7 @@ mod tests {
                 remote: "b/".into(),
             },
         ]);
-        let result = run_status(None, super::OutputFormat::Json, &config);
+        let result = run_status(None, super::OutputFormat::Json, &config).await;
         assert!(
             result.is_ok(),
             "multi-root JSON status must emit one aggregate document even when roots fail"
@@ -1909,7 +1923,9 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let root = dir.path().join("new-root");
         let config = AppConfig::default();
-        run_init(Some(root.clone()), None, None, &config).expect("init must run");
+        run_init(Some(root.clone()), None, None, &config)
+            .await
+            .expect("init must run");
         assert!(
             root.join(".couchdb-file-sync").join("state.db").exists(),
             "run_init must initialize the CLI path"
@@ -2046,16 +2062,16 @@ mod tests {
         )));
     }
 
-    #[test]
-    fn paths_match_canonicalizes_different_spellings_of_the_same_directory() {
+    #[tokio::test]
+    async fn paths_match_canonicalizes_different_spellings_of_the_same_directory() {
         let tmp = TempDir::new().unwrap();
         let dir = tmp.path().join("dir");
         std::fs::create_dir_all(&dir).unwrap();
         // `dir/../dir` is a different lexical spelling that canonicalizes back
         // to `dir`; the canonicalize arm must treat them as the same path.
         let alias = dir.join("..").join("dir");
-        assert!(paths_match(&dir, &alias));
-        assert!(paths_match(&alias, &dir));
+        assert!(paths_match(&dir, &alias).await);
+        assert!(paths_match(&alias, &dir).await);
     }
 
     // ── run_sync aggregate failure handling ──────────────────────────────

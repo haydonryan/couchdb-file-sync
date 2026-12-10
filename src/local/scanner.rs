@@ -10,6 +10,8 @@ use std::sync::Arc;
 use tracing::{debug, info, trace, warn};
 use walkdir::WalkDir;
 
+use super::fs_io;
+
 /// Conservative timestamp granularity (seconds) used for the git-style
 /// "racily clean" check. A file whose mtime is within this window of the scan
 /// time may have been written inside the same filesystem timestamp tick, so a
@@ -268,7 +270,7 @@ impl Scanner {
         path: &Path,
         stored: Option<&FileState>,
     ) -> Result<FileState> {
-        let metadata = std::fs::metadata(path)?;
+        let metadata = fs_io::metadata(path)?;
 
         // Try the lexical root strip_prefix first. In production, scan_blocking
         // walks the already-canonical SyncDirPath root, so this textual prefix
@@ -470,7 +472,7 @@ impl Scanner {
                 continue;
             }
             let full_path = self.root_dir.as_path().join(&stored.path);
-            match std::fs::metadata(&full_path) {
+            match fs_io::metadata(&full_path) {
                 Ok(_) => {
                     // Still present on disk (e.g. it exists but could not be
                     // hashed, or a race recreated it); not a deletion.
@@ -534,7 +536,7 @@ impl Scanner {
     reason = "a fixed 64 KiB read buffer avoids per-chunk heap allocation"
 )]
 pub fn compute_file_hash(path: &Path) -> Result<String> {
-    let mut file = std::fs::File::open(path)?;
+    let mut file = fs_io::open_file(path)?;
     let mut hasher = Sha256::new();
     let mut buffer = [0u8; 64 * 1024];
     loop {
@@ -546,6 +548,22 @@ pub fn compute_file_hash(path: &Path) -> Result<String> {
     }
     let result = hasher.finalize();
     Ok(hex::encode(result))
+}
+
+/// Compute a file hash on tokio's blocking thread pool.
+///
+/// Hashing opens and reads the whole file, so callers in async code must not
+/// run it on the executor thread. This helper owns a path snapshot for the
+/// `'static` blocking closure.
+///
+/// # Errors
+///
+/// Returns an error if the blocking task panics or the file cannot be read.
+pub async fn compute_file_hash_blocking(path: &Path) -> Result<String> {
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || compute_file_hash(&path))
+        .await
+        .map_err(|e| anyhow::anyhow!("file hash blocking task panicked: {e}"))?
 }
 
 /// Compute hash from bytes
