@@ -3342,6 +3342,7 @@ mod tests {
         TimestampMillis,
     };
     use chrono::{Duration, Utc};
+    use proptest::prelude::*;
     use std::path::PathBuf;
 
     /// Create a minimal `CouchDb` instance for testing construction.
@@ -8822,5 +8823,285 @@ mod tests {
             0,
             "no remote mutation may happen on an incomplete scan"
         );
+    }
+
+    fn safe_path() -> impl Strategy<Value = String> {
+        proptest::string::string_regex("[A-Za-z0-9_./-]{0,40}").unwrap()
+    }
+
+    fn safe_token() -> impl Strategy<Value = String> {
+        proptest::string::string_regex("[a-z0-9]{0,12}").unwrap()
+    }
+
+    fn safe_rev_token() -> impl Strategy<Value = String> {
+        proptest::string::string_regex("[a-z0-9-]{1,12}").unwrap()
+    }
+
+    fn proptest_engine_with_prefix() -> SyncEngine {
+        SyncEngine::new(
+            test_couchdb(),
+            test_local_db(),
+            test_root("/tmp/test-sync-engine-proptest-paths"),
+        )
+    }
+
+    fn proptest_engine_with_limit(limit: u64) -> SyncEngine {
+        SyncEngine::new(
+            test_couchdb(),
+            test_local_db(),
+            test_root("/tmp/test-sync-engine-proptest-limit"),
+        )
+        .with_max_file_size(Some(limit))
+    }
+
+    #[allow(
+        clippy::fn_params_excessive_bools,
+        reason = "test helper builds generated live/deleted snapshot variants"
+    )]
+    fn snapshot(hash: &str, rev: &str, deleted: bool) -> RemoteState {
+        RemoteState {
+            hash: hash.to_string(),
+            size: 0,
+            modified_at: Utc::now(),
+            couch_rev: CouchRev::new(rev).unwrap_or_default(),
+            deleted,
+        }
+    }
+
+    #[allow(
+        clippy::fn_params_excessive_bools,
+        reason = "test helper builds generated live/deleted document variants"
+    )]
+    fn live_doc(hash: &str, rev: Option<&str>, deleted: bool) -> FileDoc {
+        let mut doc = FileDoc::new("prefix/file.txt".to_string(), hash.to_string(), 0);
+        doc.rev = rev.map(str::to_string);
+        doc.deleted = deleted;
+        doc
+    }
+
+    fn file_state(hash: &str) -> FileState {
+        FileState::new("file.txt".to_string(), hash.to_string(), 0, Utc::now())
+    }
+
+    proptest! {
+        #[test]
+        fn dry_run_predicates_are_complementary(
+            mode in prop::sample::select(vec![DryRun::Dry, DryRun::Apply])
+        ) {
+            prop_assert_eq!(mode.is_dry(), mode == DryRun::Dry);
+            prop_assert_eq!(mode.is_apply(), mode == DryRun::Apply);
+        }
+
+        #[test]
+        fn parallelism_is_parallel_only_for_parallel(
+            mode in prop::sample::select(vec![Parallelism::Parallel, Parallelism::Sequential])
+        ) {
+            prop_assert_eq!(mode.is_parallel(), mode == Parallelism::Parallel);
+        }
+
+        #[test]
+        fn doc_requirement_requires_only_required(
+            requirement in prop::sample::select(vec![DocRequirement::Required, DocRequirement::Optional])
+        ) {
+            prop_assert_eq!(requirement.requires_doc(), requirement == DocRequirement::Required);
+        }
+
+        #[test]
+        fn local_edit_kind_preserves_only_preserve(
+            kind in prop::sample::select(vec![LocalEditKind::Preserve, LocalEditKind::Overwrite])
+        ) {
+            prop_assert_eq!(kind.preserves_local_edits(), kind == LocalEditKind::Preserve);
+        }
+
+        #[test]
+        fn local_delete_kind_is_delete_only_for_delete(
+            kind in prop::sample::select(vec![LocalDeleteKind::Delete, LocalDeleteKind::Edit])
+        ) {
+            prop_assert_eq!(kind.is_delete(), kind == LocalDeleteKind::Delete);
+        }
+
+        #[test]
+        fn local_to_remote_path_prefixes_and_round_trips(local in safe_path()) {
+            let engine = proptest_engine_with_prefix();
+            let remote = engine.local_to_remote_path(&local);
+            let expected = format!("test-prefix/{local}");
+            prop_assert_eq!(&remote, &expected);
+            prop_assert_eq!(engine.remote_to_local_path(&remote), local);
+        }
+
+        #[test]
+        fn remote_to_local_path_passes_through_unprefixed_paths(remote in safe_path()) {
+            prop_assume!(!remote.starts_with("test-prefix/"));
+            let engine = proptest_engine_with_prefix();
+            prop_assert_eq!(engine.remote_to_local_path(&remote), remote);
+        }
+
+        #[test]
+        fn upload_size_bound_rejects_only_above_limit(
+            limit in 0u64..10_000,
+            size in 0u64..10_000,
+        ) {
+            let engine = proptest_engine_with_limit(limit);
+            let outcome = engine.apply_worker().bound_upload_size("file.txt", size);
+            prop_assert_eq!(outcome.is_err(), size > limit);
+        }
+
+        #[test]
+        fn download_size_bound_rejects_only_above_limit(
+            limit in 0u64..10_000,
+            size in 0u64..10_000,
+        ) {
+            let engine = proptest_engine_with_limit(limit);
+            let worker_bound = engine.apply_worker().bound_download_size("file.txt", size);
+            let engine_bound = engine.bound_download_size("file.txt", size);
+            prop_assert_eq!(worker_bound.is_err(), size > limit);
+            prop_assert_eq!(engine_bound.is_err(), size > limit);
+        }
+
+        #[test]
+        fn remote_version_changed_is_false_without_live_doc(
+            hash in safe_token(),
+            rev in safe_rev_token(),
+            deleted in any::<bool>(),
+        ) {
+            let snapshot = snapshot(&hash, &rev, deleted);
+            prop_assert!(!SyncEngine::remote_version_changed(None, &snapshot));
+        }
+
+        #[test]
+        fn remote_version_changed_is_false_for_live_tombstone(
+            snapshot_hash in safe_token(),
+            snapshot_rev in safe_rev_token(),
+            snapshot_deleted in any::<bool>(),
+            doc_hash in safe_token(),
+            doc_rev in prop_oneof![
+                Just(None::<String>),
+                safe_rev_token().prop_map(Some),
+            ],
+        ) {
+            let snapshot = snapshot(&snapshot_hash, &snapshot_rev, snapshot_deleted);
+            let doc = live_doc(&doc_hash, doc_rev.as_deref(), true);
+            prop_assert!(!SyncEngine::remote_version_changed(Some(&doc), &snapshot));
+        }
+
+        #[test]
+        fn remote_version_changed_is_true_when_snapshot_was_tombstone(
+            snapshot_hash in safe_token(),
+            snapshot_rev in safe_rev_token(),
+            doc_hash in safe_token(),
+            doc_rev in prop_oneof![
+                Just(None::<String>),
+                safe_rev_token().prop_map(Some),
+            ],
+        ) {
+            let snapshot = snapshot(&snapshot_hash, &snapshot_rev, true);
+            let doc = live_doc(&doc_hash, doc_rev.as_deref(), false);
+            prop_assert!(SyncEngine::remote_version_changed(Some(&doc), &snapshot));
+        }
+
+        #[test]
+        fn remote_version_changed_compares_revision_when_snapshot_rev_is_known(
+            doc_rev in prop_oneof![
+                Just(None::<String>),
+                Just(Some("2-abc".to_string())),
+                safe_rev_token().prop_map(Some),
+            ],
+            snapshot_hash in safe_token(),
+            doc_hash in safe_token(),
+        ) {
+            let snapshot = snapshot(&snapshot_hash, "2-abc", false);
+            let doc = live_doc(&doc_hash, doc_rev.as_deref(), false);
+            prop_assert_eq!(
+                SyncEngine::remote_version_changed(Some(&doc), &snapshot),
+                doc_rev.as_deref() != Some("2-abc")
+            );
+        }
+
+        #[test]
+        fn remote_version_changed_falls_back_to_hash_when_snapshot_rev_is_default(
+            snapshot_hash in safe_token(),
+            doc_hash in safe_token(),
+            doc_rev in prop_oneof![
+                Just(None::<String>),
+                safe_rev_token().prop_map(Some),
+            ],
+        ) {
+            let snapshot = snapshot(&snapshot_hash, CouchRev::DEFAULT_REV, false);
+            let doc = live_doc(&doc_hash, doc_rev.as_deref(), false);
+            let expected =
+                !snapshot_hash.is_empty() && !doc_hash.is_empty() && doc_hash != snapshot_hash;
+            prop_assert_eq!(SyncEngine::remote_version_changed(Some(&doc), &snapshot), expected);
+        }
+
+        #[test]
+        fn remote_version_changed_falls_back_to_hash_when_snapshot_rev_is_empty(
+            snapshot_hash in safe_token(),
+            doc_hash in safe_token(),
+            doc_rev in prop_oneof![
+                Just(None::<String>),
+                safe_rev_token().prop_map(Some),
+            ],
+        ) {
+            let mut value = serde_json::to_value(snapshot(&snapshot_hash, CouchRev::DEFAULT_REV, false)).unwrap();
+            value["couch_rev"] = serde_json::Value::String(String::new());
+            let snapshot: RemoteState = serde_json::from_value(value).unwrap();
+            let doc = live_doc(&doc_hash, doc_rev.as_deref(), false);
+            let expected =
+                !snapshot_hash.is_empty() && !doc_hash.is_empty() && doc_hash != snapshot_hash;
+            prop_assert_eq!(SyncEngine::remote_version_changed(Some(&doc), &snapshot), expected);
+        }
+
+        #[test]
+        fn local_version_changed_absent_file_is_changed_only_for_nonempty_snapshot(
+            snapshot_hash in safe_token()
+        ) {
+            let snapshot = file_state(&snapshot_hash);
+            prop_assert_eq!(
+                SyncEngine::local_version_changed(None, &snapshot),
+                !snapshot_hash.is_empty()
+            );
+        }
+
+        #[test]
+        fn local_version_changed_present_file_is_changed_only_for_different_hash(
+            current in safe_token(),
+            snapshot_hash in safe_token(),
+        ) {
+            let snapshot = file_state(&snapshot_hash);
+            prop_assert_eq!(
+                SyncEngine::local_version_changed(Some(&current), &snapshot),
+                current != snapshot_hash
+            );
+        }
+
+        #[test]
+        fn index_remote_changes_keeps_first_occurrence_per_unique_path(
+            paths in prop::collection::vec(safe_path(), 0..8)
+        ) {
+            let changes = paths
+                .iter()
+                .enumerate()
+                .map(|(i, path)| {
+                    Change::remote_created(
+                        path.clone(),
+                        format!("hash-{i}"),
+                        u64::try_from(i).unwrap(),
+                        Utc::now(),
+                        format!("1-{i}"),
+                    )
+                })
+                .collect::<Vec<_>>();
+            let index = SyncEngine::index_remote_changes(&changes);
+            let mut first_seen = HashMap::new();
+            for (i, path) in paths.iter().enumerate() {
+                first_seen.entry(path.as_str()).or_insert(i);
+            }
+            prop_assert_eq!(index.len(), first_seen.len());
+            for (path, &first) in &first_seen {
+                let indexed = index.get(path).unwrap();
+                prop_assert_eq!(indexed.path(), *path);
+                prop_assert_eq!(indexed.size(), Some(u64::try_from(first).unwrap()));
+            }
+        }
     }
 }

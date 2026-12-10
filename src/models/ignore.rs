@@ -409,6 +409,7 @@ impl IgnoreMatcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
 
     #[test]
     fn test_ignore_wildcard() {
@@ -555,5 +556,178 @@ mod tests {
         let matcher = IgnoreMatcher::from_content("\\*foo");
         assert!(matcher.is_ignored("*foo", PathKind::File));
         assert!(!matcher.is_ignored("xfoo", PathKind::File));
+    }
+
+    fn safe_segment() -> impl Strategy<Value = String> {
+        proptest::string::string_regex("[a-z0-9_-]{1,12}").unwrap()
+    }
+
+    fn malformed_pattern() -> impl Strategy<Value = &'static str> {
+        prop::sample::select(vec!["[", "[]", "[!", "[!]", "[z-a]", "[z--]"])
+    }
+
+    proptest! {
+        #[test]
+        fn lenient_parse_compiles_every_valid_basename(name in safe_segment()) {
+            let matcher = IgnoreMatcher::from_content(&name);
+            prop_assert!(!matcher.is_empty());
+            prop_assert!(matcher.is_ignored(&name, PathKind::File));
+            prop_assert!(matcher.is_ignored(&name, PathKind::Directory));
+        }
+
+        #[test]
+        fn negation_order_makes_the_last_matching_line_win(name in safe_segment()) {
+            let negated = IgnoreMatcher::from_content(&format!("{name}\n!{name}"));
+            prop_assert!(!negated.is_ignored(&name, PathKind::File));
+            let positive_last = IgnoreMatcher::from_content(&format!("!{name}\n{name}"));
+            prop_assert!(positive_last.is_ignored(&name, PathKind::File));
+        }
+
+        #[test]
+        fn directory_only_pattern_matches_descendants_but_not_files(
+            dir in safe_segment(),
+            child in safe_segment(),
+        ) {
+            let matcher = IgnoreMatcher::from_content(&format!("{dir}/"));
+            let descendant = format!("{dir}/{child}");
+            prop_assert!(matcher.is_ignored(&dir, PathKind::Directory));
+            prop_assert!(matcher.is_ignored(&descendant, PathKind::File));
+            prop_assert!(!matcher.is_ignored(&dir, PathKind::File));
+        }
+
+        #[test]
+        fn anchored_slashless_pattern_matches_only_at_the_root(
+            name in safe_segment(),
+            parent in safe_segment(),
+        ) {
+            let matcher = IgnoreMatcher::from_content(&format!("/{name}"));
+            prop_assert!(matcher.is_ignored(&name, PathKind::File));
+            let nested = format!("{parent}/{name}");
+            prop_assert_eq!(matcher.is_ignored(&nested, PathKind::File), parent == name);
+        }
+
+        #[test]
+        fn pathname_pattern_is_root_relative(
+            dir in safe_segment(),
+            file in safe_segment(),
+            outer in safe_segment(),
+        ) {
+            let matcher = IgnoreMatcher::from_content(&format!("{dir}/{file}"));
+            let target = format!("{dir}/{file}");
+            let nested = format!("{outer}/{dir}/{file}");
+            prop_assert!(matcher.is_ignored(&target, PathKind::File));
+            prop_assert!(!matcher.is_ignored(&nested, PathKind::File));
+        }
+
+        #[test]
+        fn slashless_pattern_compiles_as_basename(name in safe_segment()) {
+            let entry = IgnoreMatcher::compile_pattern(&name, PatternPolarity::Exclude).unwrap();
+            prop_assert!(entry.basename.is_some());
+            prop_assert!(entry.pathname.is_none());
+            prop_assert!(!entry.dir_only);
+            prop_assert!(!entry.anchored);
+            prop_assert!(!entry.is_negation);
+        }
+
+        #[test]
+        fn slashed_pattern_compiles_as_pathname(
+            dir in safe_segment(),
+            file in safe_segment(),
+        ) {
+            let entry = IgnoreMatcher::compile_pattern(&format!("{dir}/{file}"), PatternPolarity::Exclude).unwrap();
+            prop_assert!(entry.pathname.is_some());
+            prop_assert!(entry.basename.is_none());
+        }
+
+        #[test]
+        fn compile_pattern_tracks_directory_only_and_anchor(name in safe_segment()) {
+            let directory_entry = IgnoreMatcher::compile_pattern(&format!("{name}/"), PatternPolarity::Exclude).unwrap();
+            prop_assert!(directory_entry.dir_only);
+            prop_assert!(!directory_entry.anchored);
+            prop_assert!(directory_entry.basename.is_some());
+            let anchored_entry = IgnoreMatcher::compile_pattern(&format!("/{name}"), PatternPolarity::Exclude).unwrap();
+            prop_assert!(anchored_entry.anchored);
+            prop_assert!(!anchored_entry.dir_only);
+            prop_assert!(anchored_entry.basename.is_some());
+        }
+
+        #[test]
+        fn compile_pattern_marks_negation_from_polarity(
+            name in safe_segment(),
+            polarity in prop::sample::select(vec![PatternPolarity::Exclude, PatternPolarity::Include]),
+        ) {
+            let entry = IgnoreMatcher::compile_pattern(&name, polarity).unwrap();
+            prop_assert_eq!(entry.is_negation, polarity == PatternPolarity::Include);
+        }
+
+        #[test]
+        fn strict_parse_rejects_malformed_pattern_without_mutating(
+            pattern in malformed_pattern()
+        ) {
+            let mut matcher = IgnoreMatcher::empty();
+            let err = matcher.extend_from_content_result(pattern);
+            prop_assert!(err.is_err());
+            prop_assert!(matcher.is_empty());
+        }
+
+        #[test]
+        fn lenient_parse_skips_malformed_patterns(pattern in malformed_pattern()) {
+            let matcher = IgnoreMatcher::from_content(pattern);
+            prop_assert!(matcher.is_empty());
+        }
+
+        #[test]
+        fn negation_reincludes_a_dotfile(name in safe_segment()) {
+            let dotfile = format!(".{name}");
+            let negated = IgnoreMatcher::from_content(&format!("!{dotfile}"));
+            prop_assert!(!negated.should_ignore(Path::new(&dotfile)));
+            prop_assert!(IgnoreMatcher::empty().should_ignore(Path::new(&dotfile)));
+            let positive = IgnoreMatcher::from_content(&dotfile);
+            prop_assert!(positive.should_ignore(Path::new(&dotfile)));
+        }
+
+        #[test]
+        fn internal_state_paths_are_always_ignored(
+            name in safe_segment(),
+            child in safe_segment(),
+        ) {
+            let matcher = IgnoreMatcher::empty();
+            let couchdb_state = format!("{name}.couchdb-file-sync/{child}");
+            let couchfs_state = format!("{name}.couchfs/{child}");
+            let visible = format!("visible-{name}.txt");
+            prop_assert!(matcher.should_ignore(Path::new(&couchdb_state)));
+            prop_assert!(matcher.should_ignore(Path::new(&couchfs_state)));
+            prop_assert!(matcher.should_ignore(Path::new(".sync-ignore")));
+            prop_assert!(!matcher.should_ignore(Path::new(&visible)));
+        }
+
+        #[test]
+        fn empty_matcher_is_empty_and_ignores_nothing(name in safe_segment()) {
+            let matcher = IgnoreMatcher::empty();
+            prop_assert!(matcher.is_empty());
+            prop_assert!(!matcher.is_ignored(&name, PathKind::File));
+            let populated = IgnoreMatcher::from_content(&name);
+            prop_assert!(!populated.is_empty());
+        }
+
+        #[test]
+        fn excluded_directory_hides_negated_child(
+            dir in safe_segment(),
+            child in safe_segment(),
+        ) {
+            let hidden = IgnoreMatcher::from_content(&format!("{dir}/\n!{dir}/{child}"));
+            let hidden_path = format!("{dir}/{child}");
+            prop_assert!(hidden.is_ignored(&hidden_path, PathKind::File));
+            let reinclude_dir = IgnoreMatcher::from_content(&format!("{dir}/\n!{dir}/"));
+            prop_assert!(!reinclude_dir.is_ignored(&hidden_path, PathKind::File));
+        }
+
+        #[test]
+        fn empty_or_slash_only_paths_are_not_ignored(
+            path in prop::sample::select(vec!["", "/", "///", "//"])
+        ) {
+            let matcher = IgnoreMatcher::from_content("*.txt");
+            prop_assert!(!matcher.is_ignored(path, PathKind::File));
+        }
     }
 }

@@ -259,6 +259,7 @@ impl Checkpoint {
 #[cfg(test)]
 mod compile_tests {
     use super::*;
+    use proptest::prelude::*;
 
     /// Verify that domain primitives are distinct types and prevent accidental swaps.
     /// This test should always compile; if it fails, the type system is working.
@@ -331,5 +332,149 @@ mod compile_tests {
         assert_ne!(base, new_db);
         assert_ne!(base, new_uuid);
         assert_ne!(base, new_prefix);
+    }
+
+    fn safe_segment() -> impl Strategy<Value = String> {
+        proptest::string::string_regex("[a-z0-9_-]{1,12}").unwrap()
+    }
+
+    proptest! {
+        #[test]
+        fn file_size_round_trips_through_u64(value in any::<u64>()) {
+            let size = FileSize::new(value);
+            prop_assert_eq!(size.as_u64(), value);
+            prop_assert_eq!(u64::from(size), value);
+            prop_assert_eq!(FileSize::from(value), size);
+            prop_assert_eq!(*size, value);
+        }
+
+        #[test]
+        fn file_size_preserves_u64_order(left in any::<u64>(), right in any::<u64>()) {
+            prop_assert_eq!(FileSize::new(left) < FileSize::new(right), left < right);
+            prop_assert_eq!(FileSize::new(left) <= FileSize::new(right), left <= right);
+        }
+
+        #[test]
+        fn file_size_survives_sqlite_round_trip(value in 0u64..=u64::try_from(i64::MAX).unwrap()) {
+            let conn = rusqlite::Connection::open_in_memory().unwrap();
+            conn.execute("CREATE TABLE sizes (value INTEGER)", []).unwrap();
+            conn.execute(
+                "INSERT INTO sizes (value) VALUES (?1)",
+                rusqlite::params![FileSize::new(value)],
+            )
+            .unwrap();
+            let stored: FileSize = conn
+                .query_row("SELECT value FROM sizes", [], |row| row.get(0))
+                .unwrap();
+            prop_assert_eq!(stored, FileSize::new(value));
+        }
+
+        #[test]
+        fn file_size_from_sqlite_clamps_negative_values(value in i64::MIN..0i64) {
+            let conn = rusqlite::Connection::open_in_memory().unwrap();
+            conn.execute("CREATE TABLE sizes (value INTEGER)", []).unwrap();
+            conn.execute(
+                "INSERT INTO sizes (value) VALUES (?1)",
+                rusqlite::params![value],
+            )
+            .unwrap();
+            let stored: FileSize = conn
+                .query_row("SELECT value FROM sizes", [], |row| row.get(0))
+                .unwrap();
+            prop_assert_eq!(stored, FileSize::new(0));
+        }
+
+        #[test]
+        fn database_name_round_trips_through_new_display_and_parse(value in any::<String>()) {
+            let name = DatabaseName::new(value.clone());
+            prop_assert_eq!(name.as_str(), value.as_str());
+            prop_assert_eq!(&*name, value.as_str());
+            let displayed = format!("{name}");
+            prop_assert_eq!(displayed.as_str(), value.as_str());
+            let parsed = value.parse::<DatabaseName>().unwrap();
+            prop_assert_eq!(parsed, name);
+        }
+
+        #[test]
+        fn remote_path_normalization_is_canonical_and_idempotent(
+            segments in prop::collection::vec(safe_segment(), 0..4)
+        ) {
+            let raw = segments.join("/");
+            let normalized = RemotePath::new(&raw);
+            let value = normalized.as_str();
+            prop_assert!(!value.starts_with('/'));
+            prop_assert!(value.is_empty() || value.ends_with('/'));
+            let renormalized = RemotePath::new(value);
+            prop_assert_eq!(renormalized.as_str(), value);
+            prop_assert_eq!(&*normalized, value);
+            let displayed = format!("{normalized}");
+            prop_assert_eq!(displayed, value);
+        }
+
+        #[test]
+        fn remote_path_accepts_equivalent_spellings(
+            segments in prop::collection::vec(safe_segment(), 1..4)
+        ) {
+            let canonical = segments.join("/");
+            let expected = RemotePath::new(&canonical);
+            for spelling in [
+                canonical.clone(),
+                format!("/{canonical}"),
+                format!("{canonical}/"),
+                format!("/{canonical}/"),
+                format!("  /{canonical}/  "),
+            ] {
+                let normalized = RemotePath::new(spelling);
+                prop_assert_eq!(normalized.as_str(), expected.as_str());
+            }
+        }
+
+        #[test]
+        fn remote_path_whole_database_spellings_are_empty(
+            spelling in prop::sample::select(vec!["", "/", "\\", "  ", " / "])
+        ) {
+            let normalized = RemotePath::new(spelling);
+            prop_assert_eq!(normalized.as_str(), "");
+        }
+
+        #[test]
+        fn sync_identity_round_trips_through_json(
+            root in any::<String>(),
+            database in any::<String>(),
+            db_uuid in any::<String>(),
+            prefix in any::<String>(),
+        ) {
+            let identity = SyncIdentity::new(root.clone(), database.clone(), db_uuid.clone(), prefix.clone());
+            let raw = serde_json::to_string(&identity).unwrap();
+            let back: SyncIdentity = serde_json::from_str(&raw).unwrap();
+            prop_assert_eq!(&back, &identity);
+            prop_assert_eq!(back.root, root);
+            prop_assert_eq!(back.database, database);
+            prop_assert_eq!(back.db_uuid, db_uuid);
+            prop_assert_eq!(back.prefix, prefix);
+        }
+
+        #[test]
+        fn touch_bucket_round_trips_through_i64(value in any::<i64>()) {
+            let bucket = TouchBucket::new(value);
+            prop_assert_eq!(bucket.as_i64(), value);
+            prop_assert_eq!(TouchBucket::from(value), bucket);
+        }
+
+        #[test]
+        fn upload_count_round_trips_and_displays(value in any::<usize>()) {
+            let count = UploadCount::new(value);
+            prop_assert_eq!(count.as_usize(), value);
+            let displayed = format!("{count}");
+            prop_assert_eq!(displayed, value.to_string());
+        }
+
+        #[test]
+        fn download_count_round_trips_and_displays(value in any::<usize>()) {
+            let count = DownloadCount::new(value);
+            prop_assert_eq!(count.as_usize(), value);
+            let displayed = format!("{count}");
+            prop_assert_eq!(displayed, value.to_string());
+        }
     }
 }

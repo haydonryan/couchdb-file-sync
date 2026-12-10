@@ -80,6 +80,7 @@ hyper = { version = "1.13", features = ["server", "http1"] }
 http-body-util = "0.1.5"
 hyper-util = { version = "0.1.22", features = ["tokio"] }
 parking_lot = "0.13"
+proptest = "1.12"
 
 [lints.rust]
 unsafe_code = "warn"
