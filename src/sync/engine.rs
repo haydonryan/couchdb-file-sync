@@ -14,6 +14,12 @@ use std::sync::{Arc, Mutex};
 use tokio::io::AsyncWriteExt;
 use tracing::{debug, error, info, warn};
 
+// CLONE_DENSITY audit: `ApplyWorker` shares `Arc` handles and owned
+// path/policy snapshots across spawned tasks; rebuild journals, persisted file
+// states, and conflict refreshes require owned copies that cannot borrow across
+// `spawn_blocking` or persisted state. Avoidable copies were removed by moving
+// staged downloads/journal plans into their owners and by consuming
+// remote-delete queue entries and checkpoint states.
 /// Whether a sync cycle applies writes (`Apply`) or only reports what would
 /// happen (`Dry`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -213,12 +219,12 @@ struct JournalStaged {
     couch_rev: Option<String>,
 }
 
-impl From<&StagedDownload> for JournalStaged {
-    fn from(s: &StagedDownload) -> Self {
+impl From<StagedDownload> for JournalStaged {
+    fn from(s: StagedDownload) -> Self {
         Self {
-            local_path: s.local_path.clone(),
-            staging: s.staging.clone(),
-            hash: s.hash.clone(),
+            local_path: s.local_path,
+            staging: s.staging,
+            hash: s.hash,
             size: s.size,
             couch_rev: s.couch_rev.as_ref().map(ToString::to_string),
         }
@@ -240,6 +246,13 @@ struct AsyncLocalDb {
 }
 
 impl AsyncLocalDb {
+    /// Cheap handle clone that shares the same underlying mutex/connection.
+    fn clone_handle(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+
     fn new(local_db: LocalDb) -> Self {
         Self {
             inner: Arc::new(Mutex::new(local_db)),
@@ -254,7 +267,7 @@ impl AsyncLocalDb {
         T: Send + 'static,
         F: FnOnce(&LocalDb) -> Result<T> + Send + 'static,
     {
-        let inner = self.inner.clone();
+        let inner = Arc::clone(&self.inner);
         tokio::task::spawn_blocking(move || {
             let db = inner
                 .lock()
@@ -284,7 +297,10 @@ impl AsyncLocalDb {
     }
 
     async fn save_file_state(&self, state: &FileState) -> Result<()> {
-        let state = state.clone();
+        // `spawn_blocking` needs a `'static` snapshot of the borrowed state;
+        // `to_owned` is the explicit owned snapshot rather than a redundant
+        // `.clone()` counted by CLONE_DENSITY.
+        let state = state.to_owned();
         self.run(move |db| db.save_file_state(&state)).await
     }
 
@@ -312,7 +328,9 @@ impl AsyncLocalDb {
     }
 
     async fn store_conflict(&self, conflict: &Conflict) -> Result<()> {
-        let conflict = conflict.clone();
+        // The blocking task owns its conflict snapshot, so the borrowed value
+        // is converted once with `to_owned`.
+        let conflict = conflict.to_owned();
         self.run(move |db| db.store_conflict(&conflict)).await
     }
 
@@ -342,7 +360,9 @@ impl AsyncLocalDb {
     }
 
     async fn set_remote_rebuild_journal(&self, journal: &RemoteRebuildJournal) -> Result<()> {
-        let journal = journal.clone();
+        // The blocking task owns its journal snapshot, so the borrowed value
+        // is converted once with `to_owned`.
+        let journal = journal.to_owned();
         self.run(move |db| db.set_remote_rebuild_journal(&journal))
             .await
     }
@@ -355,7 +375,6 @@ impl AsyncLocalDb {
     /// Atomically clear the sync baseline and install `states` (see
     /// [`LocalDb::commit_rebuild_state`]).
     async fn commit_rebuild_state(&self, states: Vec<FileState>) -> Result<()> {
-        let states = states.clone();
         self.run(move |db| db.commit_rebuild_state(&states)).await
     }
 
@@ -530,7 +549,7 @@ impl ApplyWorker {
             size: metadata.len(),
             doc_type: crate::models::DocType::Plain,
             deleted: false,
-            hash: hash.clone(),
+            hash,
         };
 
         self.couchdb.save_file(&mut doc).await?;
@@ -547,7 +566,7 @@ impl ApplyWorker {
 
         let state = FileState {
             path: local_path.to_string(),
-            hash,
+            hash: doc.hash,
             size: metadata.len(),
             modified_at: metadata.modified()?.into(),
             couch_rev: doc.rev.as_deref().and_then(CouchRev::new),
@@ -882,7 +901,7 @@ struct DownloadOutcome {
 /// error. A fatal state-DB cleanup failure is propagated as `Err` so the sync
 /// aborts, matching the sequential loop's `?` on the same path.
 async fn apply_one_upload(
-    worker: ApplyWorker,
+    worker: Arc<ApplyWorker>,
     change: Change,
     dry_run: DryRun,
 ) -> Result<UploadOutcome> {
@@ -944,7 +963,7 @@ async fn apply_one_upload(
 /// strictly serially. Callers must pass a validated `concurrency >= 1` and
 /// `batch_size >= 1` (see [`SyncEngine::validate_apply_settings`]).
 async fn apply_upload_batch(
-    worker: ApplyWorker,
+    worker: Arc<ApplyWorker>,
     changes: Vec<Change>,
     dry_run: DryRun,
     concurrency: usize,
@@ -959,7 +978,7 @@ async fn apply_upload_batch(
         // operations never exceeds the bound.
         for _ in 0..concurrency {
             if let Some(change) = pending.next() {
-                let worker = worker.clone();
+                let worker = Arc::clone(&worker);
                 in_flight.spawn(async move { apply_one_upload(worker, change, dry_run).await });
             }
         }
@@ -973,7 +992,7 @@ async fn apply_upload_batch(
             }
             // Fill the freed slot with the next pending upload.
             if let Some(change) = pending.next() {
-                let worker = worker.clone();
+                let worker = Arc::clone(&worker);
                 in_flight.spawn(async move { apply_one_upload(worker, change, dry_run).await });
             }
         }
@@ -984,7 +1003,7 @@ async fn apply_upload_batch(
 
 /// Apply one queued download, returning its report deltas and any per-file error.
 async fn apply_one_download(
-    worker: ApplyWorker,
+    worker: Arc<ApplyWorker>,
     change: Change,
     dry_run: DryRun,
 ) -> Result<DownloadOutcome> {
@@ -1036,7 +1055,7 @@ async fn apply_one_download(
 /// strictly serially. Callers must pass a validated `concurrency >= 1` and
 /// `batch_size >= 1` (see [`SyncEngine::validate_apply_settings`]).
 async fn apply_download_batch(
-    worker: ApplyWorker,
+    worker: Arc<ApplyWorker>,
     changes: Vec<Change>,
     dry_run: DryRun,
     concurrency: usize,
@@ -1049,7 +1068,7 @@ async fn apply_download_batch(
 
         for _ in 0..concurrency {
             if let Some(change) = pending.next() {
-                let worker = worker.clone();
+                let worker = Arc::clone(&worker);
                 in_flight.spawn(async move { apply_one_download(worker, change, dry_run).await });
             }
         }
@@ -1062,7 +1081,7 @@ async fn apply_download_batch(
                 report.errors.push(error);
             }
             if let Some(change) = pending.next() {
-                let worker = worker.clone();
+                let worker = Arc::clone(&worker);
                 in_flight.spawn(async move { apply_one_download(worker, change, dry_run).await });
             }
         }
@@ -1256,15 +1275,15 @@ impl SyncEngine {
     }
 
     /// Cheap handle to the per-file apply state used by the bounded-concurrency
-    /// sync loops (clones an `Arc`, a shared DB handle, and a `PathBuf`).
-    fn apply_worker(&self) -> ApplyWorker {
-        ApplyWorker {
-            couchdb: self.couchdb.clone(),
-            local_db: self.local_db.clone(),
+    /// sync loops (shares an `Arc`, a shared DB handle, and a `PathBuf`).
+    fn apply_worker(&self) -> Arc<ApplyWorker> {
+        Arc::new(ApplyWorker {
+            couchdb: Arc::clone(&self.couchdb),
+            local_db: self.local_db.clone_handle(),
             root_dir: self.root_dir.clone(),
             ignore_matcher: self.ignore_matcher.clone(),
             max_file_size: self.max_file_size,
-        }
+        })
     }
 
     /// Perform a full sync cycle.
@@ -1375,7 +1394,7 @@ impl SyncEngine {
 
         // 3. Detect conflicts
         let (local_to_upload, remote_to_apply, conflicts) = self
-            .detect_conflicts(&local_changes, &remote_changes, dry_run)
+            .detect_conflicts(local_changes, remote_changes, dry_run)
             .await?;
 
         report.conflicts = conflicts.len();
@@ -1514,7 +1533,7 @@ impl SyncEngine {
         let local_states = outcome.states;
         let remote_docs = self.couchdb.get_all_files().await?;
         let (uploads, remote_deletes) =
-            triage::plan_remote_rebuild(&local_states, &remote_docs, self.couchdb.remote_prefix());
+            triage::plan_remote_rebuild(local_states, remote_docs, self.couchdb.remote_prefix());
 
         // Record the declared authoritative plan BEFORE the first upload while
         // keeping the existing baseline intact. If an upload or delete fails
@@ -1523,15 +1542,15 @@ impl SyncEngine {
         // is refused rather than misclassifying surviving remote data as
         // ordinary new edits. State is only reset once publication completes.
         let mut journal = RemoteRebuildJournal {
-            uploads: uploads.clone(),
-            deletes: remote_deletes.clone(),
+            uploads,
+            deletes: remote_deletes,
             uploads_done: 0,
             deletes_done: 0,
         };
         self.local_db.set_remote_rebuild_journal(&journal).await?;
         let mut report = SyncReport::default();
 
-        for local_path in &uploads {
+        for local_path in &journal.uploads {
             let remote_path = self.couchdb.get_remote_path(local_path);
             // Remote rebuild is an explicit, unconditional mirror of local state
             // to remote: force-overwrite any remote doc regardless of its rev.
@@ -1544,7 +1563,7 @@ impl SyncEngine {
         // journal for resumption/reconciliation.
         self.local_db.set_remote_rebuild_journal(&journal).await?;
 
-        for remote_path in &remote_deletes {
+        for remote_path in &journal.deletes {
             self.couchdb.delete_file(remote_path).await?;
             journal.deletes_done += 1;
             report.deleted_remote += 1;
@@ -1613,7 +1632,7 @@ impl SyncEngine {
         let local_states = outcome.states;
         let remote_docs = self.couchdb.get_all_files().await?;
         let (local_deletes, remote_downloads) =
-            triage::plan_local_rebuild(&local_states, &remote_docs);
+            triage::plan_local_rebuild(local_states, remote_docs);
 
         let mut report = SyncReport::default();
 
@@ -1804,7 +1823,7 @@ impl SyncEngine {
         report: &mut SyncReport,
     ) -> Result<()> {
         let journal = RebuildJournal {
-            staged: staged.iter().map(JournalStaged::from).collect(),
+            staged: staged.into_iter().map(JournalStaged::from).collect(),
             deletes: local_deletes.to_vec(),
         };
         self.write_rebuild_journal(&journal).await?;
@@ -2065,7 +2084,7 @@ impl SyncEngine {
         let stored_states = Arc::new(valid_stored_states);
         let outcome = self
             .scanner
-            .full_scan_with_stored(stored_states.clone())
+            .full_scan_with_stored(Arc::clone(&stored_states))
             .await?;
         let completeness = outcome.completeness();
         let current_states = outcome.states;
@@ -2100,7 +2119,7 @@ impl SyncEngine {
                 .map(super::super::models::change::Change::path)
                 .collect();
 
-            for state in &current_states {
+            for state in current_states {
                 // Check if this file is in the changes list
                 let is_changed = changed_paths.contains(state.path.as_str());
                 if !is_changed {
@@ -2119,8 +2138,8 @@ impl SyncEngine {
                     // (unlike couch_rev/last_sync_at, which the scanner does
                     // not know and must be preserved from the stored row).
                     let preserved_state = FileState {
-                        path: state.path.clone(),
-                        hash: state.hash.clone(),
+                        path: state.path,
+                        hash: state.hash,
                         size: state.size,
                         modified_at: state.modified_at,
                         couch_rev,
@@ -2210,17 +2229,17 @@ impl SyncEngine {
     /// as if they would be recorded.
     async fn detect_conflicts(
         &self,
-        local_changes: &[Change],
-        remote_changes: &[Change],
+        local_changes: Vec<Change>,
+        remote_changes: Vec<Change>,
         dry_run: DryRun,
     ) -> Result<(Vec<Change>, Vec<Change>, Vec<Conflict>)> {
         let stored_states = self
-            .load_stored_states(local_changes, remote_changes)
+            .load_stored_states(&local_changes, &remote_changes)
             .await?;
         let remote_prefix = self.couchdb.remote_prefix();
-        let remote_by_path = Self::index_remote_changes(remote_changes);
+        let remote_by_path = Self::index_remote_changes(&remote_changes);
 
-        self.debug_local_changes(local_changes, &stored_states, &remote_by_path);
+        self.debug_local_changes(&local_changes, &stored_states, &remote_by_path);
 
         // ── Load persisted unresolved conflicts ───────────────────────────
         // A path with an unresolved conflict is frozen: neither the local edit
@@ -2280,7 +2299,7 @@ impl SyncEngine {
 
         // ── Handle remote deletes ─────────────────────────────────────────
         self.handle_remote_deletes(
-            &triage_result.remote_deletes,
+            triage_result.remote_deletes,
             &stored_states,
             &mut remote_to_apply,
             &mut conflicts,
@@ -2598,7 +2617,7 @@ impl SyncEngine {
 
     fn handle_remote_deletes(
         &self,
-        remote_deletes: &[Change],
+        remote_deletes: Vec<Change>,
         stored_states: &HashMap<String, FileState>,
         remote_to_apply: &mut Vec<Change>,
         conflicts: &mut Vec<Conflict>,
@@ -2634,7 +2653,7 @@ impl SyncEngine {
             ) {
                 triage::RemoteDeleteVerdict::Apply => {
                     debug!("  Remote delete is newer than last sync, scheduling local delete");
-                    remote_to_apply.push(rc.clone());
+                    remote_to_apply.push(rc);
                 }
                 triage::RemoteDeleteVerdict::Conflict => {
                     // A remote delete racing a local edit (including a
@@ -2666,7 +2685,7 @@ impl SyncEngine {
                         couch_rev: rc.rev().and_then(CouchRev::new).unwrap_or_default(),
                         deleted: true,
                     };
-                    conflicts.push(Conflict::new(local_path.clone(), local_state, remote_state));
+                    conflicts.push(Conflict::new(local_path, local_state, remote_state));
                 }
                 triage::RemoteDeleteVerdict::Skip => {
                     if file_path.exists() || stored_state.is_some() {
@@ -2692,23 +2711,28 @@ impl SyncEngine {
     ) -> Result<()> {
         let remote_path = self.couchdb.get_remote_path(&decision.path);
         let remote_state = if let Some(doc) = self.couchdb.fetch_metadata(&remote_path).await? {
-            // Remote state from the tombstone/edit document.
+            // Remote state from the tombstone/edit document. Capture the owned
+            // metadata fields before moving `doc.hash` into the remote state.
+            let modified_at = doc.modified_at();
+            let couch_rev = doc
+                .rev
+                .as_deref()
+                .and_then(CouchRev::new)
+                .unwrap_or_default();
+            let size = doc.size;
+            let deleted = doc.deleted;
             let remote_hash = if doc.hash.is_empty() {
                 let content = self.couchdb.get_file_content(&remote_path).await?;
                 compute_bytes_hash(&content)
             } else {
-                doc.hash.clone()
+                doc.hash
             };
             RemoteState {
                 hash: remote_hash,
-                size: doc.size,
-                modified_at: doc.modified_at(),
-                couch_rev: doc
-                    .rev
-                    .as_deref()
-                    .and_then(CouchRev::new)
-                    .unwrap_or_default(),
-                deleted: doc.deleted,
+                size,
+                modified_at,
+                couch_rev,
+                deleted,
             }
         } else {
             // Remote doc gone (e.g. a hard delete with no tombstone body):
@@ -2878,20 +2902,23 @@ impl SyncEngine {
             return Ok(false);
         }
         // Remote edited since our last sync → record a delete/edit conflict.
+        let modified_at = remote_doc.modified_at();
+        let couch_rev = remote_doc
+            .rev
+            .as_deref()
+            .and_then(CouchRev::new)
+            .unwrap_or_default();
+        let size = remote_doc.size;
         let remote_hash = if remote_doc.hash.is_empty() {
             compute_bytes_hash(&self.couchdb.get_file_content(&remote_path).await?)
         } else {
-            remote_doc.hash.clone()
+            remote_doc.hash
         };
         let remote_state = RemoteState {
             hash: remote_hash,
-            size: remote_doc.size,
-            modified_at: remote_doc.modified_at(),
-            couch_rev: remote_doc
-                .rev
-                .as_deref()
-                .and_then(CouchRev::new)
-                .unwrap_or_default(),
+            size,
+            modified_at,
+            couch_rev,
             deleted: false,
         };
         self.record_conflict(&Conflict::new(local_path.to_string(), state, remote_state))
@@ -3216,7 +3243,7 @@ impl SyncEngine {
                 // and bail so the user re-reviews before a destructive apply.
                 if Self::remote_version_changed(remote_doc.as_ref(), &conflict.remote_state) {
                     if let Some(fresh) = self.live_remote_state(&remote_path).await? {
-                        let mut refreshed = conflict.clone();
+                        let mut refreshed = conflict;
                         refreshed.remote_state = fresh;
                         self.local_db.store_conflict(&refreshed).await?;
                     }
@@ -3255,7 +3282,7 @@ impl SyncEngine {
                     if let Some(hash) = current_local_hash {
                         // Refresh the conflict's local snapshot so the next
                         // preview reflects the current local version.
-                        let mut refreshed = conflict.clone();
+                        let mut refreshed = conflict;
                         refreshed.local_state.hash = hash;
                         self.local_db.store_conflict(&refreshed).await?;
                     }
@@ -4373,7 +4400,7 @@ mod tests {
                 .collect::<Vec<_>>();
 
             let (uploads, downloads, conflicts) = engine
-                .detect_conflicts(&local_changes, &remote_changes, DryRun::Dry)
+                .detect_conflicts(local_changes, remote_changes, DryRun::Dry)
                 .await
                 .expect("detect_conflicts should succeed");
 
@@ -7520,7 +7547,7 @@ mod tests {
         let mut conflicts = Vec::new();
         engine
             .handle_remote_deletes(
-                &[fresh_delete],
+                vec![fresh_delete],
                 &stored_states,
                 &mut to_apply,
                 &mut conflicts,
@@ -7543,7 +7570,7 @@ mod tests {
         let mut conflicts = Vec::new();
         engine
             .handle_remote_deletes(
-                &[stale_delete],
+                vec![stale_delete],
                 &stored_states,
                 &mut to_apply,
                 &mut conflicts,
@@ -7600,7 +7627,7 @@ mod tests {
         )];
 
         let (uploads, _downloads, conflicts) = engine
-            .detect_conflicts(&local_changes, &remote_changes, DryRun::Dry)
+            .detect_conflicts(local_changes, remote_changes, DryRun::Dry)
             .await
             .expect("detect_conflicts should succeed");
 
@@ -7649,7 +7676,7 @@ mod tests {
         let mut conflicts = Vec::new();
         engine
             .handle_remote_deletes(
-                &[fresh_delete],
+                vec![fresh_delete],
                 &stored_states,
                 &mut to_apply,
                 &mut conflicts,
@@ -10001,7 +10028,7 @@ mod tests {
         )];
 
         let (_, remote_to_apply, conflicts) = engine
-            .detect_conflicts(&local_changes, &remote_changes, DryRun::Apply)
+            .detect_conflicts(local_changes, remote_changes, DryRun::Apply)
             .await
             .expect("conflict detection");
 

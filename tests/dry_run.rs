@@ -452,9 +452,11 @@ async fn dry_run_absent_state_creates_no_state_and_no_remote_writes() -> Result<
     let test_dir = TestDir::new("dry-run-absent")?;
     fs::write(test_dir.join("a.txt"), "hello\n")?;
 
+    let config = dry_run_config(&fake.base_url);
     let report = cli::sync(
         test_dir.path.clone(),
-        dry_run_config(&fake.base_url),
+        &config,
+        &config.couchdb.remote_path,
         cli::SyncMode::DryRun,
     )
     .await?;
@@ -498,9 +500,11 @@ async fn dry_run_existing_state_is_used_read_only_and_unchanged() -> Result<()> 
     }
     let before = fs::read(&state_db)?;
 
+    let config = dry_run_config(&fake.base_url);
     let report = cli::sync(
         test_dir.path.clone(),
-        dry_run_config(&fake.base_url),
+        &config,
+        &config.couchdb.remote_path,
         cli::SyncMode::DryRun,
     )
     .await?;
@@ -528,9 +532,11 @@ async fn dry_run_absent_remote_db_errors_explicitly_without_writes() -> Result<(
     let test_dir = TestDir::new("dry-run-noremote")?;
     fs::write(test_dir.join("a.txt"), "hello\n")?;
 
+    let config = dry_run_config(&fake.base_url);
     let err = cli::sync(
         test_dir.path.clone(),
-        dry_run_config(&fake.base_url),
+        &config,
+        &config.couchdb.remote_path,
         cli::SyncMode::DryRun,
     )
     .await

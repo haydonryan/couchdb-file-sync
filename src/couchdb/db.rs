@@ -761,18 +761,15 @@ impl CouchDb {
             )
         })?;
 
+        let delete_time = file_doc.delete_time();
         let entry = if file_doc.deleted {
             ChangeFeedEntry {
-                change: Change::remote_deleted(
-                    file_doc.id.clone(),
-                    Some(file_doc.delete_time()),
-                    file_doc.rev,
-                ),
+                change: Change::remote_deleted(file_doc.id, Some(delete_time), file_doc.rev),
                 seq: seq_to_string(&row.seq),
             }
         } else {
             let mtime = file_doc.modified_at();
-            let rev = file_doc.rev.clone().unwrap_or_default();
+            let rev = file_doc.rev.unwrap_or_default();
             ChangeFeedEntry {
                 change: Change::remote_modified(
                     file_doc.id,
@@ -1096,14 +1093,18 @@ impl CouchDb {
                 .into_iter()
                 .map(|doc| {
                     let mtime = doc.modified_at();
-                    let rev = doc.rev.clone();
-                    if doc.deleted {
-                        Change::remote_deleted(doc.id.clone(), Some(doc.delete_time()), rev)
+                    let delete_time = doc.delete_time();
+                    let rev = doc.rev;
+                    let id = doc.id;
+                    let size = doc.size;
+                    let deleted = doc.deleted;
+                    if deleted {
+                        Change::remote_deleted(id, Some(delete_time), rev)
                     } else {
                         Change::remote_modified(
-                            doc.id,
+                            id,
                             String::new(),
-                            doc.size,
+                            size,
                             mtime,
                             rev.unwrap_or_default(),
                         )
@@ -1476,10 +1477,10 @@ impl CouchDb {
         let mut chunk_ids = Vec::new();
         for chunk_data in content.chunks(MAX_CHUNK_DATA_BYTES) {
             let chunk_id = Self::generate_chunk_id();
-            let chunk = ChunkDoc::new_encoded(chunk_id.clone(), chunk_data.to_vec());
+            let chunk = ChunkDoc::new_encoded(chunk_id, chunk_data.to_vec());
 
             self.save_chunk(&chunk).await?;
-            chunk_ids.push(chunk_id);
+            chunk_ids.push(chunk.id);
         }
 
         Ok(chunk_ids)

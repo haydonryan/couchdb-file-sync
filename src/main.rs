@@ -198,10 +198,10 @@ const fn verbose_enabled(verbose: u8) -> bool {
 }
 
 async fn run() -> Result<()> {
-    let cli: Cli = argy::from_env();
+    let mut cli: Cli = argy::from_env();
 
     if verbose_enabled(cli.verbose) {
-        match resolved_config_path(cli.config.clone()) {
+        match resolved_config_path(cli.config.as_deref()) {
             Some((path, source)) => {
                 eprintln!("Using config file ({source}): {}", path.display());
             }
@@ -209,7 +209,7 @@ async fn run() -> Result<()> {
         }
     }
 
-    let config = load_config(&cli)?;
+    let config = load_config(&mut cli)?;
 
     // Dry-run sync must never create a log file: it is a no-write contract, so
     // its logging is routed to stdout only.
@@ -236,11 +236,11 @@ async fn run() -> Result<()> {
 
 /// Load configuration, failing closed when an explicit or found default config
 /// file is missing, unreadable, or malformed.
-fn load_config(cli: &Cli) -> Result<AppConfig> {
+fn load_config(cli: &mut Cli) -> Result<AppConfig> {
     // Load configuration. `AppConfig::load` returns defaults (no error) when no
     // explicit path is given and no default config file exists, so an absent
     // optional default config still permits documented defaults.
-    let mut config = AppConfig::load(cli.config.clone())?;
+    let mut config = AppConfig::load(cli.config.take())?;
 
     // Override config with CLI arguments
     apply_cli_overrides(&mut config, cli);
@@ -248,39 +248,44 @@ fn load_config(cli: &Cli) -> Result<AppConfig> {
     Ok(config)
 }
 
-fn apply_cli_overrides(config: &mut AppConfig, cli: &Cli) {
-    if let Some(url) = cli.db_url.clone() {
+fn apply_cli_overrides(config: &mut AppConfig, cli: &mut Cli) {
+    if let Some(url) = cli.db_url.take() {
         config.couchdb.url = url;
     }
-    if let (Some(username), Some(password)) = (cli.db_user.as_ref(), cli.db_pass.as_ref()) {
-        config.couchdb.auth = Some(couchdb_file_sync::config::CouchDbAuth {
-            username: username.clone(),
-            password: password.clone(),
-        });
-    } else if let Some(user) = cli.db_user.as_ref() {
-        // Username-only override: preserve the configured password.
-        let password = config
-            .couchdb
-            .auth
-            .as_ref()
-            .map_or(String::new(), |a| a.password.clone());
-        config.couchdb.auth = Some(couchdb_file_sync::config::CouchDbAuth {
-            username: user.clone(),
-            password,
-        });
-    } else if let Some(pass) = cli.db_pass.as_ref() {
-        // Password-only override: preserve the configured username.
-        let username = config
-            .couchdb
-            .auth
-            .as_ref()
-            .map_or(String::new(), |a| a.username.clone());
-        config.couchdb.auth = Some(couchdb_file_sync::config::CouchDbAuth {
-            username,
-            password: pass.clone(),
-        });
+    match (cli.db_user.take(), cli.db_pass.take()) {
+        (Some(username), Some(password)) => {
+            config.couchdb.auth =
+                Some(couchdb_file_sync::config::CouchDbAuth { username, password });
+        }
+        (Some(user), None) => {
+            // Username-only override: preserve the configured password by
+            // moving it out of the previous auth record instead of copying it.
+            let password = config
+                .couchdb
+                .auth
+                .take()
+                .map_or(String::new(), |a| a.password);
+            config.couchdb.auth = Some(couchdb_file_sync::config::CouchDbAuth {
+                username: user,
+                password,
+            });
+        }
+        (None, Some(pass)) => {
+            // Password-only override: preserve the configured username by
+            // moving it out of the previous auth record instead of copying it.
+            let username = config
+                .couchdb
+                .auth
+                .take()
+                .map_or(String::new(), |a| a.username);
+            config.couchdb.auth = Some(couchdb_file_sync::config::CouchDbAuth {
+                username,
+                password: pass,
+            });
+        }
+        (None, None) => {}
     }
-    if let Some(name) = cli.db_name.clone() {
+    if let Some(name) = cli.db_name.take() {
         config.couchdb.database = name;
     }
 }
@@ -410,14 +415,9 @@ async fn run_sync(path: Option<PathBuf>, mode: SyncMode, config: &AppConfig) -> 
     // with a clear summary (the per-path report above already lists each error).
     let mut failed = false;
     for sync_path in paths {
-        let mut path_config = config.clone();
-        path_config.couchdb.remote_path = sync_path.remote;
-        info!(
-            "Syncing: {} -> {}",
-            sync_path.local.display(),
-            path_config.couchdb.remote_path
-        );
-        let report = cli::sync(sync_path.local, path_config, mode).await?;
+        let remote_path = sync_path.remote;
+        info!("Syncing: {} -> {}", sync_path.local.display(), remote_path);
+        let report = cli::sync(sync_path.local, config, &remote_path, mode).await?;
         if mode == SyncMode::Apply && !report.errors.is_empty() {
             failed = true;
         }
@@ -433,14 +433,13 @@ async fn run_sync(path: Option<PathBuf>, mode: SyncMode, config: &AppConfig) -> 
 async fn run_rebuild_remote(path: Option<PathBuf>, config: &AppConfig) -> Result<()> {
     let paths = resolve_paths_or_bail(path, config)?;
     for sync_path in paths {
-        let mut path_config = config.clone();
-        path_config.couchdb.remote_path = sync_path.remote;
+        let remote_path = sync_path.remote;
         info!(
             "Rebuilding remote: {} -> {}",
             sync_path.local.display(),
-            path_config.couchdb.remote_path
+            remote_path
         );
-        cli::rebuild_remote(sync_path.local, path_config).await?;
+        cli::rebuild_remote(sync_path.local, config, &remote_path).await?;
     }
     Ok(())
 }
@@ -448,14 +447,13 @@ async fn run_rebuild_remote(path: Option<PathBuf>, config: &AppConfig) -> Result
 async fn run_rebuild_local(path: Option<PathBuf>, config: &AppConfig) -> Result<()> {
     let paths = resolve_paths_or_bail(path, config)?;
     for sync_path in paths {
-        let mut path_config = config.clone();
-        path_config.couchdb.remote_path = sync_path.remote;
+        let remote_path = sync_path.remote;
         info!(
             "Rebuilding local: {} <- {}",
             sync_path.local.display(),
-            path_config.couchdb.remote_path
+            remote_path
         );
-        cli::rebuild_local(sync_path.local, path_config).await?;
+        cli::rebuild_local(sync_path.local, config, &remote_path).await?;
     }
     Ok(())
 }
@@ -541,13 +539,12 @@ fn run_conflicts(path: Option<PathBuf>, format: OutputFormat, config: &AppConfig
 async fn run_resolve(path: Option<PathBuf>, config: &AppConfig) -> Result<()> {
     let paths = resolve_paths_or_bail(path, config)?;
     let multi = is_multi_root(&paths);
-    for sync_path in &paths {
-        let mut path_config = config.clone();
-        path_config.couchdb.remote_path = sync_path.remote.clone();
+    for sync_path in paths {
+        let remote_path = sync_path.remote;
         if multi {
             println!("\n=== {} ===", sync_path.local.display());
         }
-        cli::resolve(sync_path.local.clone(), path_config).await?;
+        cli::resolve(sync_path.local, config, &remote_path).await?;
     }
     Ok(())
 }
@@ -588,9 +585,9 @@ fn run_status(path: Option<PathBuf>, format: OutputFormat, config: &AppConfig) -
     Ok(())
 }
 
-fn resolved_config_path(explicit_path: Option<PathBuf>) -> Option<(PathBuf, &'static str)> {
+fn resolved_config_path(explicit_path: Option<&Path>) -> Option<(PathBuf, &'static str)> {
     if let Some(path) = explicit_path {
-        return Some((path, "--config"));
+        return Some((path.to_path_buf(), "--config"));
     }
 
     default_user_config_file_if_exists().map(|path| (path, "user config"))
@@ -1146,7 +1143,7 @@ mod tests {
     #[test]
     fn resolved_config_path_returns_explicit_path() {
         let explicit = PathBuf::from("/custom/config.yaml");
-        let result = resolved_config_path(Some(explicit.clone()));
+        let result = resolved_config_path(Some(explicit.as_path()));
         assert!(result.is_some());
         assert_eq!(result.unwrap().0, explicit);
     }
@@ -1658,7 +1655,7 @@ mod tests {
 
     #[test]
     fn apply_cli_overrides_sets_url_db_name_and_auth() {
-        let cli = Cli::from_args(
+        let mut cli = Cli::from_args(
             &["couchdb-file-sync"],
             &[
                 "--db-url",
@@ -1675,7 +1672,7 @@ mod tests {
         .unwrap();
 
         let mut config = AppConfig::default();
-        apply_cli_overrides(&mut config, &cli);
+        apply_cli_overrides(&mut config, &mut cli);
 
         assert_eq!(config.couchdb.url, "http://localhost:5984/");
         assert_eq!(config.couchdb.database, "mydb");
@@ -1686,11 +1683,11 @@ mod tests {
 
     #[test]
     fn apply_cli_overrides_leaves_config_untouched_when_no_flags() {
-        let cli = Cli::from_args(&["couchdb-file-sync"], &["status"]).unwrap();
+        let mut cli = Cli::from_args(&["couchdb-file-sync"], &["status"]).unwrap();
         let mut config = AppConfig::default();
         config.couchdb.url = "original".to_string();
 
-        apply_cli_overrides(&mut config, &cli);
+        apply_cli_overrides(&mut config, &mut cli);
 
         assert_eq!(config.couchdb.url, "original");
         assert!(config.couchdb.auth.is_none());
@@ -1698,7 +1695,7 @@ mod tests {
 
     #[test]
     fn apply_cli_overrides_username_only_preserves_configured_password() {
-        let cli =
+        let mut cli =
             Cli::from_args(&["couchdb-file-sync"], &["--db-user", "alice", "status"]).unwrap();
 
         let mut config = AppConfig::default();
@@ -1707,7 +1704,7 @@ mod tests {
             password: "cfg-secret".to_string(),
         });
 
-        apply_cli_overrides(&mut config, &cli);
+        apply_cli_overrides(&mut config, &mut cli);
 
         let auth = config.couchdb.auth.as_ref().expect("auth present");
         assert_eq!(auth.username, "alice");
@@ -1719,7 +1716,7 @@ mod tests {
 
     #[test]
     fn apply_cli_overrides_password_only_preserves_configured_username() {
-        let cli = Cli::from_args(
+        let mut cli = Cli::from_args(
             &["couchdb-file-sync"],
             &["--db-pass", "cli-secret", "status"],
         )
@@ -1731,7 +1728,7 @@ mod tests {
             password: "cfg-secret".to_string(),
         });
 
-        apply_cli_overrides(&mut config, &cli);
+        apply_cli_overrides(&mut config, &mut cli);
 
         let auth = config.couchdb.auth.as_ref().expect("auth present");
         assert_eq!(auth.username, "admin");
@@ -1743,12 +1740,12 @@ mod tests {
 
     #[test]
     fn apply_cli_overrides_username_only_with_no_existing_auth_creates_empty_password() {
-        let cli =
+        let mut cli =
             Cli::from_args(&["couchdb-file-sync"], &["--db-user", "alice", "status"]).unwrap();
 
         let mut config = AppConfig::default();
 
-        apply_cli_overrides(&mut config, &cli);
+        apply_cli_overrides(&mut config, &mut cli);
 
         let auth = config.couchdb.auth.as_ref().expect("auth created");
         assert_eq!(auth.username, "alice");
@@ -1775,13 +1772,13 @@ mod tests {
             std::env::set_var("COUCHDB_FILE_SYNC__COUCHDB__AUTH__PASSWORD", "env-pass");
         }
 
-        let cli = Cli::from_args(
+        let mut cli = Cli::from_args(
             &["couchdb-file-sync"],
             &["--db-url", "http://cli:5984", "status"],
         )
         .unwrap();
 
-        let config = load_config(&cli).unwrap();
+        let config = load_config(&mut cli).unwrap();
         assert_eq!(config.couchdb.url, "http://cli:5984");
         let auth = config.couchdb.auth.as_ref().expect("env auth merged");
         assert_eq!(auth.username, "env-user");
@@ -1800,7 +1797,7 @@ mod tests {
 
     #[test]
     fn apply_cli_overrides_both_flags_replace_auth() {
-        let cli = Cli::from_args(
+        let mut cli = Cli::from_args(
             &["couchdb-file-sync"],
             &["--db-user", "bob", "--db-pass", "new-secret", "status"],
         )
@@ -1812,7 +1809,7 @@ mod tests {
             password: "old-secret".to_string(),
         });
 
-        apply_cli_overrides(&mut config, &cli);
+        apply_cli_overrides(&mut config, &mut cli);
 
         let auth = config.couchdb.auth.as_ref().expect("auth replaced");
         assert_eq!(auth.username, "bob");
