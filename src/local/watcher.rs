@@ -181,7 +181,7 @@ impl FileWatcher {
                             error!("Ignore policy lock poisoned; skipping event");
                             continue;
                         };
-                        process_event(&event, &sender, &current, &root);
+                        process_event(event, &sender, &current, &root);
                     }
                 }
                 Err(errors) => {
@@ -276,23 +276,24 @@ fn is_ignore_file_event(event: &DebouncedEvent, ignore_files: &[PathBuf], root: 
     })
 }
 
-/// Process a debounced event and send to channel
+/// Process a debounced event and send to channel.
+///
+/// Takes the event by value so each path can move into its owned
+/// [`WatcherEvent`] instead of copying it.
 fn process_event(
-    event: &DebouncedEvent,
+    event: DebouncedEvent,
     sender: &EventSender,
     matcher: &IgnoreMatcher,
     root: &Path,
 ) {
-    let paths: Vec<_> = event.paths.iter().collect();
-
+    let DebouncedEvent { event, .. } = event;
     match event.kind {
         EventKind::Create(_) => {
-            for path in &paths {
-                if should_ignore(path, matcher, root) {
+            for path in event.paths {
+                if should_ignore(&path, matcher, root) {
                     continue;
                 }
-                let event = WatcherEvent::FileCreated((*path).clone());
-                sender.send(event);
+                sender.send(WatcherEvent::FileCreated(path));
             }
         }
         EventKind::Modify(modify_kind) => {
@@ -304,29 +305,36 @@ fn process_event(
                     match rename_mode {
                         RenameMode::From => {
                             // File was renamed FROM this path (treat as delete)
-                            for path in &paths {
-                                if should_ignore(path, matcher, root) {
+                            for path in event.paths {
+                                if should_ignore(&path, matcher, root) {
                                     continue;
                                 }
-                                sender.send(WatcherEvent::FileDeleted((*path).clone()));
+                                sender.send(WatcherEvent::FileDeleted(path));
                             }
                         }
                         RenameMode::To => {
                             // File was renamed TO this path (treat as create)
-                            for path in &paths {
-                                if should_ignore(path, matcher, root) {
+                            for path in event.paths {
+                                if should_ignore(&path, matcher, root) {
                                     continue;
                                 }
-                                sender.send(WatcherEvent::FileCreated((*path).clone()));
+                                sender.send(WatcherEvent::FileCreated(path));
                             }
                         }
-                        RenameMode::Both if paths.len() >= 2 => {
-                            // Both paths in one event - first is old, second is new
-                            if !should_ignore(paths[0], matcher, root) {
-                                sender.send(WatcherEvent::FileDeleted(paths[0].clone()));
+                        RenameMode::Both => {
+                            // Both paths in one event - first is old, second is new.
+                            let mut paths = event.paths.into_iter();
+                            let Some(from) = paths.next() else {
+                                return;
+                            };
+                            let Some(to) = paths.next() else {
+                                return;
+                            };
+                            if !should_ignore(&from, matcher, root) {
+                                sender.send(WatcherEvent::FileDeleted(from));
                             }
-                            if !should_ignore(paths[1], matcher, root) {
-                                sender.send(WatcherEvent::FileCreated(paths[1].clone()));
+                            if !should_ignore(&to, matcher, root) {
+                                sender.send(WatcherEvent::FileCreated(to));
                             }
                         }
                         _ => {}
@@ -334,22 +342,21 @@ fn process_event(
                 }
                 _ => {
                     // All other modifications (content changes, metadata, etc.)
-                    for path in &paths {
-                        if should_ignore(path, matcher, root) {
+                    for path in event.paths {
+                        if should_ignore(&path, matcher, root) {
                             continue;
                         }
-                        sender.send(WatcherEvent::FileModified((*path).clone()));
+                        sender.send(WatcherEvent::FileModified(path));
                     }
                 }
             }
         }
         EventKind::Remove(_) => {
-            for path in &paths {
-                if should_ignore(path, matcher, root) {
+            for path in event.paths {
+                if should_ignore(&path, matcher, root) {
                     continue;
                 }
-                let event = WatcherEvent::FileDeleted((*path).clone());
-                sender.send(event);
+                sender.send(WatcherEvent::FileDeleted(path));
             }
         }
         _ => {}
@@ -685,7 +692,7 @@ mod tests {
             vec![PathBuf::from("/root/new.txt")],
         );
 
-        process_event(&event, &sender, &matcher, root);
+        process_event(event, &sender, &matcher, root);
 
         let received = rx.try_recv().unwrap();
         assert_eq!(
@@ -706,7 +713,7 @@ mod tests {
             vec![PathBuf::from("/root/file.tmp")],
         );
 
-        process_event(&event, &sender, &matcher, root);
+        process_event(event, &sender, &matcher, root);
 
         assert!(rx.try_recv().is_err());
     }
@@ -723,7 +730,7 @@ mod tests {
             vec![PathBuf::from("/outside/file.txt")],
         );
 
-        process_event(&event, &sender, &matcher, root);
+        process_event(event, &sender, &matcher, root);
 
         assert!(rx.try_recv().is_err());
     }
@@ -743,7 +750,7 @@ mod tests {
             vec![PathBuf::from("/root/file.txt")],
         );
 
-        process_event(&event, &sender, &matcher, root);
+        process_event(event, &sender, &matcher, root);
 
         let received = rx.try_recv().unwrap();
         assert_eq!(
@@ -764,7 +771,7 @@ mod tests {
             vec![PathBuf::from("/root/file.txt")],
         );
 
-        process_event(&event, &sender, &matcher, root);
+        process_event(event, &sender, &matcher, root);
 
         let received = rx.try_recv().unwrap();
         assert_eq!(
@@ -788,7 +795,7 @@ mod tests {
             vec![PathBuf::from("/root/old.txt")],
         );
 
-        process_event(&event, &sender, &matcher, root);
+        process_event(event, &sender, &matcher, root);
 
         let received = rx.try_recv().unwrap();
         assert_eq!(
@@ -809,7 +816,7 @@ mod tests {
             vec![PathBuf::from("/root/new.txt")],
         );
 
-        process_event(&event, &sender, &matcher, root);
+        process_event(event, &sender, &matcher, root);
 
         let received = rx.try_recv().unwrap();
         assert_eq!(
@@ -833,7 +840,7 @@ mod tests {
             ],
         );
 
-        process_event(&event, &sender, &matcher, root);
+        process_event(event, &sender, &matcher, root);
 
         // Should emit FileDeleted for the first path and FileCreated for the second
         let mut deleted = false;
@@ -881,7 +888,7 @@ mod tests {
             vec![PathBuf::from("/root/olddir"), PathBuf::from("/root/newdir")],
         );
 
-        process_event(&event, &sender, &matcher, root);
+        process_event(event, &sender, &matcher, root);
 
         let mut changes = Vec::new();
         while let Ok(ev) = rx.try_recv() {
@@ -925,7 +932,7 @@ mod tests {
             vec![PathBuf::from("/root/only.txt")],
         );
 
-        process_event(&event, &sender, &matcher, root);
+        process_event(event, &sender, &matcher, root);
 
         assert!(rx.try_recv().is_err());
     }
@@ -945,7 +952,7 @@ mod tests {
             vec![PathBuf::from("/root/gone.txt")],
         );
 
-        process_event(&event, &sender, &matcher, root);
+        process_event(event, &sender, &matcher, root);
 
         let received = rx.try_recv().unwrap();
         assert_eq!(
@@ -969,7 +976,7 @@ mod tests {
             vec![PathBuf::from("/root/file.old")],
         );
 
-        process_event(&event, &sender, &matcher, root);
+        process_event(event, &sender, &matcher, root);
 
         assert!(rx.try_recv().is_err());
     }
@@ -986,7 +993,7 @@ mod tests {
             vec![PathBuf::from("/root/file.swp")],
         );
 
-        process_event(&event, &sender, &matcher, root);
+        process_event(event, &sender, &matcher, root);
 
         assert!(rx.try_recv().is_err());
     }

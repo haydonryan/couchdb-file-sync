@@ -1,6 +1,6 @@
 use crate::models::{Change, ChangeType, ExpectedRemote, FileState};
 use chrono::{DateTime, Utc};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Whether the on-disk content hash matches the stored hash.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -311,7 +311,7 @@ pub fn live_should_apply_remote(
 /// edit is an edit/delete conflict and must not blindly upload (which would
 /// destroy the remote edit); it is surfaced for comparison instead.
 fn triage_local_delete<S: std::hash::BuildHasher>(
-    lc: &Change,
+    lc: Change,
     remote_path: &str,
     remote_map: &HashMap<&str, &Change>,
     stored_states: &HashMap<String, FileState, S>,
@@ -338,11 +338,11 @@ fn triage_local_delete<S: std::hash::BuildHasher>(
         result.needs_comparison.push(TriageDecision {
             path: lc.path().to_string(),
             outcome: TriageOutcome::NeedsComparison,
-            local_change: Some(lc.clone()),
+            local_change: Some(lc),
             remote_change: remote_map.get(remote_path).copied().cloned(),
         });
     } else {
-        result.uploads.push(lc.clone());
+        result.uploads.push(lc);
     }
 }
 
@@ -354,7 +354,7 @@ fn triage_local_delete<S: std::hash::BuildHasher>(
 /// function), so same-mtime edits are re-verified by the engine with a hash
 /// comparison.
 fn triage_remote_delete(
-    rc: &Change,
+    rc: Change,
     local_path: String,
     root_dir: &std::path::Path,
     stored_state: Option<&FileState>,
@@ -374,7 +374,7 @@ fn triage_remote_delete(
         local_mtime,
         ContentMatch::Matches,
     ) {
-        RemoteDeleteVerdict::Apply => result.remote_deletes.push(rc.clone()),
+        RemoteDeleteVerdict::Apply => result.remote_deletes.push(rc),
         RemoteDeleteVerdict::Conflict => {
             // Remote-delete racing a locally-edited or untracked file: surface
             // it for the engine to record as a conflict.
@@ -382,7 +382,7 @@ fn triage_remote_delete(
                 path: local_path,
                 outcome: TriageOutcome::NeedsComparison,
                 local_change: None,
-                remote_change: Some(rc.clone()),
+                remote_change: Some(rc),
             });
         }
         RemoteDeleteVerdict::Skip => {
@@ -390,7 +390,7 @@ fn triage_remote_delete(
                 path: local_path,
                 outcome: TriageOutcome::Skip,
                 local_change: None,
-                remote_change: Some(rc.clone()),
+                remote_change: Some(rc),
             });
         }
     }
@@ -417,80 +417,86 @@ fn triage_remote_delete(
 /// comparison-needed pairs, remote deletes, and skips.
 #[must_use]
 pub fn triage_changes<S: std::hash::BuildHasher>(
-    local_changes: &[Change],
-    remote_changes: &[Change],
+    local_changes: Vec<Change>,
+    remote_changes: Vec<Change>,
     stored_states: &HashMap<String, FileState, S>,
     remote_prefix: &str,
     root_dir: &std::path::Path,
 ) -> TriageResult {
-    // Build lookup maps
-    let local_map: HashMap<&str, &Change> = local_changes.iter().map(|c| (c.path(), c)).collect();
-    let remote_map: HashMap<&str, &Change> = remote_changes.iter().map(|c| (c.path(), c)).collect();
+    // Owned local paths keep the remote-side skip check available after the
+    // local changes are moved into the result.
+    let local_paths: HashSet<String> = local_changes.iter().map(|c| c.path().to_string()).collect();
 
     let mut result = TriageResult::default();
 
     // ── Process local changes ──────────────────────────────────────────
-    for lc in local_changes {
-        let remote_path = if remote_prefix.is_empty() {
-            lc.path().to_string()
-        } else {
-            format!("{}{}", remote_prefix, lc.path())
-        };
+    {
+        // The remote lookup borrows the remote changes only while the local
+        // loop moves each local change into its decision.
+        let remote_map: HashMap<&str, &Change> =
+            remote_changes.iter().map(|c| (c.path(), c)).collect();
+        for lc in local_changes {
+            let remote_path = if remote_prefix.is_empty() {
+                lc.path().to_string()
+            } else {
+                format!("{}{}", remote_prefix, lc.path())
+            };
 
-        if lc.change_type() == ChangeType::Deleted {
-            triage_local_delete(lc, &remote_path, &remote_map, stored_states, &mut result);
-            continue;
-        }
-
-        let stored_state = stored_states.get(lc.path());
-
-        // Check if the remote side also changed for this path, performing a
-        // single remote_map lookup and reusing the borrow for needs_comparison.
-        match remote_map.get(remote_path.as_str()) {
-            Some(rc) => {
-                // Both sides changed for this path. Decide whether the remote
-                // actually differs from what we last stored using the
-                // authoritative CouchDB revision, so a stale/preserved remote
-                // mtime can no longer mask a real remote edit as "unchanged".
-                // Fall back to the mtime heuristic only when no remote
-                // revision is available.
-                let remote_side_changed = rc.rev().map_or_else(
-                    || remote_is_newer(rc.mtime().copied(), stored_state),
-                    |remote_rev| {
-                        remote_revision_changed(
-                            Some(remote_rev),
-                            stored_state.and_then(|s| s.couch_rev.as_deref()),
-                        )
-                    },
-                );
-                if remote_side_changed {
-                    // Both sides changed — the caller must compare content hashes
-                    result.needs_comparison.push(TriageDecision {
-                        path: lc.path().to_string(),
-                        outcome: TriageOutcome::NeedsComparison,
-                        local_change: Some(lc.clone()),
-                        remote_change: Some((*rc).clone()),
-                    });
-                } else {
-                    // Remote unchanged → upload local change. Carry the
-                    // observed remote revision as the publication baseline so a
-                    // concurrent writer that lands between this decision and
-                    // the metadata save is rejected instead of overwritten. If
-                    // the remote change carries no revision (older/external
-                    // client), we cannot condition on one and fall back to an
-                    // unconditional overwrite.
-                    let expected = rc
-                        .rev()
-                        .map_or(ExpectedRemote::Force, |r| ExpectedRemote::At(r.to_string()));
-                    result.uploads.push(lc.clone().with_expected_rev(expected));
-                }
+            if lc.change_type() == ChangeType::Deleted {
+                triage_local_delete(lc, &remote_path, &remote_map, stored_states, &mut result);
+                continue;
             }
-            // Remote absent → upload local change (create). The remote is
-            // expected to stay absent; a doc appearing between this decision
-            // and the metadata save is a concurrent-creation race.
-            None => result
-                .uploads
-                .push(lc.clone().with_expected_rev(ExpectedRemote::Absent)),
+
+            let stored_state = stored_states.get(lc.path());
+
+            // Check if the remote side also changed for this path, performing a
+            // single remote_map lookup and reusing the borrow for needs_comparison.
+            match remote_map.get(remote_path.as_str()) {
+                Some(rc) => {
+                    // Both sides changed for this path. Decide whether the remote
+                    // actually differs from what we last stored using the
+                    // authoritative CouchDB revision, so a stale/preserved remote
+                    // mtime can no longer mask a real remote edit as "unchanged".
+                    // Fall back to the mtime heuristic only when no remote
+                    // revision is available.
+                    let remote_side_changed = rc.rev().map_or_else(
+                        || remote_is_newer(rc.mtime().copied(), stored_state),
+                        |remote_rev| {
+                            remote_revision_changed(
+                                Some(remote_rev),
+                                stored_state.and_then(|s| s.couch_rev.as_deref()),
+                            )
+                        },
+                    );
+                    if remote_side_changed {
+                        // Both sides changed — the caller must compare content hashes
+                        result.needs_comparison.push(TriageDecision {
+                            path: lc.path().to_string(),
+                            outcome: TriageOutcome::NeedsComparison,
+                            local_change: Some(lc),
+                            remote_change: Some((*rc).clone()),
+                        });
+                    } else {
+                        // Remote unchanged → upload local change. Carry the
+                        // observed remote revision as the publication baseline so a
+                        // concurrent writer that lands between this decision and
+                        // the metadata save is rejected instead of overwritten. If
+                        // the remote change carries no revision (older/external
+                        // client), we cannot condition on one and fall back to an
+                        // unconditional overwrite.
+                        let expected = rc
+                            .rev()
+                            .map_or(ExpectedRemote::Force, |r| ExpectedRemote::At(r.to_string()));
+                        result.uploads.push(lc.with_expected_rev(expected));
+                    }
+                }
+                // Remote absent → upload local change (create). The remote is
+                // expected to stay absent; a doc appearing between this decision
+                // and the metadata save is a concurrent-creation race.
+                None => result
+                    .uploads
+                    .push(lc.with_expected_rev(ExpectedRemote::Absent)),
+            }
         }
     }
 
@@ -499,7 +505,7 @@ pub fn triage_changes<S: std::hash::BuildHasher>(
         let local_path = remote_path_to_local_path(rc.path(), remote_prefix);
 
         // Skip if also in local changes (handled above)
-        if local_map.contains_key(local_path.as_str()) {
+        if local_paths.contains(local_path.as_str()) {
             continue;
         }
 
@@ -537,13 +543,13 @@ pub fn triage_changes<S: std::hash::BuildHasher>(
         );
 
         if should_download {
-            result.downloads.push(rc.clone());
+            result.downloads.push(rc);
         } else {
             result.skipped.push(TriageDecision {
                 path: local_path,
                 outcome: TriageOutcome::Skip,
                 local_change: None,
-                remote_change: Some(rc.clone()),
+                remote_change: Some(rc),
             });
         }
     }
@@ -555,26 +561,27 @@ pub fn triage_changes<S: std::hash::BuildHasher>(
 /// files that have no corresponding local file.
 #[must_use]
 pub fn plan_remote_rebuild(
-    local_states: &[FileState],
-    remote_docs: &[crate::models::FileDoc],
+    local_states: Vec<FileState>,
+    remote_docs: Vec<crate::models::FileDoc>,
     remote_prefix: &str,
 ) -> (Vec<String>, Vec<String>) {
-    use std::collections::HashSet;
-    let local_paths: HashSet<&str> = local_states
-        .iter()
-        .map(|state| state.path.as_str())
-        .collect();
+    let remote_deletes = {
+        let local_paths: HashSet<&str> = local_states
+            .iter()
+            .map(|state| state.path.as_str())
+            .collect();
+        remote_docs
+            .into_iter()
+            .filter(|doc| !doc.deleted)
+            .filter_map(|doc| {
+                let local_path = remote_path_to_local_path(&doc.id, remote_prefix);
+                (!local_paths.contains(local_path.as_str())).then_some(doc.id)
+            })
+            .collect::<Vec<_>>()
+    };
     let uploads = local_states
-        .iter()
-        .map(|state| state.path.clone())
-        .collect::<Vec<_>>();
-    let remote_deletes = remote_docs
-        .iter()
-        .filter(|doc| !doc.deleted)
-        .filter_map(|doc| {
-            let local_path = remote_path_to_local_path(&doc.id, remote_prefix);
-            (!local_paths.contains(local_path.as_str())).then(|| doc.id.clone())
-        })
+        .into_iter()
+        .map(|state| state.path)
         .collect::<Vec<_>>();
 
     (uploads, remote_deletes)
@@ -584,17 +591,17 @@ pub fn plan_remote_rebuild(
 /// live remote files.
 #[must_use]
 pub fn plan_local_rebuild(
-    local_states: &[FileState],
-    remote_docs: &[crate::models::FileDoc],
+    local_states: Vec<FileState>,
+    remote_docs: Vec<crate::models::FileDoc>,
 ) -> (Vec<String>, Vec<String>) {
     let local_deletes = local_states
-        .iter()
-        .map(|state| state.path.clone())
+        .into_iter()
+        .map(|state| state.path)
         .collect::<Vec<_>>();
     let remote_downloads = remote_docs
-        .iter()
+        .into_iter()
         .filter(|doc| !doc.deleted)
-        .map(|doc| doc.id.clone())
+        .map(|doc| doc.id)
         .collect::<Vec<_>>();
 
     (local_deletes, remote_downloads)
@@ -1111,7 +1118,13 @@ mod tests {
     #[test]
     fn local_delete_always_uploads() {
         let local = vec![local_change("f.txt", ChangeType::Deleted)];
-        let result = triage_changes(&local, &[], &HashMap::new(), "", std::path::Path::new(""));
+        let result = triage_changes(
+            local,
+            Vec::new(),
+            &HashMap::new(),
+            "",
+            std::path::Path::new(""),
+        );
 
         assert_eq!(result.uploads.len(), 1);
         assert_eq!(result.uploads[0].path(), "f.txt");
@@ -1135,7 +1148,7 @@ mod tests {
         states.insert("f.txt".to_string(), make_state("f.txt", last_sync));
 
         let local = vec![local_change("f.txt", ChangeType::Deleted)];
-        let result = triage_changes(&local, &remote, &states, "", std::path::Path::new(""));
+        let result = triage_changes(local, remote, &states, "", std::path::Path::new(""));
 
         assert!(
             result.uploads.is_empty(),
@@ -1160,7 +1173,7 @@ mod tests {
         states.insert("f.txt".to_string(), make_state("f.txt", last_sync));
 
         let local = vec![local_change("f.txt", ChangeType::Deleted)];
-        let result = triage_changes(&local, &remote, &states, "", std::path::Path::new(""));
+        let result = triage_changes(local, remote, &states, "", std::path::Path::new(""));
 
         assert_eq!(result.uploads.len(), 1);
         assert_eq!(result.uploads[0].path(), "f.txt");
@@ -1183,7 +1196,7 @@ mod tests {
         states.insert("f.txt".to_string(), make_state("f.txt", last_sync));
 
         let local = vec![local_change("f.txt", ChangeType::Deleted)];
-        let result = triage_changes(&local, &remote, &states, "", std::path::Path::new(""));
+        let result = triage_changes(local, remote, &states, "", std::path::Path::new(""));
 
         assert_eq!(result.uploads.len(), 1);
         assert_eq!(result.uploads[0].path(), "f.txt");
@@ -1203,13 +1216,7 @@ mod tests {
         )];
 
         let local = vec![local_change("f.txt", ChangeType::Deleted)];
-        let result = triage_changes(
-            &local,
-            &remote,
-            &HashMap::new(),
-            "",
-            std::path::Path::new(""),
-        );
+        let result = triage_changes(local, remote, &HashMap::new(), "", std::path::Path::new(""));
 
         assert_eq!(result.uploads.len(), 1);
         assert_eq!(result.uploads[0].path(), "f.txt");
@@ -1221,7 +1228,13 @@ mod tests {
     #[test]
     fn local_created_uploads_when_no_remote() {
         let local = vec![local_change("f.txt", ChangeType::Created)];
-        let result = triage_changes(&local, &[], &HashMap::new(), "", std::path::Path::new(""));
+        let result = triage_changes(
+            local,
+            Vec::new(),
+            &HashMap::new(),
+            "",
+            std::path::Path::new(""),
+        );
 
         assert_eq!(result.uploads.len(), 1);
         assert_eq!(result.uploads[0].path(), "f.txt");
@@ -1243,7 +1256,7 @@ mod tests {
         states.insert("f.txt".to_string(), make_state("f.txt", last_sync));
 
         let local = vec![local_change("f.txt", ChangeType::Modified)];
-        let result = triage_changes(&local, &remote, &states, "", std::path::Path::new(""));
+        let result = triage_changes(local, remote, &states, "", std::path::Path::new(""));
 
         assert_eq!(result.uploads.len(), 1);
         // Overwrite is planned against the observed remote revision; a remote
@@ -1269,7 +1282,7 @@ mod tests {
         states.insert("f.txt".to_string(), make_state("f.txt", last_sync));
 
         let local = vec![local_change("f.txt", ChangeType::Modified)];
-        let result = triage_changes(&local, &remote, &states, "", std::path::Path::new(""));
+        let result = triage_changes(local, remote, &states, "", std::path::Path::new(""));
 
         assert_eq!(result.needs_comparison.len(), 1);
         assert_eq!(result.needs_comparison[0].path, "f.txt");
@@ -1299,7 +1312,7 @@ mod tests {
         states.insert("f.txt".to_string(), make_state("f.txt", last_sync));
 
         let local = vec![local_change("f.txt", ChangeType::Modified)];
-        let result = triage_changes(&local, &remote, &states, "", std::path::Path::new(""));
+        let result = triage_changes(local, remote, &states, "", std::path::Path::new(""));
 
         assert_eq!(result.needs_comparison.len(), 1);
         assert_eq!(result.needs_comparison[0].path, "f.txt");
@@ -1325,7 +1338,7 @@ mod tests {
         states.insert("f.txt".to_string(), make_state("f.txt", last_sync));
 
         let local = vec![local_change("f.txt", ChangeType::Modified)];
-        let result = triage_changes(&local, &remote, &states, "", std::path::Path::new(""));
+        let result = triage_changes(local, remote, &states, "", std::path::Path::new(""));
 
         assert_eq!(result.uploads.len(), 1);
         assert!(result.needs_comparison.is_empty());
@@ -1340,8 +1353,8 @@ mod tests {
             Some("1-abc"),
         )];
         let result = triage_changes(
-            &[],
-            &remote,
+            Vec::new(),
+            remote,
             &HashMap::new(),
             "remote/",
             std::path::Path::new(""),
@@ -1365,7 +1378,7 @@ mod tests {
             Some(utc("2026-07-28 12:00:00")),
             Some("1-abc"),
         )];
-        let result = triage_changes(&[], &remote, &HashMap::new(), "", temp_dir.path());
+        let result = triage_changes(Vec::new(), remote, &HashMap::new(), "", temp_dir.path());
 
         assert!(
             result.downloads.is_empty(),
@@ -1389,7 +1402,7 @@ mod tests {
             Some(utc("2026-07-28 12:00:00")),
             Some("1-abc"),
         )];
-        let result = triage_changes(&[], &remote, &HashMap::new(), "", temp_dir.path());
+        let result = triage_changes(Vec::new(), remote, &HashMap::new(), "", temp_dir.path());
 
         assert_eq!(
             result.downloads.len(),
@@ -1412,7 +1425,7 @@ mod tests {
         state.couch_rev = Some(CouchRev::new("1-abc").unwrap());
         states.insert("f.txt".to_string(), state);
 
-        let result = triage_changes(&[], &remote, &states, "", std::path::Path::new(""));
+        let result = triage_changes(Vec::new(), remote, &states, "", std::path::Path::new(""));
 
         assert_eq!(result.downloads.len(), 1);
     }
@@ -1430,7 +1443,7 @@ mod tests {
         state.couch_rev = Some(CouchRev::new("1-abc").unwrap());
         states.insert("f.txt".to_string(), state);
 
-        let result = triage_changes(&[], &remote, &states, "", std::path::Path::new(""));
+        let result = triage_changes(Vec::new(), remote, &states, "", std::path::Path::new(""));
 
         assert_eq!(result.downloads.len(), 0);
         assert_eq!(result.skipped.len(), 1);
@@ -1452,7 +1465,7 @@ mod tests {
             make_state("f.txt", utc("2026-07-28 10:00:00")),
         );
 
-        let result = triage_changes(&[], &remote, &states, "", std::path::Path::new(""));
+        let result = triage_changes(Vec::new(), remote, &states, "", std::path::Path::new(""));
 
         assert_eq!(result.remote_deletes.len(), 1);
     }
@@ -1471,7 +1484,7 @@ mod tests {
             make_state("f.txt", utc("2026-07-28 10:00:00")),
         );
 
-        let result = triage_changes(&[], &remote, &states, "", std::path::Path::new(""));
+        let result = triage_changes(Vec::new(), remote, &states, "", std::path::Path::new(""));
 
         assert_eq!(result.remote_deletes.len(), 0);
         assert_eq!(result.skipped.len(), 1);
@@ -1507,13 +1520,7 @@ mod tests {
             make_state("doc.txt", utc("2026-07-28 10:00:00")),
         );
 
-        let result = triage_changes(
-            &local,
-            &remote,
-            &states,
-            "prefix/",
-            std::path::Path::new(""),
-        );
+        let result = triage_changes(local, remote, &states, "prefix/", std::path::Path::new(""));
 
         // Remote mtime is before last sync → upload local
         assert_eq!(result.uploads.len(), 1);
@@ -1548,7 +1555,7 @@ mod tests {
             },
         ];
 
-        let (uploads, remote_deletes) = plan_remote_rebuild(&local_states, &remote_docs, "mirror/");
+        let (uploads, remote_deletes) = plan_remote_rebuild(local_states, remote_docs, "mirror/");
 
         assert_eq!(
             uploads,
@@ -1584,7 +1591,7 @@ mod tests {
             },
         ];
 
-        let (local_deletes, remote_downloads) = plan_local_rebuild(&local_states, &remote_docs);
+        let (local_deletes, remote_downloads) = plan_local_rebuild(local_states, remote_docs);
 
         assert_eq!(
             local_deletes,
@@ -1646,7 +1653,7 @@ mod tests {
             make_state("remote_delete.txt", last_sync),
         );
 
-        let result = triage_changes(&local, &remote, &states, "", std::path::Path::new(""));
+        let result = triage_changes(local, remote, &states, "", std::path::Path::new(""));
 
         // Local delete queued for upload
         assert_eq!(result.uploads.len(), 2);

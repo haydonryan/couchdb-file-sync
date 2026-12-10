@@ -44,6 +44,13 @@ impl SyncDirPath {
         &self.0
     }
 
+    /// Consume the validated wrapper and return its owned `PathBuf` without
+    /// copying it.
+    #[must_use]
+    pub fn into_path_buf(self) -> PathBuf {
+        self.0
+    }
+
     /// Join a remote-derived relative path onto the sync root, enforcing that
     /// the resulting destination stays strictly inside the root.
     ///

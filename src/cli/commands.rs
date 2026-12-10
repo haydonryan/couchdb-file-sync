@@ -32,6 +32,12 @@ use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::mpsc;
 use tracing::{error, info, warn};
 
+// CLONE_DENSITY audit: daemon workers and notification builders take owned
+// `AppConfig`/credential snapshots because spawned tasks and per-channel
+// notifiers outlive the borrowed config; apply-boundary state copies preserve
+// owned queue entries. Avoidable copies were removed by borrowing/moving
+// unique-mapping keys, cursor sequences, status checkpoints, and conflict
+// local state.
 const EMBEDDED_CONFIG_TEMPLATE: &str = include_str!("../../couchdb-file-sync.yaml.example");
 const SYSTEMD_UNIT_NAME: &str = "couchdb-file-sync.service";
 
@@ -624,10 +630,10 @@ fn bind_sync_mapping(local_db: &LocalDb, identity: &SyncIdentity) -> Result<()> 
 /// Returns an error if any mapping's local root cannot be resolved, or if two
 /// mappings resolve to the same canonical root.
 pub fn validate_unique_mappings(paths: &[SyncPath]) -> Result<()> {
-    let mut seen: std::collections::HashMap<PathBuf, String> = std::collections::HashMap::new();
+    let mut seen: std::collections::HashMap<PathBuf, &str> = std::collections::HashMap::new();
     for p in paths {
-        let canonical = SyncDirPath::new(&p.local)?.as_path_buf().clone();
-        if let Some(prev_remote) = seen.insert(canonical.clone(), p.remote.clone()) {
+        let canonical = SyncDirPath::new(&p.local)?.into_path_buf();
+        if let Some(prev_remote) = seen.get(&canonical) {
             anyhow::bail!(
                 "Duplicate sync mapping: '{}' (remote '{}') and '{}' (remote '{}') both resolve \
                  to the same local root '{}'. Each sync root must have exactly one mapping; \
@@ -639,6 +645,7 @@ pub fn validate_unique_mappings(paths: &[SyncPath]) -> Result<()> {
                 canonical.display()
             );
         }
+        seen.insert(canonical, p.remote.as_str());
     }
     Ok(())
 }
@@ -658,12 +665,17 @@ pub fn validate_unique_mappings(paths: &[SyncPath]) -> Result<()> {
     clippy::too_many_lines,
     reason = "single cohesive setup + cycle + reporting flow"
 )]
-pub async fn sync(path: PathBuf, config: AppConfig, mode: SyncMode) -> Result<SyncReport> {
+pub async fn sync(
+    path: PathBuf,
+    config: &AppConfig,
+    remote_path: &str,
+    mode: SyncMode,
+) -> Result<SyncReport> {
     info!("Running sync in: {}", path.display());
 
     // Fail closed on a conflict policy the application does not execute before
     // any sync work begins.
-    validate_conflict_policy(&config)?;
+    validate_conflict_policy(config)?;
 
     // A mutating sync takes the root lock so no other process (daemon, manual
     // sync, rebuild, or resolve) races the same state DB and filesystem. A
@@ -675,7 +687,7 @@ pub async fn sync(path: PathBuf, config: AppConfig, mode: SyncMode) -> Result<Sy
     };
 
     // Load ignore patterns
-    let ignore_matcher = load_ignore_patterns(&path, &config)?;
+    let ignore_matcher = load_ignore_patterns(&path, config)?;
 
     // Local state: dry-run must neither create nor migrate state. Use an
     // existing baseline strictly read-only, or an ephemeral in-memory baseline
@@ -702,7 +714,7 @@ pub async fn sync(path: PathBuf, config: AppConfig, mode: SyncMode) -> Result<Sy
                 config.couchdb.auth.as_ref().map(|a| a.username.as_str()),
                 config.couchdb.auth.as_ref().map(|a| a.password.as_str()),
                 &DatabaseName::new(&config.couchdb.database),
-                &RemotePath::new(&config.couchdb.remote_path),
+                &RemotePath::new(remote_path),
                 config.couchdb.timeout_seconds,
                 config.couchdb.retry_attempts,
             )
@@ -714,7 +726,7 @@ pub async fn sync(path: PathBuf, config: AppConfig, mode: SyncMode) -> Result<Sy
                 config.couchdb.auth.as_ref().map(|a| a.username.as_str()),
                 config.couchdb.auth.as_ref().map(|a| a.password.as_str()),
                 &DatabaseName::new(&config.couchdb.database),
-                &RemotePath::new(&config.couchdb.remote_path),
+                &RemotePath::new(remote_path),
                 config.couchdb.timeout_seconds,
                 config.couchdb.retry_attempts,
             )
@@ -728,13 +740,8 @@ pub async fn sync(path: PathBuf, config: AppConfig, mode: SyncMode) -> Result<Sy
     // baseline is read-only/ephemeral, so the conservative bind is validated
     // but not persisted (the no-write contract).
     let root = resolve_sync_dir(&path)?;
-    let identity = sync_identity_for(
-        &couchdb,
-        &root,
-        &config.couchdb.database,
-        &config.couchdb.remote_path,
-    )
-    .await?;
+    let identity =
+        sync_identity_for(&couchdb, &root, &config.couchdb.database, remote_path).await?;
     validate_sync_mapping(
         &local_db,
         &identity,
@@ -755,7 +762,7 @@ pub async fn sync(path: PathBuf, config: AppConfig, mode: SyncMode) -> Result<Sy
             orphan_grace,
             u64::try_from(config.sync.batch_size).unwrap_or(1000),
         )
-        .with_max_file_size(size_limit(&config))
+        .with_max_file_size(size_limit(config))
         .with_apply_settings(
             if config.sync.parallel {
                 Parallelism::Parallel
@@ -776,29 +783,29 @@ pub async fn sync(path: PathBuf, config: AppConfig, mode: SyncMode) -> Result<Sy
     if mode == SyncMode::Apply {
         if !report.errors.is_empty() {
             let summary = format_sync_error_summary(&report.errors);
-            notify_sync_error_telegram(&config, Some(&path), &summary).await;
-            notify_sync_error_matrix(&config, Some(&path), &summary).await;
+            notify_sync_error_telegram(config, Some(&path), &summary).await;
+            notify_sync_error_matrix(config, Some(&path), &summary).await;
         }
 
         // Send conflict notifications over each configured channel, tracking
         // delivery per channel/root/generation.
         if report.conflicts > 0 {
-            if let Some(notifier) = telegram_conflict_notifier(&config) {
+            if let Some(notifier) = telegram_conflict_notifier(config) {
                 notify_conflicts(
                     "telegram",
                     &notifier,
-                    &config,
+                    config,
                     &db_path,
                     &path,
                     NOTIFICATION_DELIVERY_TIMEOUT,
                 )
                 .await;
             }
-            if let Some(notifier) = matrix_conflict_notifier(&config) {
+            if let Some(notifier) = matrix_conflict_notifier(config) {
                 notify_conflicts(
                     "matrix",
                     &notifier,
-                    &config,
+                    config,
                     &db_path,
                     &path,
                     NOTIFICATION_DELIVERY_TIMEOUT,
@@ -817,13 +824,17 @@ pub async fn sync(path: PathBuf, config: AppConfig, mode: SyncMode) -> Result<Sy
 ///
 /// Returns an error if the local state DB cannot be opened, the `CouchDB`
 /// connection cannot be established, or the rebuild fails.
-pub async fn rebuild_remote(path: PathBuf, config: AppConfig) -> Result<SyncReport> {
+pub async fn rebuild_remote(
+    path: PathBuf,
+    config: &AppConfig,
+    remote_path: &str,
+) -> Result<SyncReport> {
     info!("Rebuilding remote from local in: {}", path.display());
 
-    validate_conflict_policy(&config)?;
+    validate_conflict_policy(config)?;
     let _root_lock = acquire_root_lock(&path)?;
 
-    let ignore_matcher = load_ignore_patterns(&path, &config)?;
+    let ignore_matcher = load_ignore_patterns(&path, config)?;
     let db_path = state_db_path(&path);
     let local_db = LocalDb::open(&db_path)?;
     let couchdb = CouchDb::new(
@@ -831,7 +842,7 @@ pub async fn rebuild_remote(path: PathBuf, config: AppConfig) -> Result<SyncRepo
         config.couchdb.auth.as_ref().map(|a| a.username.as_str()),
         config.couchdb.auth.as_ref().map(|a| a.password.as_str()),
         &DatabaseName::new(&config.couchdb.database),
-        &RemotePath::new(&config.couchdb.remote_path),
+        &RemotePath::new(remote_path),
         config.couchdb.timeout_seconds,
         config.couchdb.retry_attempts,
     )
@@ -840,17 +851,12 @@ pub async fn rebuild_remote(path: PathBuf, config: AppConfig) -> Result<SyncRepo
 
     // Rebuild is the explicit decision to reset state for the current mapping.
     let root = resolve_sync_dir(&path)?;
-    let identity = sync_identity_for(
-        &couchdb,
-        &root,
-        &config.couchdb.database,
-        &config.couchdb.remote_path,
-    )
-    .await?;
+    let identity =
+        sync_identity_for(&couchdb, &root, &config.couchdb.database, remote_path).await?;
     bind_sync_mapping(&local_db, &identity)?;
 
     let mut engine = SyncEngine::with_ignore(couchdb, local_db, root, ignore_matcher)
-        .with_max_file_size(size_limit(&config));
+        .with_max_file_size(size_limit(config));
     let report = engine.rebuild_remote_from_local().await?;
     print_sync_report(&report, SyncMode::Apply);
 
@@ -863,13 +869,17 @@ pub async fn rebuild_remote(path: PathBuf, config: AppConfig) -> Result<SyncRepo
 ///
 /// Returns an error if the local state DB cannot be opened, the `CouchDB`
 /// connection cannot be established, or the rebuild fails.
-pub async fn rebuild_local(path: PathBuf, config: AppConfig) -> Result<SyncReport> {
+pub async fn rebuild_local(
+    path: PathBuf,
+    config: &AppConfig,
+    remote_path: &str,
+) -> Result<SyncReport> {
     info!("Rebuilding local from remote in: {}", path.display());
 
-    validate_conflict_policy(&config)?;
+    validate_conflict_policy(config)?;
     let _root_lock = acquire_root_lock(&path)?;
 
-    let ignore_matcher = load_ignore_patterns(&path, &config)?;
+    let ignore_matcher = load_ignore_patterns(&path, config)?;
     let db_path = state_db_path(&path);
     let local_db = LocalDb::open(&db_path)?;
     let couchdb = CouchDb::new(
@@ -877,7 +887,7 @@ pub async fn rebuild_local(path: PathBuf, config: AppConfig) -> Result<SyncRepor
         config.couchdb.auth.as_ref().map(|a| a.username.as_str()),
         config.couchdb.auth.as_ref().map(|a| a.password.as_str()),
         &DatabaseName::new(&config.couchdb.database),
-        &RemotePath::new(&config.couchdb.remote_path),
+        &RemotePath::new(remote_path),
         config.couchdb.timeout_seconds,
         config.couchdb.retry_attempts,
     )
@@ -886,17 +896,12 @@ pub async fn rebuild_local(path: PathBuf, config: AppConfig) -> Result<SyncRepor
 
     // Rebuild is the explicit decision to reset state for the current mapping.
     let root = resolve_sync_dir(&path)?;
-    let identity = sync_identity_for(
-        &couchdb,
-        &root,
-        &config.couchdb.database,
-        &config.couchdb.remote_path,
-    )
-    .await?;
+    let identity =
+        sync_identity_for(&couchdb, &root, &config.couchdb.database, remote_path).await?;
     bind_sync_mapping(&local_db, &identity)?;
 
     let mut engine = SyncEngine::with_ignore(couchdb, local_db, root, ignore_matcher)
-        .with_max_file_size(size_limit(&config));
+        .with_max_file_size(size_limit(config));
     let report = engine.rebuild_local_from_remote().await?;
     print_sync_report(&report, SyncMode::Apply);
 
@@ -1338,8 +1343,7 @@ pub async fn daemon(
                 .couchdb
                 .remote_path
                 .clone_from(&sync_path.remote);
-            let local_path = sync_path.local.clone();
-            workers.spawn(supervise_live_worker(local_path, path_config));
+            workers.spawn(supervise_live_worker(sync_path.local, path_config));
         }
 
         // Run until Ctrl-C or a path worker gives up (bounded restart budget
@@ -1784,8 +1788,10 @@ async fn reconcile_live_remote_cursor(
         .ok()
         .flatten()
         .map_or_else(|| remote_cursor.checkpoint().to_string(), |cp| cp.last_seq);
-    *remote_cursor = RemoteFeedCursor::new(seq.clone());
-    Ok(ack_tx.send(seq).await.is_err())
+    let cursor = RemoteFeedCursor::new(seq);
+    let ack = cursor.checkpoint().to_string();
+    *remote_cursor = cursor;
+    Ok(ack_tx.send(ack).await.is_err())
 }
 
 /// Apply one local watcher change; a transient apply failure is coalesced into
@@ -2610,8 +2616,8 @@ async fn handle_remote_change(
                     touched.mark_absent(&local_rel);
                 }
                 triage::RemoteDeleteVerdict::Conflict => {
-                    let local_state = match &state {
-                        Some(s) => s.clone(),
+                    let local_state = match state {
+                        Some(s) => s,
                         None => FileState {
                             path: local_rel.clone(),
                             hash: compute_file_hash(&file_path)?,
@@ -2766,7 +2772,7 @@ pub fn conflicts(path: &Path, format: OutputFormat) -> Result<()> {
     clippy::too_many_lines,
     reason = "large interactive resolution flow; per-conflict UI dominates"
 )]
-pub async fn resolve(path: PathBuf, config: AppConfig) -> Result<()> {
+pub async fn resolve(path: PathBuf, config: &AppConfig, remote_path: &str) -> Result<()> {
     let _root_lock = acquire_root_lock(&path)?;
     let db_path = state_db_path(&path);
     let local_db = LocalDb::open(&db_path)?;
@@ -2783,7 +2789,7 @@ pub async fn resolve(path: PathBuf, config: AppConfig) -> Result<()> {
         config.couchdb.auth.as_ref().map(|a| a.username.as_str()),
         config.couchdb.auth.as_ref().map(|a| a.password.as_str()),
         &DatabaseName::new(&config.couchdb.database),
-        &RemotePath::new(&config.couchdb.remote_path),
+        &RemotePath::new(remote_path),
         config.couchdb.timeout_seconds,
         config.couchdb.retry_attempts,
     )
@@ -2791,13 +2797,8 @@ pub async fn resolve(path: PathBuf, config: AppConfig) -> Result<()> {
     .with_legacy_chunk_data(config.sync.legacy_chunk_data);
 
     let root = resolve_sync_dir(&path)?;
-    let identity = sync_identity_for(
-        &couchdb,
-        &root,
-        &config.couchdb.database,
-        &config.couchdb.remote_path,
-    )
-    .await?;
+    let identity =
+        sync_identity_for(&couchdb, &root, &config.couchdb.database, remote_path).await?;
     validate_sync_mapping(&local_db, &identity, PersistBind::Persist)?;
 
     let mut engine = SyncEngine::new(couchdb, local_db, root)
@@ -3016,13 +3017,14 @@ pub fn status_summary(path: &Path) -> Result<StatusSummary> {
         .filter(|e| e.file_type().is_file())
         .count();
 
+    let last_sync = checkpoint.as_ref().map(|cp| cp.last_sync_at);
     Ok(StatusSummary {
         sync_directory: path.to_path_buf(),
         tracked_files: file_states.len(),
         local_files: file_count,
         pending_conflicts: conflicts.len(),
-        last_sync: checkpoint.as_ref().map(|cp| cp.last_sync_at),
-        last_seq: checkpoint.as_ref().map(|cp| cp.last_seq.clone()),
+        last_sync,
+        last_seq: checkpoint.map(|cp| cp.last_seq),
     })
 }
 
@@ -6833,7 +6835,7 @@ mod tests {
         config.sync.tombstone_retention_secs = 0;
         config.sync.orphan_chunk_grace_secs = 0;
 
-        sync(root, config, SyncMode::Apply)
+        sync(root, &config, &config.couchdb.remote_path, SyncMode::Apply)
             .await
             .expect("apply sync");
 
@@ -6861,7 +6863,7 @@ mod tests {
         config.sync.tombstone_retention_secs = 1;
         config.sync.orphan_chunk_grace_secs = 1;
 
-        sync(root, config, SyncMode::Apply)
+        sync(root, &config, &config.couchdb.remote_path, SyncMode::Apply)
             .await
             .expect("apply sync");
 
