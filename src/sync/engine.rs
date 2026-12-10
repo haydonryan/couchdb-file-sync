@@ -8883,6 +8883,47 @@ mod tests {
         FileState::new("file.txt".to_string(), hash.to_string(), 0, Utc::now())
     }
 
+    #[tokio::test]
+    async fn edit_delete_conflict_without_remote_change_returns_typed_error() {
+        // The remote doc is gone and triage supplied no remote change to
+        // describe it. This used to unwrap `remote_change`; it must now
+        // surface as an error instead of panicking.
+        let dir = tempfile::tempdir().unwrap();
+        let root = SyncDirPath::new(dir.path()).unwrap();
+        let engine = SyncEngine::with_ignore(
+            test_canned_couch("prefix/", CannedCouch::default()),
+            test_local_db(),
+            root,
+            IgnoreMatcher::empty(),
+        );
+
+        let decision = triage::TriageDecision {
+            path: "ghost.txt".to_string(),
+            outcome: triage::TriageOutcome::NeedsComparison,
+            local_change: Some(Change::LocalDeleted {
+                path: "ghost.txt".to_string(),
+            }),
+            remote_change: None,
+        };
+        let mut conflicts = Vec::new();
+
+        let err = engine
+            .record_edit_delete_conflict(
+                &decision,
+                LocalDeleteKind::Delete,
+                &HashMap::new(),
+                &mut conflicts,
+            )
+            .await
+            .expect_err("missing remote change must return an error, not panic");
+
+        assert!(
+            err.to_string().contains("no remote change to describe"),
+            "unexpected error: {err}"
+        );
+        assert!(conflicts.is_empty());
+    }
+
     proptest! {
         #[test]
         fn dry_run_predicates_are_complementary(
