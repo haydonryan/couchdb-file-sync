@@ -98,6 +98,9 @@ Enable the repo's pre-commit hook to run formatting, clippy, and tests before ea
 git config core.hooksPath .githooks
 ```
 
+The repository pins Rust 1.100.1 in `rust-toolchain.toml`, including the `clippy` and
+`rustfmt` components; rustup selects it automatically for cargo commands run in the checkout.
+
 ### Dependency upgrades
 
 `just dep-bump` runs `scripts/update-dependencies.sh` to upgrade dependencies one at a time,
