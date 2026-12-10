@@ -364,12 +364,8 @@ fn cli_path_is_configured(config: &AppConfig, local: &Path) -> bool {
 }
 
 /// Whether an unconfigured CLI path should produce the user-facing warning.
-#[allow(
-    clippy::fn_params_excessive_bools,
-    reason = "two independent predicate inputs keep the warning decision explicit"
-)]
-const fn should_warn_unconfigured(cli_path: bool, path_configured: bool) -> bool {
-    cli_path && !path_configured
+const fn should_warn_unconfigured(path_configured: cli::PathConfigured) -> bool {
+    matches!(path_configured, cli::PathConfigured::Unconfigured)
 }
 
 fn run_init(
@@ -378,15 +374,19 @@ fn run_init(
     db_name: Option<&String>,
     config: &AppConfig,
 ) -> Result<()> {
-    let cli_path = path.is_some();
+    let cli_path_explicit = path.is_some();
     let paths = resolve_paths(path, config);
     for sync_path in paths {
-        let path_configured = if cli_path {
-            cli_path_is_configured(config, &sync_path.local)
+        let path_configured = if cli_path_explicit {
+            if cli_path_is_configured(config, &sync_path.local) {
+                cli::PathConfigured::Configured
+            } else {
+                cli::PathConfigured::Unconfigured
+            }
         } else {
-            true
+            cli::PathConfigured::Configured
         };
-        if should_warn_unconfigured(cli_path, path_configured) {
+        if should_warn_unconfigured(path_configured) {
             println!(
                 "Warning: {} is not listed in your config paths.",
                 sync_path.local.display()
@@ -396,11 +396,7 @@ fn run_init(
             &sync_path.local,
             db_url.cloned(),
             db_name.cloned(),
-            if path_configured {
-                cli::PathConfigured::Configured
-            } else {
-                cli::PathConfigured::Unconfigured
-            },
+            path_configured,
         )?;
     }
     Ok(())
@@ -2297,10 +2293,12 @@ mod tests {
     }
 
     #[test]
-    fn should_warn_unconfigured_requires_cli_path_and_unconfigured() {
-        assert!(super::should_warn_unconfigured(true, false));
-        assert!(!super::should_warn_unconfigured(true, true));
-        assert!(!super::should_warn_unconfigured(false, false));
-        assert!(!super::should_warn_unconfigured(false, true));
+    fn should_warn_unconfigured_only_for_unconfigured_paths() {
+        assert!(super::should_warn_unconfigured(
+            super::cli::PathConfigured::Unconfigured
+        ));
+        assert!(!super::should_warn_unconfigured(
+            super::cli::PathConfigured::Configured
+        ));
     }
 }
