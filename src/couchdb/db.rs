@@ -2055,15 +2055,18 @@ mod tests {
         let db = test_couchdb_with_settings(30, 2);
         let calls = std::sync::atomic::AtomicUsize::new(0);
 
-        let result = db
-            .retry_transient::<_, _, (), TestRetryError>(|| {
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            db.retry_transient::<_, _, (), TestRetryError>(|| {
                 let n = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 async move {
                     let _ = n;
                     Err(TestRetryError::Transient)
                 }
-            })
-            .await;
+            }),
+        )
+        .await
+        .expect("retry loop must terminate within the bounded attempt budget");
 
         assert!(result.is_err());
         assert_eq!(
@@ -2101,15 +2104,18 @@ mod tests {
         let db = test_couchdb_with_settings(30, 0);
         let calls = std::sync::atomic::AtomicUsize::new(0);
 
-        let result = db
-            .retry_transient::<_, _, (), TestRetryError>(|| {
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            db.retry_transient::<_, _, (), TestRetryError>(|| {
                 let n = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 async move {
                     let _ = n;
                     Err(TestRetryError::Transient)
                 }
-            })
-            .await;
+            }),
+        )
+        .await
+        .expect("retry loop must terminate within the bounded attempt budget");
 
         assert!(result.is_err());
         assert_eq!(
@@ -2290,9 +2296,12 @@ mod tests {
         let (base_db_url, _conn_count, server, shutdown) = spawn_fake_couch(500);
         let db = couchdb_at(&base_db_url);
         let chunk_ids = vec!["chunk1".to_string()];
-        let result = db.delete_chunks(&chunk_ids).await;
+        let outcome =
+            tokio::time::timeout(Duration::from_secs(5), db.delete_chunks(&chunk_ids)).await;
         shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
         server.join().expect("fake couch server join");
+        let result =
+            outcome.expect("chunk delete retries must terminate within the bounded budget");
         assert!(
             result.is_err(),
             "failed chunk delete must be surfaced, got: {result:?}"
@@ -5168,11 +5177,14 @@ mod tests {
 
         // Two chunks worth of content; the second chunk PUT fails.
         let content = vec![0xCDu8; 2 * MAX_CHUNK_DATA_BYTES];
-        let result = db.upload_file_content(content).await;
+        let outcome =
+            tokio::time::timeout(Duration::from_secs(5), db.upload_file_content(content)).await;
 
         shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
         server.join().expect("fake couch server join");
 
+        let result =
+            outcome.expect("chunk upload retries must terminate within the bounded budget");
         assert!(
             result.is_err(),
             "interrupted upload must return an error, not a partial chunk set"

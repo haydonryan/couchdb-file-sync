@@ -3897,8 +3897,12 @@ mod tests {
             .await
             .expect("reconcile must succeed");
         assert!(!stop, "an open producer must not stop the live loop");
+        let ack = tokio::time::timeout(Duration::from_secs(5), ack_rx.recv())
+            .await
+            .expect("ack must be delivered promptly, not leave the test blocked")
+            .expect("ack channel must remain open");
         assert_eq!(
-            ack_rx.recv().await.expect("ack must be delivered"),
+            ack,
             cursor.checkpoint(),
             "ack must report the reconciled checkpoint"
         );
@@ -3973,8 +3977,12 @@ mod tests {
         .await
         .expect("entry apply must succeed");
         assert!(!stop, "an open producer must not stop the live loop");
+        let ack = tokio::time::timeout(Duration::from_secs(5), ack_rx.recv())
+            .await
+            .expect("ack must be delivered promptly, not leave the test blocked")
+            .expect("ack channel must remain open");
         assert_eq!(
-            ack_rx.recv().await.expect("ack must be delivered"),
+            ack,
             cursor.checkpoint(),
             "ack must report the durable cursor"
         );
@@ -4429,9 +4437,13 @@ mod tests {
                 Err(anyhow::anyhow!("injected source failure"))
             }
         };
-        let err = run_with_restart_budget(worker, "test-worker", 3, Duration::ZERO)
-            .await
-            .expect_err("budget exhaustion must surface an error");
+        let err = tokio::time::timeout(
+            Duration::from_secs(5),
+            run_with_restart_budget(worker, "test-worker", 3, Duration::from_millis(1)),
+        )
+        .await
+        .expect("restart budget must terminate promptly, not loop unbounded")
+        .expect_err("budget exhaustion must surface an error");
         assert!(err.to_string().contains("injected source failure"));
         assert_eq!(
             calls.load(std::sync::atomic::Ordering::SeqCst),
@@ -4453,9 +4465,13 @@ mod tests {
                 Ok(())
             }
         };
-        let err = run_with_restart_budget(worker, "test-worker", 3, Duration::ZERO)
-            .await
-            .expect_err("a clean source exit is also a restart trigger");
+        let err = tokio::time::timeout(
+            Duration::from_secs(5),
+            run_with_restart_budget(worker, "test-worker", 3, Duration::from_millis(1)),
+        )
+        .await
+        .expect("restart budget must terminate promptly, not loop unbounded")
+        .expect_err("a clean source exit is also a restart trigger");
         assert!(err.to_string().contains("giving up"));
         assert_eq!(
             calls.load(std::sync::atomic::Ordering::SeqCst),
