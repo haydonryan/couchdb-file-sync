@@ -30,6 +30,9 @@ test:
     fi
     ./scripts/test-pre-commit-staged-snapshot.sh
 
+miri:
+    ./scripts/miri-check.sh
+
 pre-commit:
     #!/usr/bin/env bash
     set -euo pipefail

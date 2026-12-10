@@ -101,6 +101,34 @@ git config core.hooksPath .githooks
 The repository pins Rust 1.100.1 in `rust-toolchain.toml`, including the `clippy` and
 `rustfmt` components; rustup selects it automatically for cargo commands run in the checkout.
 
+### Undefined-behavior checks (Miri)
+
+`just miri` runs Miri with nightly `2026-11-08` over the crate's unsafe-bearing test modules:
+
+```bash
+just miri
+```
+
+It exports `MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-ignore-leaks"` (isolation is
+disabled so filesystem tests run; leak checks are ignored because test runtimes leak
+intentionally) and runs:
+
+- `src/main.rs` unit tests — the HOME/XDG_CONFIG_HOME mutation helper;
+- `src/config.rs` tests — process environment mutation;
+- `src/logging.rs` tests — HOME mutation.
+
+All 49 `unsafe` blocks in the crate live in `#[cfg(test)]` modules that mutate process
+environment variables under a serializing mutex (`ENV_LOCK` / `INSTALL_ENV_LOCK`);
+production code contains no `unsafe` blocks. The install/systemctl tests in
+`src/cli/commands.rs` mutate `COUCHDB_FILE_SYNC_SYSTEMCTL` but spawn fake `systemctl`
+processes, which Miri cannot execute, so they stay covered by `just test` only.
+
+A full `cargo miri test -p couchdb-file-sync` also reaches Miri-unsupported operations
+in FFI-backed dependencies (bundled SQLite, aws-lc-rs TLS) and subprocess/socket
+creation. Miri reports those as unsupported operations, not undefined behavior, so the
+recipe scopes the check to the runnable unsafe-bearing modules. Override the nightly
+toolchain with `MIRI_TOOLCHAIN=<toolchain> just miri`.
+
 ### Dependency upgrades
 
 `just dep-bump` runs `scripts/update-dependencies.sh` to upgrade dependencies one at a time,
