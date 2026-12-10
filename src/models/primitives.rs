@@ -477,4 +477,72 @@ mod compile_tests {
             prop_assert_eq!(displayed, value.to_string());
         }
     }
+
+    // ── Direct primitive impl coverage ───────────────────────────────────
+
+    #[test]
+    fn file_size_accessors_and_conversions_are_exact() {
+        let size = FileSize::new(42);
+        assert_eq!(size.as_u64(), 42);
+        assert_eq!(u64::from(size), 42);
+        assert_eq!(FileSize::from(42), size);
+        assert_eq!(*size, 42);
+    }
+
+    #[test]
+    fn database_name_accessors_parsing_and_display_are_exact() {
+        let name = DatabaseName::new("mydb");
+        assert_eq!(name.as_str(), "mydb");
+        assert_eq!(&*name, "mydb");
+        assert_eq!(format!("{name}"), "mydb");
+        assert_eq!("mydb".parse::<DatabaseName>().unwrap(), name);
+    }
+
+    #[test]
+    fn remote_path_accessors_and_display_are_exact() {
+        let path = RemotePath::new("/notes/");
+        assert_eq!(path.as_str(), "notes/");
+        assert_eq!(&*path, "notes/");
+        assert_eq!(format!("{path}"), "notes/");
+    }
+
+    #[test]
+    fn touch_bucket_and_counts_are_exact() {
+        assert_eq!(TouchBucket::new(7).as_i64(), 7);
+        assert_eq!(TouchBucket::from(-3).as_i64(), -3);
+        assert_eq!(UploadCount::new(5).as_usize(), 5);
+        assert_eq!(format!("{}", UploadCount::new(5)), "5");
+        assert_eq!(DownloadCount::new(2).as_usize(), 2);
+        assert_eq!(format!("{}", DownloadCount::new(2)), "2");
+    }
+
+    #[test]
+    fn file_size_sqlite_conversion_clamps_exactly() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute("CREATE TABLE sizes (value INTEGER)", [])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO sizes (value) VALUES (?1)",
+            rusqlite::params![FileSize::new(u64::MAX)],
+        )
+        .unwrap();
+        let stored: FileSize = conn
+            .query_row("SELECT value FROM sizes", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(stored.as_u64(), u64::try_from(i64::MAX).unwrap());
+
+        conn.execute(
+            "INSERT INTO sizes (value) VALUES (?1)",
+            rusqlite::params![-5i64],
+        )
+        .unwrap();
+        let clamped: FileSize = conn
+            .query_row(
+                "SELECT value FROM sizes ORDER BY rowid DESC LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(clamped.as_u64(), 0);
+    }
 }

@@ -1,11 +1,11 @@
 use anyhow::Result;
 use argy::FromArgs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tracing::info;
 
 use couchdb_file_sync::cli::{self, LiveMode, OutputFormat, SyncMode};
 use couchdb_file_sync::config::{
-    AppConfig, LogFormat, SyncPath, default_log_file, default_user_config_file,
+    AppConfig, LogFormat, LogLevel, SyncPath, default_log_file, default_user_config_file,
 };
 use couchdb_file_sync::logging::AppLogWriter;
 
@@ -192,10 +192,15 @@ async fn main() -> Result<()> {
     run().await
 }
 
+/// Whether the CLI verbosity flag enables diagnostic config-path output.
+const fn verbose_enabled(verbose: u8) -> bool {
+    verbose > 0
+}
+
 async fn run() -> Result<()> {
     let cli: Cli = argy::from_env();
 
-    if cli.verbose > 0 {
+    if verbose_enabled(cli.verbose) {
         match resolved_config_path(cli.config.clone()) {
             Some((path, source)) => {
                 eprintln!("Using config file ({source}): {}", path.display());
@@ -348,6 +353,20 @@ fn resolve_paths_or_bail(path: Option<PathBuf>, config: &AppConfig) -> Result<Ve
     Ok(paths)
 }
 
+/// Whether the CLI path is already listed in the configured sync paths.
+fn cli_path_is_configured(config: &AppConfig, local: &Path) -> bool {
+    config.paths.iter().any(|p| p.local == local)
+}
+
+/// Whether an unconfigured CLI path should produce the user-facing warning.
+#[allow(
+    clippy::fn_params_excessive_bools,
+    reason = "two independent predicate inputs keep the warning decision explicit"
+)]
+const fn should_warn_unconfigured(cli_path: bool, path_configured: bool) -> bool {
+    cli_path && !path_configured
+}
+
 fn run_init(
     path: Option<PathBuf>,
     db_url: Option<&String>,
@@ -358,11 +377,11 @@ fn run_init(
     let paths = resolve_paths(path, config);
     for sync_path in paths {
         let path_configured = if cli_path {
-            config.paths.iter().any(|p| p.local == sync_path.local)
+            cli_path_is_configured(config, &sync_path.local)
         } else {
             true
         };
-        if cli_path && !path_configured {
+        if should_warn_unconfigured(cli_path, path_configured) {
             println!(
                 "Warning: {} is not listed in your config paths.",
                 sync_path.local.display()
@@ -477,6 +496,12 @@ fn validate_daemon_interval(interval: u64) -> Result<()> {
     Ok(())
 }
 
+/// Whether multiple sync roots are configured (used for aggregate/banner
+/// output decisions shared by conflicts, status, and resolve).
+const fn is_multi_root(paths: &[SyncPath]) -> bool {
+    paths.len() > 1
+}
+
 fn run_conflicts(path: Option<PathBuf>, format: OutputFormat, config: &AppConfig) -> Result<()> {
     let paths = resolve_paths_or_bail(path, config)?;
     if format == OutputFormat::Json && paths.len() > 1 {
@@ -501,7 +526,7 @@ fn run_conflicts(path: Option<PathBuf>, format: OutputFormat, config: &AppConfig
         println!("{}", serde_json::to_string_pretty(&aggregate)?);
         return Ok(());
     }
-    let multi = paths.len() > 1;
+    let multi = is_multi_root(&paths);
     for sync_path in &paths {
         if multi {
             // Per-root banners are diagnostics, not machine output; keep stdout
@@ -515,7 +540,7 @@ fn run_conflicts(path: Option<PathBuf>, format: OutputFormat, config: &AppConfig
 
 async fn run_resolve(path: Option<PathBuf>, config: &AppConfig) -> Result<()> {
     let paths = resolve_paths_or_bail(path, config)?;
-    let multi = paths.len() > 1;
+    let multi = is_multi_root(&paths);
     for sync_path in &paths {
         let mut path_config = config.clone();
         path_config.couchdb.remote_path = sync_path.remote.clone();
@@ -551,7 +576,7 @@ fn run_status(path: Option<PathBuf>, format: OutputFormat, config: &AppConfig) -
         println!("{}", serde_json::to_string_pretty(&aggregate)?);
         return Ok(());
     }
-    let multi = paths.len() > 1;
+    let multi = is_multi_root(&paths);
     for sync_path in &paths {
         if multi {
             // Per-root banners are diagnostics, not machine output; keep stdout
@@ -655,6 +680,27 @@ const fn should_enable_file_logging(command: &Commands, mode: SyncMode) -> bool 
     matches!(mode, SyncMode::Apply) && command_enables_file_logging(command)
 }
 
+/// Effective log level for the given CLI verbosity and configured level.
+const fn log_level_for(verbose: u8, configured: LogLevel) -> LogLevel {
+    if verbose >= 2 {
+        LogLevel::Trace
+    } else if verbose >= 1 {
+        LogLevel::Debug
+    } else {
+        configured
+    }
+}
+
+/// Whether file logging is enabled for this invocation.
+fn file_logging_enabled(file_logging: FileLogging) -> bool {
+    file_logging == FileLogging::Enabled
+}
+
+/// Whether ANSI color is enabled for a logging layer.
+fn ansi_is_enabled(ansi: AnsiMode) -> bool {
+    ansi == AnsiMode::Enabled
+}
+
 /// Initialize logging based on verbosity or `RUST_LOG` env var.
 ///
 /// The returned [`WorkerGuard`] keeps the non-blocking file writer alive; it
@@ -674,13 +720,7 @@ fn init_logging(
     let filter = if std::env::var("RUST_LOG").is_ok() {
         EnvFilter::from_default_env()
     } else {
-        let level = if verbose >= 2 {
-            couchdb_file_sync::config::LogLevel::Trace
-        } else if verbose >= 1 {
-            couchdb_file_sync::config::LogLevel::Debug
-        } else {
-            config.logging.level
-        };
+        let level = log_level_for(verbose, config.logging.level);
         EnvFilter::new(format!("couchdb_file_sync={}", level.as_filter_str()))
     };
 
@@ -691,7 +731,7 @@ fn init_logging(
         filter,
     );
 
-    if file_logging == FileLogging::Enabled {
+    if file_logging_enabled(file_logging) {
         let log_path = config
             .logging
             .file
@@ -747,7 +787,7 @@ where
     W: for<'a> tracing_subscriber::fmt::MakeWriter<'a> + Send + Sync + 'static,
 {
     use tracing_subscriber::Layer;
-    let ansi_enabled = ansi == AnsiMode::Enabled;
+    let ansi_enabled = ansi_is_enabled(ansi);
     match format {
         LogFormat::Pretty => Box::new(
             tracing_subscriber::fmt::Layer::new()
@@ -780,8 +820,11 @@ mod tests {
         should_enable_file_logging,
     };
     use super::{
-        apply_cli_overrides, default_user_config_file_if_exists, load_config, paths_match,
-        resolve_daemon_interval, resolve_paths, resolved_config_path, validate_daemon_interval,
+        NotifyTestCommand, apply_cli_overrides, command_enables_file_logging,
+        default_user_config_file_if_exists, dispatch_command, load_config, paths_match,
+        resolve_daemon_interval, resolve_paths, resolve_paths_or_bail, resolved_config_path,
+        run_conflicts, run_daemon, run_init, run_rebuild_local, run_rebuild_remote, run_resolve,
+        run_status, run_sync, validate_daemon_interval,
     };
     use argy::FromArgs;
     use couchdb_file_sync::config::{AppConfig, SyncConfig, SyncPath};
@@ -1774,5 +1817,493 @@ mod tests {
         let auth = config.couchdb.auth.as_ref().expect("auth replaced");
         assert_eq!(auth.username, "bob");
         assert_eq!(auth.password, "new-secret");
+    }
+
+    // ── Command dispatch helpers ──────────────────────────────────────────
+
+    fn existing_root(dir: &TempDir, name: &str) -> PathBuf {
+        let root = dir.path().join(name);
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    fn config_with_paths(paths: Vec<SyncPath>) -> AppConfig {
+        AppConfig {
+            paths,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn resolve_paths_or_bail_returns_resolved_path_and_never_empty() {
+        let config = AppConfig::default();
+        let resolved = resolve_paths_or_bail(None, &config).expect("default config resolves");
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].local, PathBuf::from("."));
+        assert_eq!(resolved[0].remote, "");
+    }
+
+    #[tokio::test]
+    async fn run_conflicts_single_root_json_missing_state_db_errors() {
+        let dir = TempDir::new().unwrap();
+        let root = existing_root(&dir, "root");
+        let config = AppConfig::default();
+        let result = run_conflicts(Some(root), super::OutputFormat::Json, &config);
+        assert!(
+            result.is_err(),
+            "a single-root JSON conflicts read must surface a missing state DB error"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_conflicts_multi_root_json_aggregates_per_root_errors() {
+        let dir = TempDir::new().unwrap();
+        let root_a = existing_root(&dir, "a");
+        let root_b = existing_root(&dir, "b");
+        let config = config_with_paths(vec![
+            SyncPath {
+                local: root_a,
+                remote: "a/".into(),
+            },
+            SyncPath {
+                local: root_b,
+                remote: "b/".into(),
+            },
+        ]);
+        let result = run_conflicts(None, super::OutputFormat::Json, &config);
+        assert!(
+            result.is_ok(),
+            "multi-root JSON must emit one aggregate document even when roots fail"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_status_single_root_json_missing_state_db_errors() {
+        let dir = TempDir::new().unwrap();
+        let root = existing_root(&dir, "root");
+        let config = AppConfig::default();
+        let result = run_status(Some(root), super::OutputFormat::Json, &config);
+        assert!(
+            result.is_err(),
+            "a single-root JSON status read must surface a missing state DB error"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_status_multi_root_json_aggregates_per_root_errors() {
+        let dir = TempDir::new().unwrap();
+        let root_a = existing_root(&dir, "a");
+        let root_b = existing_root(&dir, "b");
+        let config = config_with_paths(vec![
+            SyncPath {
+                local: root_a,
+                remote: "a/".into(),
+            },
+            SyncPath {
+                local: root_b,
+                remote: "b/".into(),
+            },
+        ]);
+        let result = run_status(None, super::OutputFormat::Json, &config);
+        assert!(
+            result.is_ok(),
+            "multi-root JSON status must emit one aggregate document even when roots fail"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_init_creates_state_db_for_cli_path() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("new-root");
+        let config = AppConfig::default();
+        run_init(Some(root.clone()), None, None, &config).expect("init must run");
+        assert!(
+            root.join(".couchdb-file-sync").join("state.db").exists(),
+            "run_init must initialize the CLI path"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_daemon_rejects_zero_poll_interval() {
+        let dir = TempDir::new().unwrap();
+        let root = existing_root(&dir, "root");
+        let config = AppConfig::default();
+        let err = run_daemon(Some(root), Some(0), super::LiveMode::Poll, config)
+            .await
+            .expect_err("zero poll interval must fail before starting workers");
+        assert!(err.to_string().contains("greater than 0"), "got: {err}");
+    }
+
+    #[tokio::test]
+    async fn run_resolve_rejects_unusable_root_path() {
+        let dir = TempDir::new().unwrap();
+        let file_root = dir.path().join("not-a-directory");
+        std::fs::write(&file_root, "file").unwrap();
+        let config = AppConfig::default();
+        let result = run_resolve(Some(file_root), &config).await;
+        assert!(
+            result.is_err(),
+            "resolve must fail closed when the root cannot hold a state directory"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_sync_surfaces_connection_failure() {
+        let dir = TempDir::new().unwrap();
+        let root = existing_root(&dir, "root");
+        let mut config = AppConfig::default();
+        config.couchdb.url = "http://127.0.0.1:1".to_string();
+        let result = run_sync(Some(root), SyncMode::Apply, &config).await;
+        assert!(result.is_err(), "unreachable CouchDB must surface an error");
+    }
+
+    #[tokio::test]
+    async fn run_rebuild_remote_and_local_surface_connection_failure() {
+        let dir = TempDir::new().unwrap();
+        let root_a = existing_root(&dir, "a");
+        let root_b = existing_root(&dir, "b");
+        let mut config = AppConfig::default();
+        config.couchdb.url = "http://127.0.0.1:1".to_string();
+
+        let remote = run_rebuild_remote(Some(root_a), &config).await;
+        let local = run_rebuild_local(Some(root_b), &config).await;
+        assert!(
+            remote.is_err(),
+            "unreachable CouchDB must fail remote rebuild"
+        );
+        assert!(
+            local.is_err(),
+            "unreachable CouchDB must fail local rebuild"
+        );
+    }
+
+    #[tokio::test]
+    async fn dispatch_command_status_missing_state_db_errors() {
+        let dir = TempDir::new().unwrap();
+        let root = existing_root(&dir, "root");
+        let config = AppConfig::default();
+        let command = Commands::Status(StatusCommand {
+            path: Some(root),
+            json: false,
+        });
+        assert!(
+            dispatch_command(command, config).await.is_err(),
+            "status dispatch must propagate a missing state DB error"
+        );
+    }
+
+    #[tokio::test]
+    async fn dispatch_command_init_runs_init() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("new-root");
+        let config = AppConfig::default();
+        let command = Commands::Init(super::InitCommand {
+            path: Some(root.clone()),
+            db_url: None,
+            db_name: None,
+        });
+        dispatch_command(command, config)
+            .await
+            .expect("init dispatch must succeed");
+        assert!(root.join(".couchdb-file-sync").join("state.db").exists());
+    }
+
+    #[test]
+    fn command_enables_file_logging_only_for_mutating_commands() {
+        assert!(command_enables_file_logging(&Commands::Sync(SyncCommand {
+            path: None,
+            dry_run: false,
+        })));
+        assert!(command_enables_file_logging(&Commands::RebuildRemote(
+            RebuildRemoteCommand { path: None }
+        )));
+        assert!(command_enables_file_logging(&Commands::RebuildLocal(
+            RebuildLocalCommand { path: None }
+        )));
+        assert!(command_enables_file_logging(&Commands::Daemon(
+            DaemonCommand {
+                path: None,
+                interval: None,
+                live: false,
+            }
+        )));
+        assert!(!command_enables_file_logging(&Commands::Status(
+            StatusCommand {
+                path: None,
+                json: false,
+            }
+        )));
+        assert!(!command_enables_file_logging(&Commands::Conflicts(
+            ConflictsCommand {
+                path: None,
+                json: false,
+            }
+        )));
+        assert!(!command_enables_file_logging(&Commands::Resolve(
+            super::ResolveCommand { path: None }
+        )));
+        assert!(!command_enables_file_logging(&Commands::Install(
+            super::InstallCommand {}
+        )));
+        assert!(!command_enables_file_logging(&Commands::Uninstall(
+            super::UninstallCommand {}
+        )));
+        assert!(!command_enables_file_logging(&Commands::NotifyTest(
+            NotifyTestCommand { json: false }
+        )));
+    }
+
+    #[test]
+    fn paths_match_canonicalizes_different_spellings_of_the_same_directory() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join("dir");
+        std::fs::create_dir_all(&dir).unwrap();
+        // `dir/../dir` is a different lexical spelling that canonicalizes back
+        // to `dir`; the canonicalize arm must treat them as the same path.
+        let alias = dir.join("..").join("dir");
+        assert!(paths_match(&dir, &alias));
+        assert!(paths_match(&alias, &dir));
+    }
+
+    // ── run_sync aggregate failure handling ──────────────────────────────
+
+    #[allow(
+        clippy::fn_params_excessive_bools,
+        reason = "test helper toggles a fake server failure mode"
+    )]
+    fn spawn_sync_couch(
+        fail_save: bool,
+    ) -> (
+        String,
+        std::thread::JoinHandle<()>,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind sync couch");
+        let addr = listener.local_addr().expect("sync couch addr");
+        let shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let shutdown_thread = shutdown.clone();
+        let handle = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("sync couch runtime");
+            runtime.block_on(async move {
+                listener
+                    .set_nonblocking(true)
+                    .expect("set sync couch nonblocking");
+                let listener =
+                    tokio::net::TcpListener::from_std(listener).expect("sync couch listener");
+                loop {
+                    if shutdown_thread.load(std::sync::atomic::Ordering::SeqCst) {
+                        break;
+                    }
+                    match tokio::time::timeout(
+                        std::time::Duration::from_millis(10),
+                        listener.accept(),
+                    )
+                    .await
+                    {
+                        Ok(Ok((stream, _))) => {
+                            let service = hyper::service::service_fn(move |req| {
+                                handle_sync_couch_req(req, fail_save)
+                            });
+                            tokio::spawn(async move {
+                                let io = hyper_util::rt::TokioIo::new(stream);
+                                let _ = hyper::server::conn::http1::Builder::new()
+                                    .serve_connection(io, service)
+                                    .await;
+                            });
+                        }
+                        Ok(Err(_)) => break,
+                        Err(_elapsed) => {}
+                    }
+                }
+            });
+        });
+        (format!("http://{addr}"), handle, shutdown)
+    }
+
+    #[allow(
+        clippy::unused_async,
+        reason = "fake HTTP handlers must be async to satisfy hyper's `service_fn`"
+    )]
+    #[allow(
+        clippy::fn_params_excessive_bools,
+        reason = "test helper toggles a fake server failure mode"
+    )]
+    async fn handle_sync_couch_req(
+        req: hyper::Request<hyper::body::Incoming>,
+        fail_save: bool,
+    ) -> Result<hyper::Response<http_body_util::Full<hyper::body::Bytes>>, hyper::Error> {
+        let mut response =
+            hyper::Response::new(http_body_util::Full::new(hyper::body::Bytes::new()));
+        let path = req.uri().path().to_string();
+        match req.method().clone() {
+            hyper::Method::POST if path.ends_with("_all_docs") => {
+                *response.body_mut() = http_body_util::Full::new(hyper::body::Bytes::from_static(
+                    br#"{"total_rows":0,"offset":0,"rows":[]}"#,
+                ));
+            }
+            hyper::Method::GET if path.ends_with("_changes") => {
+                *response.body_mut() = http_body_util::Full::new(hyper::body::Bytes::from_static(
+                    br#"{"results":[],"last_seq":"0"}"#,
+                ));
+            }
+            hyper::Method::GET => {
+                *response.body_mut() =
+                    http_body_util::Full::new(hyper::body::Bytes::from_static(
+                        br#"{"uuid":"uuid-123","cluster":{"q":1,"n":1,"w":1,"r":1},"compact_running":false,"db_name":"test_db","disk_format_version":8,"doc_count":0,"doc_del_count":0,"instance_start_time":"0","purge_seq":"0","sizes":{"file":0,"external":0,"active":0},"update_seq":"0","props":{}}"#,
+                    ));
+            }
+            hyper::Method::PUT if fail_save && path.contains("prefix") => {
+                *response.status_mut() = hyper::StatusCode::INTERNAL_SERVER_ERROR;
+                *response.body_mut() = http_body_util::Full::new(hyper::body::Bytes::from_static(
+                    br#"{"error":"simulated"}"#,
+                ));
+            }
+            hyper::Method::PUT => {
+                *response.status_mut() = hyper::StatusCode::CREATED;
+                *response.body_mut() = http_body_util::Full::new(hyper::body::Bytes::from_static(
+                    br#"{"ok":true,"id":"prefix/a.txt","rev":"1-abc"}"#,
+                ));
+            }
+            _ => {
+                *response.status_mut() = hyper::StatusCode::NOT_FOUND;
+            }
+        }
+        Ok(response)
+    }
+
+    fn sync_config(base: String) -> AppConfig {
+        let mut config = AppConfig::default();
+        config.couchdb.url = base;
+        config.couchdb.database = "test_db".to_string();
+        config.couchdb.remote_path = "prefix/".to_string();
+        config
+    }
+
+    #[tokio::test]
+    async fn run_sync_clean_apply_returns_ok() {
+        let (base, server, shutdown) = spawn_sync_couch(false);
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        let config = sync_config(base);
+
+        let result = run_sync(Some(root), SyncMode::Apply, &config).await;
+        shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
+        server.join().expect("sync couch join");
+        assert!(
+            result.is_ok(),
+            "a clean apply sync must succeed, got: {:?}",
+            result.err()
+        );
+    }
+
+    #[tokio::test]
+    async fn run_sync_partial_failure_bails_with_summary() {
+        let (base, server, shutdown) = spawn_sync_couch(true);
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("a.txt"), "data").unwrap();
+        let config = sync_config(base);
+
+        let err = run_sync(Some(root), SyncMode::Apply, &config)
+            .await
+            .expect_err("a failed upload must make the aggregate run fail");
+        shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
+        server.join().expect("sync couch join");
+        assert!(
+            err.to_string().contains("Sync finished with errors"),
+            "got: {err}"
+        );
+    }
+
+    // ── Output/branch helper predicates ──────────────────────────────────
+
+    #[test]
+    fn verbose_enabled_is_true_only_for_positive_verbosity() {
+        assert!(!super::verbose_enabled(0));
+        assert!(super::verbose_enabled(1));
+        assert!(super::verbose_enabled(2));
+        assert!(super::verbose_enabled(255));
+    }
+
+    #[test]
+    fn log_level_for_maps_verbosity_to_exact_levels() {
+        let configured = couchdb_file_sync::config::LogLevel::Info;
+        assert_eq!(super::log_level_for(0, configured), configured);
+        assert_eq!(
+            super::log_level_for(1, configured),
+            couchdb_file_sync::config::LogLevel::Debug
+        );
+        assert_eq!(
+            super::log_level_for(2, configured),
+            couchdb_file_sync::config::LogLevel::Trace
+        );
+        assert_eq!(
+            super::log_level_for(9, configured),
+            couchdb_file_sync::config::LogLevel::Trace
+        );
+    }
+
+    #[test]
+    fn file_logging_enabled_matches_only_enabled() {
+        assert!(super::file_logging_enabled(super::FileLogging::Enabled));
+        assert!(!super::file_logging_enabled(super::FileLogging::Disabled));
+    }
+
+    #[test]
+    fn ansi_is_enabled_matches_only_enabled() {
+        assert!(super::ansi_is_enabled(super::AnsiMode::Enabled));
+        assert!(!super::ansi_is_enabled(super::AnsiMode::Disabled));
+    }
+
+    #[test]
+    fn is_multi_root_is_true_only_for_two_or_more_paths() {
+        assert!(!super::is_multi_root(&[]));
+        assert!(!super::is_multi_root(&[SyncPath {
+            local: PathBuf::from("/a"),
+            remote: "a/".into(),
+        }]));
+        assert!(super::is_multi_root(&[
+            SyncPath {
+                local: PathBuf::from("/a"),
+                remote: "a/".into(),
+            },
+            SyncPath {
+                local: PathBuf::from("/b"),
+                remote: "b/".into(),
+            },
+        ]));
+    }
+
+    #[test]
+    fn cli_path_is_configured_compares_exact_local_path() {
+        let config = config_with_paths(vec![SyncPath {
+            local: PathBuf::from("/configured"),
+            remote: "c/".into(),
+        }]);
+        assert!(super::cli_path_is_configured(
+            &config,
+            PathBuf::from("/configured").as_path()
+        ));
+        assert!(!super::cli_path_is_configured(
+            &config,
+            PathBuf::from("/other").as_path()
+        ));
+        assert!(!super::cli_path_is_configured(
+            &AppConfig::default(),
+            PathBuf::from("/configured").as_path()
+        ));
+    }
+
+    #[test]
+    fn should_warn_unconfigured_requires_cli_path_and_unconfigured() {
+        assert!(super::should_warn_unconfigured(true, false));
+        assert!(!super::should_warn_unconfigured(true, true));
+        assert!(!super::should_warn_unconfigured(false, false));
+        assert!(!super::should_warn_unconfigured(false, true));
     }
 }
