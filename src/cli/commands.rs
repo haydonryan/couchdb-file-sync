@@ -181,7 +181,12 @@ fn install_binary(current_exe: &Path, target_binary: &Path) -> Result<()> {
     })();
 
     if let Err(err) = staged {
-        let _ = fs::remove_file(&staging);
+        if let Err(cleanup_err) = fs::remove_file(&staging) {
+            warn!(
+                "Failed to remove staging file {} after staging error: {cleanup_err}",
+                staging.display()
+            );
+        }
         return Err(err);
     }
 
@@ -189,7 +194,12 @@ fn install_binary(current_exe: &Path, target_binary: &Path) -> Result<()> {
     // rename either fully lands or leaves the old file in place), and the
     // staged copy is cleaned up.
     if let Err(err) = fs::rename(&staging, target_binary) {
-        let _ = fs::remove_file(&staging);
+        if let Err(cleanup_err) = fs::remove_file(&staging) {
+            warn!(
+                "Failed to remove staging file {} after rename error: {cleanup_err}",
+                staging.display()
+            );
+        }
         return Err(err).with_context(|| {
             format!(
                 "Failed to atomically replace {} with staged {}",

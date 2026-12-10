@@ -729,8 +729,14 @@ impl ApplyWorker {
         .await;
 
         if let Err(e) = replace {
-            let _ = tokio::fs::remove_file(&staging).await;
-            debug!("[DOWNLOAD] Cleaned up staging file for {}", local_path);
+            match tokio::fs::remove_file(&staging).await {
+                Ok(()) => debug!("[DOWNLOAD] Cleaned up staging file for {}", local_path),
+                Err(cleanup_err) => warn!(
+                    "[DOWNLOAD] Failed to clean up staging file {} for {}: {cleanup_err}",
+                    staging.display(),
+                    local_path
+                ),
+            }
             return Err(e);
         }
 
@@ -1725,7 +1731,12 @@ impl SyncEngine {
                 Ok(None) => {}
                 Err(e) => {
                     for entry in &staged {
-                        let _ = tokio::fs::remove_file(&entry.staging).await;
+                        if let Err(cleanup_err) = tokio::fs::remove_file(&entry.staging).await {
+                            warn!(
+                                "Failed to remove staging file {} during rebuild cleanup: {cleanup_err}",
+                                entry.staging.display()
+                            );
+                        }
                     }
                     return Err(e);
                 }
@@ -3210,7 +3221,12 @@ impl SyncEngine {
             f.sync_all().await?;
         }
         if let Err(e) = tokio::fs::rename(&staging, &target).await {
-            let _ = tokio::fs::remove_file(&staging).await;
+            if let Err(cleanup_err) = tokio::fs::remove_file(&staging).await {
+                warn!(
+                    "Failed to remove staging file {} after rename error: {cleanup_err}",
+                    staging.display()
+                );
+            }
             return Err(e.into());
         }
         Ok(candidate)
