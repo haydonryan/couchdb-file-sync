@@ -71,14 +71,14 @@ walkdir = "3.1"
 fs4 = "1.1"
 
 # Random generation
-rand = "0.10.4"
+rand = "0.10.5"
 
 [dev-dependencies]
 tempfile = "3.27"
 tokio-test = "0.4"
 hyper = { version = "1.13", features = ["server", "http1"] }
 http-body-util = "0.1.5"
-hyper-util = { version = "0.1.21", features = ["tokio"] }
+hyper-util = { version = "0.1.22", features = ["tokio"] }
 parking_lot = "0.13"
 
 [lints.rust]
