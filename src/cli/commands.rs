@@ -4,7 +4,7 @@ use crate::config::{
     default_user_config_file,
 };
 use crate::couchdb::{ChangeFeedEntry, ChangesFeed, CouchDb};
-use crate::local::{AsyncFileWatcher, LocalDb, SyncIdentityCheck, compute_file_hash};
+use crate::local::{AsyncFileWatcher, LocalDb, SyncIdentityCheck, compute_file_hash_blocking};
 use crate::matrix::{MatrixNotifier, NOTIFY_TEST_MESSAGE};
 use crate::models::{
     Change, ChangeType, Conflict, CouchRev, DatabaseName, ExpectedRemote, FileState, IgnoreMatcher,
@@ -31,6 +31,8 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::mpsc;
 use tracing::{error, info, warn};
+
+pub use crate::cli::init::init;
 
 // CLONE_DENSITY audit: daemon workers and notification builders take owned
 // `AppConfig`/credential snapshots because spawned tasks and per-channel
@@ -84,99 +86,6 @@ pub enum OutputFormat {
     Json,
     /// Human-readable text.
     Human,
-}
-
-/// Initialize a new sync directory.
-///
-/// # Errors
-///
-/// Returns an error if the embedded config template cannot be read or the
-/// initial ignore file cannot be written.
-pub fn init(
-    path: &Path,
-    _db_url: Option<String>,
-    _db_name: Option<String>,
-    path_configured: PathConfigured,
-) -> Result<()> {
-    info!(
-        "Initializing CouchDB File Sync directory: {}",
-        path.display()
-    );
-
-    let new_db_path = path.join(".couchdb-file-sync").join("state.db");
-    let old_db_path = path.join(".couchfs").join("state.db");
-    if new_db_path.exists() || old_db_path.exists() {
-        println!(
-            "✓ Already initialized (state database exists) in {}",
-            path.display()
-        );
-        return Ok(());
-    }
-
-    // Create directory if it doesn't exist
-    if !path.exists() {
-        std::fs::create_dir_all(path)?;
-    }
-
-    // Create .couchdb-file-sync subdirectory for state
-    let state_dir = path.join(".couchdb-file-sync");
-    std::fs::create_dir_all(&state_dir)?;
-
-    // Create .sync-ignore if it doesn't exist
-    let sync_ignore = path.join(".sync-ignore");
-    if !sync_ignore.exists() {
-        let default_ignore = r"# CouchDB File Sync ignore patterns
-# Add files/directories to ignore (gitignore-style syntax)
-
-# CouchDB File Sync internal files
-.couchdb-file-sync/
-.couchfs/
-couchdb-file-sync.yaml
-couchfs.yaml
-
-# Common build artifacts
-*.log
-*.tmp
-*.swp
-*~
-.DS_Store
-Thumbs.db
-
-# Version control
-.git/
-.svn/
-.hg/
-
-# IDE
-.idea/
-.vscode/
-*.iml
-
-# Dependencies
-node_modules/
-target/
-";
-        std::fs::write(&sync_ignore, default_ignore)?;
-    }
-
-    // Create initial database
-    let db_path = state_dir.join("state.db");
-    let local_db = LocalDb::open(&db_path)?;
-    drop(local_db);
-
-    println!("✓ Initialized CouchDB File Sync in {}", path.display());
-    println!("  State database: {}", db_path.display());
-    println!("  Ignore file: {}", sync_ignore.display());
-    println!();
-    println!("Next steps:");
-    if path_configured == PathConfigured::Configured {
-        println!("  1. Run: couchdb-file-sync sync {}", path.display());
-    } else {
-        println!("  1. Add this path to your config file (couchdb-file-sync.yaml) under `paths`");
-        println!("  2. Run: couchdb-file-sync sync {}", path.display());
-    }
-
-    Ok(())
 }
 
 /// Install a user-scoped systemd service for this binary.
@@ -2500,7 +2409,9 @@ async fn handle_local_change(
     let current_hash = if touched.contains(change.path()) {
         match change.change_type() {
             ChangeType::Created | ChangeType::Modified => {
-                compute_file_hash(&engine.root_dir().join(change.path())).ok()
+                compute_file_hash_blocking(&engine.root_dir().join(change.path()))
+                    .await
+                    .ok()
             }
             ChangeType::Deleted => None,
         }
@@ -2584,7 +2495,7 @@ async fn handle_remote_change(
             // matches the stored sync-time mtime.
             let local_content_match = match (&state, local_meta.as_ref()) {
                 (Some(s), Some(_)) => {
-                    if compute_file_hash(&file_path)? == s.hash {
+                    if compute_file_hash_blocking(&file_path).await? == s.hash {
                         triage::ContentMatch::Matches
                     } else {
                         triage::ContentMatch::Differs
@@ -2610,7 +2521,7 @@ async fn handle_remote_change(
                         Some(s) => s,
                         None => FileState {
                             path: local_rel.clone(),
-                            hash: compute_file_hash(&file_path)?,
+                            hash: compute_file_hash_blocking(&file_path).await?,
                             size: file_path.metadata().map_or(0, |m| m.len()),
                             modified_at: local_mtime.unwrap_or_else(Utc::now),
                             couch_rev: None,
@@ -2685,7 +2596,7 @@ async fn apply_live_remote_write(
         // authoritative: only bytes matching exactly what we wrote are treated
         // as our own echo; same-bucket edits with different bytes (including
         // mtime-preserving writes) sync.
-        if let Ok(hash) = compute_file_hash(&file_path) {
+        if let Ok(hash) = compute_file_hash_blocking(&file_path).await {
             touched.mark_content(local_rel, hash);
         }
     } else {
@@ -5377,11 +5288,12 @@ mod tests {
 
     // ── init / install helpers ────────────────────────────────────────────
 
-    #[test]
-    fn init_fresh_directory_creates_state_db_and_default_ignore() {
+    #[tokio::test]
+    async fn init_fresh_directory_creates_state_db_and_default_ignore() {
         let dir = TempDir::new().unwrap();
         let root = dir.path().join("sync-root");
         init(&root, None, None, PathConfigured::Configured)
+            .await
             .expect("init must create a fresh sync directory");
 
         assert!(
@@ -5396,14 +5308,16 @@ mod tests {
         assert!(ignore.contains("node_modules/"));
     }
 
-    #[test]
-    fn init_returns_early_when_new_state_db_already_exists() {
+    #[tokio::test]
+    async fn init_returns_early_when_new_state_db_already_exists() {
         let dir = TempDir::new().unwrap();
         let root = dir.path().join("sync-root");
         std::fs::create_dir_all(root.join(".couchdb-file-sync")).unwrap();
         std::fs::write(root.join(".couchdb-file-sync").join("state.db"), "sentinel").unwrap();
 
-        init(&root, None, None, PathConfigured::Configured).unwrap();
+        init(&root, None, None, PathConfigured::Configured)
+            .await
+            .unwrap();
 
         assert!(
             !root.join(".sync-ignore").exists(),
@@ -5416,14 +5330,16 @@ mod tests {
         );
     }
 
-    #[test]
-    fn init_returns_early_when_only_legacy_state_db_exists() {
+    #[tokio::test]
+    async fn init_returns_early_when_only_legacy_state_db_exists() {
         let dir = TempDir::new().unwrap();
         let root = dir.path().join("sync-root");
         std::fs::create_dir_all(root.join(".couchfs")).unwrap();
         std::fs::write(root.join(".couchfs").join("state.db"), "legacy").unwrap();
 
-        init(&root, None, None, PathConfigured::Configured).unwrap();
+        init(&root, None, None, PathConfigured::Configured)
+            .await
+            .unwrap();
 
         assert!(
             !root.join(".sync-ignore").exists(),
@@ -5432,14 +5348,16 @@ mod tests {
         assert!(root.join(".couchfs").join("state.db").exists());
     }
 
-    #[test]
-    fn init_preserves_existing_custom_ignore_file() {
+    #[tokio::test]
+    async fn init_preserves_existing_custom_ignore_file() {
         let dir = TempDir::new().unwrap();
         let root = dir.path().join("sync-root");
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join(".sync-ignore"), "# custom\nsecret/\n").unwrap();
 
-        init(&root, None, None, PathConfigured::Configured).unwrap();
+        init(&root, None, None, PathConfigured::Configured)
+            .await
+            .unwrap();
 
         assert_eq!(
             std::fs::read_to_string(root.join(".sync-ignore")).unwrap(),
