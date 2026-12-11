@@ -203,7 +203,7 @@ pub(crate) mod tests {
             hash: "rhash".into(),
             size: 10,
             modified_at: chrono::Utc::now(),
-            couch_rev: CouchRev::new(rev).unwrap_or_default(),
+            couch_rev: CouchRev::new(rev).expect("test conflict revision must be non-empty"),
             deleted: false,
         };
         Conflict::new(path.into(), local_state, remote_state)

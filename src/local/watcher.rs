@@ -238,9 +238,17 @@ impl FileWatcher {
 
     /// Get path relative to root
     fn relative_path(&self, path: &Path) -> Option<PathBuf> {
-        path.strip_prefix(self.root_dir.as_path())
-            .ok()
-            .map(std::path::Path::to_path_buf)
+        path.strip_prefix(self.root_dir.as_path()).map_or_else(
+            |_| {
+                debug!(
+                    "Watcher event path {:?} is outside the sync root {:?}; ignoring it",
+                    path,
+                    self.root_dir.as_path()
+                );
+                None
+            },
+            |relative| Some(relative.to_path_buf()),
+        )
     }
 
     /// Return the root-relative path as a UTF-8 string, or `None` when it
@@ -269,10 +277,18 @@ impl FileWatcher {
 /// rather than be treated as syncable content.
 fn is_ignore_file_event(event: &DebouncedEvent, ignore_files: &[PathBuf], root: &Path) -> bool {
     ignore_files.iter().any(|ignore_file| {
-        event
-            .paths
-            .iter()
-            .any(|path| path.strip_prefix(root).ok() == Some(ignore_file.as_path()))
+        event.paths.iter().any(|path| {
+            path.strip_prefix(root).map_or_else(
+                |_| {
+                    debug!(
+                        "Watcher event path {:?} is outside the sync root {:?}; ignoring it",
+                        path, root
+                    );
+                    false
+                },
+                |relative| relative == ignore_file.as_path(),
+            )
+        })
     })
 }
 

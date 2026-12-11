@@ -53,6 +53,15 @@ fn is_system_doc_id(id: &str) -> bool {
     id.starts_with("_design/") || id.starts_with("_local/")
 }
 
+/// Read an HTTP error body, surfacing a body-read failure in the diagnostic
+/// instead of silently substituting an empty string.
+async fn read_error_body(response: reqwest::Response) -> String {
+    match response.text().await {
+        Ok(body) => body,
+        Err(error) => format!("<failed to read response body: {error}>"),
+    }
+}
+
 /// Result of one orphan-chunk collection pass.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ChunkCollectionResult {
@@ -517,11 +526,13 @@ impl CouchDb {
                 }
             })
             .await?;
-        Ok(body
-            .get("uuid")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default()
-            .to_string())
+        let uuid = body.get("uuid").and_then(|v| v.as_str()).ok_or_else(|| {
+            anyhow::anyhow!(
+                "database info for '{db}' carries no uuid; cannot establish sync identity",
+                db = self.db_name
+            )
+        })?;
+        Ok(uuid.to_string())
     }
 
     /// Create a `CouchDb` instance for testing without connecting to a real server.
@@ -762,25 +773,32 @@ impl CouchDb {
         })?;
 
         let delete_time = file_doc.delete_time();
-        let entry = if file_doc.deleted {
-            ChangeFeedEntry {
-                change: Change::remote_deleted(file_doc.id, Some(delete_time), file_doc.rev),
-                seq: seq_to_string(&row.seq),
-            }
-        } else {
-            let mtime = file_doc.modified_at();
-            let rev = file_doc.rev.unwrap_or_default();
-            ChangeFeedEntry {
-                change: Change::remote_modified(
-                    file_doc.id,
-                    String::new(),
-                    file_doc.size,
-                    mtime,
-                    rev,
-                ),
-                seq: seq_to_string(&row.seq),
-            }
-        };
+        let entry =
+            if file_doc.deleted {
+                ChangeFeedEntry {
+                    change: Change::remote_deleted(file_doc.id, Some(delete_time), file_doc.rev),
+                    seq: seq_to_string(&row.seq),
+                }
+            } else {
+                let mtime = file_doc.modified_at();
+                let rev = file_doc.rev.filter(|rev| !rev.is_empty()).unwrap_or_else(|| {
+                    warn!(
+                        "File document `{}` in changes feed has no revision; treating it as legacy",
+                        file_doc.id
+                    );
+                    String::new()
+                });
+                ChangeFeedEntry {
+                    change: Change::remote_modified(
+                        file_doc.id,
+                        String::new(),
+                        file_doc.size,
+                        mtime,
+                        rev,
+                    ),
+                    seq: seq_to_string(&row.seq),
+                }
+            };
         Ok(Some(entry))
     }
 
@@ -941,9 +959,14 @@ impl CouchDb {
             }
             // A one-shot transient failure: fail this call and clear the path
             // so the next call (reconciliation retry) succeeds.
-            if let Ok(mut once) = state.save_errors_once.lock()
-                && once.remove(&doc.id)
-            {
+            let transient_save = {
+                let mut once = state
+                    .save_errors_once
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                once.remove(&doc.id)
+            };
+            if transient_save {
                 anyhow::bail!(
                     "simulated transient save failure for {doc_id}",
                     doc_id = doc.id
@@ -996,9 +1019,14 @@ impl CouchDb {
         if let Some(state) = &self.test_state {
             // A one-shot transient failure: fail this call and clear the path
             // so the next call (reconciliation retry) succeeds.
-            if let Ok(mut once) = state.delete_errors_once.lock()
-                && once.remove(path)
-            {
+            let transient_delete = {
+                let mut once = state
+                    .delete_errors_once
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                once.remove(path)
+            };
+            if transient_delete {
                 anyhow::bail!("simulated transient delete failure for {path}");
             }
             self.test_write_calls
@@ -1094,20 +1122,20 @@ impl CouchDb {
                 .map(|doc| {
                     let mtime = doc.modified_at();
                     let delete_time = doc.delete_time();
-                    let rev = doc.rev;
                     let id = doc.id;
                     let size = doc.size;
                     let deleted = doc.deleted;
+                    let rev = doc.rev;
                     if deleted {
                         Change::remote_deleted(id, Some(delete_time), rev)
                     } else {
-                        Change::remote_modified(
-                            id,
-                            String::new(),
-                            size,
-                            mtime,
-                            rev.unwrap_or_default(),
-                        )
+                        let rev = rev.filter(|rev| !rev.is_empty()).unwrap_or_else(|| {
+                            warn!(
+                                "Existing file document `{id}` has no revision; treating it as legacy"
+                            );
+                            String::new()
+                        });
+                        Change::remote_modified(id, String::new(), size, mtime, rev)
                     }
                 })
                 .collect();
@@ -1241,7 +1269,7 @@ impl CouchDb {
                     return Ok(None);
                 }
                 if !status.is_success() {
-                    let body = response.text().await.unwrap_or_default();
+                    let body = read_error_body(response).await;
                     return Err(couch_rs::error::CouchError::new(
                         format!("Failed to fetch chunk {chunk_id}: {status} - {body}"),
                         status,
@@ -1307,7 +1335,14 @@ impl CouchDb {
                 }
                 probe.leave();
             }
-            return Ok(state.contents.get(&doc.id).cloned().unwrap_or_default());
+            return match state.contents.get(&doc.id).cloned() {
+                Some(content) => Ok(content),
+                None if doc.size == 0 => Ok(Vec::new()),
+                None => anyhow::bail!(
+                    "test state has no seeded content for nonempty file {}",
+                    doc.id
+                ),
+            };
         }
 
         if doc.children.is_empty() {
@@ -1389,10 +1424,13 @@ impl CouchDb {
     /// Generate a unique chunk ID
     fn generate_chunk_id() -> String {
         use std::time::{SystemTime, UNIX_EPOCH};
-        let timestamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
+        let timestamp = match SystemTime::now().duration_since(UNIX_EPOCH) {
+            Ok(duration) => duration.as_nanos(),
+            Err(error) => {
+                warn!("System clock is before the UNIX epoch: {error}; using zero timestamp");
+                0
+            }
+        };
         // Generate a base36-like ID similar to Obsidian LiveSync
         format!("h:{:x}{:x}", timestamp, rand::random::<u32>())
     }
@@ -1424,7 +1462,7 @@ impl CouchDb {
                     .await?;
                 let status = response.status();
                 if !status.is_success() {
-                    let body = response.text().await.unwrap_or_default();
+                    let body = read_error_body(response).await;
                     return Err(couch_rs::error::CouchError::new(
                         format!("Failed to save chunk {}: {status} - {body}", chunk.id),
                         status,
@@ -1555,7 +1593,7 @@ impl CouchDb {
                 if status.is_success() {
                     Ok(())
                 } else {
-                    let body = response.text().await.unwrap_or_default();
+                    let body = read_error_body(response).await;
                     warn!("Failed to delete {}: {status} - {body}", id);
                     Err(couch_rs::error::CouchError::new(
                         format!("Failed to delete {id}: {status} - {body}"),
@@ -2222,6 +2260,7 @@ mod tests {
                     .expect("set fake couch nonblocking");
                 let listener =
                     tokio::net::TcpListener::from_std(listener).expect("fake couch tokio listener");
+                let mut connections = tokio::task::JoinSet::new();
                 loop {
                     if shutdown_thread.load(std::sync::atomic::Ordering::SeqCst) {
                         break;
@@ -2235,7 +2274,7 @@ mod tests {
                             let service = hyper::service::service_fn(move |req| {
                                 handle_fake_couch_req(req, status)
                             });
-                            tokio::spawn(async move {
+                            connections.spawn(async move {
                                 let io = hyper_util::rt::TokioIo::new(stream);
                                 let _ = hyper::server::conn::http1::Builder::new()
                                     .serve_connection(io, service)
@@ -2246,6 +2285,7 @@ mod tests {
                         Err(_elapsed) => {} // no connection yet; re-check shutdown
                     }
                 }
+                crate::drain_connection_tasks(connections).await;
             });
         });
         (base_db_url, conn_count, handle, shutdown)
@@ -2395,6 +2435,7 @@ mod tests {
                     .expect("set traversal couch nonblocking");
                 let listener = tokio::net::TcpListener::from_std(listener)
                     .expect("traversal couch tokio listener");
+                let mut connections = tokio::task::JoinSet::new();
                 loop {
                     if shutdown_thread.load(std::sync::atomic::Ordering::SeqCst) {
                         break;
@@ -2406,7 +2447,7 @@ mod tests {
                             let service = hyper::service::service_fn(move |req| {
                                 handle_traversal_req(req, victim.clone(), paths.clone())
                             });
-                            tokio::spawn(async move {
+                            connections.spawn(async move {
                                 let io = hyper_util::rt::TokioIo::new(stream);
                                 let _ = hyper::server::conn::http1::Builder::new()
                                     .serve_connection(io, service)
@@ -2417,6 +2458,7 @@ mod tests {
                         Err(_elapsed) => {}
                     }
                 }
+                crate::drain_connection_tasks(connections).await;
             });
         });
         (base_db_url, victim_accessed, paths, handle, shutdown)
@@ -2657,6 +2699,7 @@ mod tests {
                     .expect("set scripted couch nonblocking");
                 let listener =
                     tokio::net::TcpListener::from_std(listener).expect("scripted couch listener");
+                let mut connections = tokio::task::JoinSet::new();
                 loop {
                     if shutdown_thread.load(std::sync::atomic::Ordering::SeqCst) {
                         break;
@@ -2674,7 +2717,7 @@ mod tests {
                                     handle_scripted_req(req, &script, &requests, &writes).await
                                 }
                             });
-                            tokio::spawn(async move {
+                            connections.spawn(async move {
                                 let io = hyper_util::rt::TokioIo::new(stream);
                                 let _ = hyper::server::conn::http1::Builder::new()
                                     .serve_connection(io, service)
@@ -2685,6 +2728,7 @@ mod tests {
                         Err(_elapsed) => {}
                     }
                 }
+                crate::drain_connection_tasks(connections).await;
             });
         });
         (
@@ -2722,15 +2766,21 @@ mod tests {
         ) {
             let collected = http_body_util::BodyExt::collect(body).await;
             let body_bytes = collected.map_or(Vec::new(), |b| b.to_bytes().to_vec());
-            if let Ok(mut w) = writes.lock() {
-                w.insert(
+            writes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(
                     format!("{:?} {}", parts.method, parts.uri),
                     String::from_utf8_lossy(&body_bytes).to_string(),
                 );
-            }
         }
 
-        let step = script.lock().map_or(None, |mut s| s.pop_front());
+        let step = {
+            let mut script = script
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            script.pop_front()
+        };
         let (status, body_text, delay_ms) = match step {
             Some(ScriptedStep::Respond { status, body }) => (status, body, 0),
             Some(ScriptedStep::StallThen {
@@ -3224,6 +3274,7 @@ mod tests {
                     .expect("set fake changes nonblocking");
                 let listener = tokio::net::TcpListener::from_std(listener)
                     .expect("fake changes tokio listener");
+                let mut connections = tokio::task::JoinSet::new();
                 loop {
                     if shutdown_thread.load(std::sync::atomic::Ordering::SeqCst) {
                         break;
@@ -3234,7 +3285,7 @@ mod tests {
                             let service = hyper::service::service_fn(move |req| {
                                 handle_fake_changes_couch_req(req, docs.clone())
                             });
-                            tokio::spawn(async move {
+                            connections.spawn(async move {
                                 let io = hyper_util::rt::TokioIo::new(stream);
                                 let _ = hyper::server::conn::http1::Builder::new()
                                     .serve_connection(io, service)
@@ -3245,6 +3296,7 @@ mod tests {
                         Err(_) => {}
                     }
                 }
+                crate::drain_connection_tasks(connections).await;
             });
         });
         (format!("http://{addr}"), handle, shutdown)
@@ -3277,7 +3329,7 @@ mod tests {
                         serde_json::json!({
                             "id": d.id,
                             "key": d.id,
-                            "value": { "rev": d.rev.clone().unwrap_or_default() },
+                            "value": { "rev": d.rev.clone().expect("fixture document revision") },
                             "doc": d,
                         })
                     })
@@ -3297,8 +3349,9 @@ mod tests {
                             (k == "since").then(|| v.to_string())
                         })
                     })
-                    .and_then(|s| s.parse::<u64>().ok())
-                    .unwrap_or(0);
+                    .expect("fake changes request must carry a since parameter")
+                    .parse::<u64>()
+                    .expect("fake changes since parameter must be a valid sequence");
                 let rows: Vec<serde_json::Value> = docs
                     .iter()
                     .enumerate()
@@ -3307,7 +3360,7 @@ mod tests {
                         serde_json::json!({
                             "seq": ((i as u64) + 1).to_string(),
                             "id": d.id,
-                            "changes": [{ "rev": d.rev.clone().unwrap_or_default() }],
+                            "changes": [{ "rev": d.rev.clone().expect("fixture document revision") }],
                             "deleted": d.deleted,
                             "doc": d,
                         })
@@ -3377,6 +3430,7 @@ mod tests {
                     .expect("set fake raw changes nonblocking");
                 let listener = tokio::net::TcpListener::from_std(listener)
                     .expect("fake raw changes tokio listener");
+                let mut connections = tokio::task::JoinSet::new();
                 loop {
                     if shutdown_thread.load(std::sync::atomic::Ordering::SeqCst) {
                         break;
@@ -3387,7 +3441,7 @@ mod tests {
                             let service = hyper::service::service_fn(move |req| {
                                 handle_fake_raw_changes_couch_req(req, rows.clone())
                             });
-                            tokio::spawn(async move {
+                            connections.spawn(async move {
                                 let io = hyper_util::rt::TokioIo::new(stream);
                                 let _ = hyper::server::conn::http1::Builder::new()
                                     .serve_connection(io, service)
@@ -3398,6 +3452,7 @@ mod tests {
                         Err(_) => {}
                     }
                 }
+                crate::drain_connection_tasks(connections).await;
             });
         });
         (format!("http://{addr}"), handle, shutdown)
@@ -3429,8 +3484,9 @@ mod tests {
                             (k == "since").then(|| v.to_string())
                         })
                     })
-                    .and_then(|s| s.parse::<u64>().ok())
-                    .unwrap_or(0);
+                    .expect("fake changes request must carry a since parameter")
+                    .parse::<u64>()
+                    .expect("fake changes since parameter must be a valid sequence");
                 let results: Vec<serde_json::Value> = rows
                     .iter()
                     .enumerate()
@@ -3501,6 +3557,7 @@ mod tests {
                     .expect("set fake racing nonblocking");
                 let listener = tokio::net::TcpListener::from_std(listener)
                     .expect("fake racing tokio listener");
+                let mut connections = tokio::task::JoinSet::new();
                 loop {
                     if shutdown_thread.load(std::sync::atomic::Ordering::SeqCst) {
                         break;
@@ -3516,7 +3573,7 @@ mod tests {
                                     listing_called.clone(),
                                 )
                             });
-                            tokio::spawn(async move {
+                            connections.spawn(async move {
                                 let io = hyper_util::rt::TokioIo::new(stream);
                                 let _ = hyper::server::conn::http1::Builder::new()
                                     .serve_connection(io, service)
@@ -3527,6 +3584,7 @@ mod tests {
                         Err(_) => {}
                     }
                 }
+                crate::drain_connection_tasks(connections).await;
             });
         });
         (format!("http://{addr}"), handle, shutdown)
@@ -3560,7 +3618,7 @@ mod tests {
                         serde_json::json!({
                             "id": d.id,
                             "key": d.id,
-                            "value": { "rev": d.rev.clone().unwrap_or_default() },
+                            "value": { "rev": d.rev.clone().expect("fixture document revision") },
                             "doc": d,
                         })
                     })
@@ -3580,8 +3638,9 @@ mod tests {
                             (k == "since").then(|| v.to_string())
                         })
                     })
-                    .and_then(|s| s.parse::<u64>().ok())
-                    .unwrap_or(0);
+                    .expect("fake changes request must carry a since parameter")
+                    .parse::<u64>()
+                    .expect("fake changes since parameter must be a valid sequence");
                 let rows: Vec<serde_json::Value> = state
                     .feed
                     .iter()
@@ -3590,7 +3649,7 @@ mod tests {
                         serde_json::json!({
                             "seq": seq.to_string(),
                             "id": d.id,
-                            "changes": [{ "rev": d.rev.clone().unwrap_or_default() }],
+                            "changes": [{ "rev": d.rev.clone().expect("fixture document revision") }],
                             "deleted": d.deleted,
                             "doc": d,
                         })
@@ -3743,6 +3802,7 @@ mod tests {
                     .expect("set recorded nonblocking");
                 let listener = tokio::net::TcpListener::from_std(listener)
                     .expect("recorded changes tokio listener");
+                let mut connections = tokio::task::JoinSet::new();
                 loop {
                     if shutdown_thread.load(std::sync::atomic::Ordering::SeqCst) {
                         break;
@@ -3754,7 +3814,7 @@ mod tests {
                             let service = hyper::service::service_fn(move |req| {
                                 handle_recorded_changes_couch_req(req, recorded.clone(), cap)
                             });
-                            tokio::spawn(async move {
+                            connections.spawn(async move {
                                 let io = hyper_util::rt::TokioIo::new(stream);
                                 let _ = hyper::server::conn::http1::Builder::new()
                                     .serve_connection(io, service)
@@ -3765,6 +3825,7 @@ mod tests {
                         Err(_) => {}
                     }
                 }
+                crate::drain_connection_tasks(connections).await;
             });
         });
         (format!("http://{addr}"), recorded, handle, shutdown)
@@ -3794,8 +3855,8 @@ mod tests {
                     (k == key).then(|| v.to_string())
                 })
             };
-            let feed = param("feed").unwrap_or_default();
-            let timeout = param("timeout").unwrap_or_default();
+            let feed = param("feed").expect("recorded changes request must carry a feed parameter");
+            let timeout = param("timeout").unwrap_or_else(String::new);
             recorded.lock().push((feed.clone(), timeout.clone()));
             if feed == "longpoll" {
                 let wait = timeout
@@ -4383,6 +4444,7 @@ mod tests {
                     .expect("set fake couch nonblocking");
                 let listener =
                     tokio::net::TcpListener::from_std(listener).expect("fake couch tokio listener");
+                let mut connections = tokio::task::JoinSet::new();
                 loop {
                     if shutdown_thread.load(std::sync::atomic::Ordering::SeqCst) {
                         break;
@@ -4394,7 +4456,7 @@ mod tests {
                             let service = hyper::service::service_fn(move |req| {
                                 handle_tombstone_couch_req(req, now_ms, delete_count_thread.clone())
                             });
-                            tokio::spawn(async move {
+                            connections.spawn(async move {
                                 let io = hyper_util::rt::TokioIo::new(stream);
                                 let _ = hyper::server::conn::http1::Builder::new()
                                     .serve_connection(io, service)
@@ -4405,6 +4467,7 @@ mod tests {
                         Err(_elapsed) => {}
                     }
                 }
+                crate::drain_connection_tasks(connections).await;
             });
         });
         (base_db_url, conn_count, delete_count, handle, shutdown)
@@ -4523,6 +4586,7 @@ mod tests {
                     .expect("set fake chunk couch nonblocking");
                 let listener =
                     tokio::net::TcpListener::from_std(listener).expect("fake chunk couch listener");
+                let mut connections = tokio::task::JoinSet::new();
                 loop {
                     if shutdown_thread.load(std::sync::atomic::Ordering::SeqCst) {
                         break;
@@ -4538,7 +4602,7 @@ mod tests {
                                     handle_fake_missing_chunk_req(req, &file_id, &chunk_id).await
                                 }
                             });
-                            tokio::spawn(async move {
+                            connections.spawn(async move {
                                 let io = hyper_util::rt::TokioIo::new(stream);
                                 let _ = hyper::server::conn::http1::Builder::new()
                                     .serve_connection(io, service)
@@ -4549,6 +4613,7 @@ mod tests {
                         Err(_elapsed) => {}
                     }
                 }
+                crate::drain_connection_tasks(connections).await;
             });
         });
         (base_db_url, handle, shutdown)
@@ -4645,6 +4710,7 @@ mod tests {
                     .expect("set fake content couch nonblocking");
                 let listener =
                     tokio::net::TcpListener::from_std(listener).expect("fake content couch listener");
+                let mut connections = tokio::task::JoinSet::new();
                 loop {
                     if shutdown_thread.load(std::sync::atomic::Ordering::SeqCst) {
                         break;
@@ -4660,7 +4726,7 @@ mod tests {
                                     handle_fake_content_req(req, &file_docs, &chunks).await
                                 }
                             });
-                            tokio::spawn(async move {
+                            connections.spawn(async move {
                                 let io = hyper_util::rt::TokioIo::new(stream);
                                 let _ = hyper::server::conn::http1::Builder::new()
                                     .serve_connection(io, service)
@@ -4671,6 +4737,7 @@ mod tests {
                         Err(_elapsed) => {}
                     }
                 }
+                crate::drain_connection_tasks(connections).await;
             });
         });
         (base_db_url, handle, shutdown)
@@ -4922,6 +4989,7 @@ mod tests {
                     .expect("set fake store couch nonblocking");
                 let listener =
                     tokio::net::TcpListener::from_std(listener).expect("fake store couch listener");
+                let mut connections = tokio::task::JoinSet::new();
                 loop {
                     if shutdown_thread.load(std::sync::atomic::Ordering::SeqCst) {
                         break;
@@ -4933,7 +5001,7 @@ mod tests {
                                 let store = store.clone();
                                 async move { handle_fake_chunk_store_req(req, store).await }
                             });
-                            tokio::spawn(async move {
+                            connections.spawn(async move {
                                 let io = hyper_util::rt::TokioIo::new(stream);
                                 let _ = hyper::server::conn::http1::Builder::new()
                                     .serve_connection(io, service)
@@ -4944,6 +5012,7 @@ mod tests {
                         Err(_elapsed) => {}
                     }
                 }
+                crate::drain_connection_tasks(connections).await;
             });
         });
         (base_db_url, handle, shutdown)
@@ -5237,6 +5306,7 @@ mod tests {
                     .expect("set failing store couch nonblocking");
                 let listener = tokio::net::TcpListener::from_std(listener)
                     .expect("failing store couch listener");
+                let mut connections = tokio::task::JoinSet::new();
                 loop {
                     if shutdown_thread.load(std::sync::atomic::Ordering::SeqCst) {
                         break;
@@ -5252,7 +5322,7 @@ mod tests {
                                     handle_fake_failing_chunk_store_req(req, store, remaining).await
                                 }
                             });
-                            tokio::spawn(async move {
+                            connections.spawn(async move {
                                 let io = hyper_util::rt::TokioIo::new(stream);
                                 let _ = hyper::server::conn::http1::Builder::new()
                                     .serve_connection(io, service)
@@ -5263,6 +5333,7 @@ mod tests {
                         Err(_elapsed) => {}
                     }
                 }
+                crate::drain_connection_tasks(connections).await;
             });
         });
         (base_db_url, store, handle, shutdown)
@@ -5388,6 +5459,7 @@ mod tests {
                     .expect("set orphan collection fake couch nonblocking");
                 let listener = tokio::net::TcpListener::from_std(listener)
                     .expect("orphan collection tokio listener");
+                let mut connections = tokio::task::JoinSet::new();
                 loop {
                     if shutdown_thread.load(std::sync::atomic::Ordering::SeqCst) {
                         break;
@@ -5411,7 +5483,7 @@ mod tests {
                                     .await
                                 }
                             });
-                            tokio::spawn(async move {
+                            connections.spawn(async move {
                                 let io = hyper_util::rt::TokioIo::new(stream);
                                 let _ = hyper::server::conn::http1::Builder::new()
                                     .serve_connection(io, service)
@@ -5422,6 +5494,7 @@ mod tests {
                         Err(_elapsed) => {}
                     }
                 }
+                crate::drain_connection_tasks(connections).await;
             });
         });
         (base_db_url, delete_count, handle, shutdown)
@@ -5610,6 +5683,7 @@ mod tests {
                     .expect("set json couch nonblocking");
                 let listener =
                     tokio::net::TcpListener::from_std(listener).expect("json couch listener");
+                let mut connections = tokio::task::JoinSet::new();
                 loop {
                     if shutdown_thread.load(std::sync::atomic::Ordering::SeqCst) {
                         break;
@@ -5619,7 +5693,7 @@ mod tests {
                             let service = hyper::service::service_fn(move |req| {
                                 handle_json_couch_req(req, status, body)
                             });
-                            tokio::spawn(async move {
+                            connections.spawn(async move {
                                 let io = hyper_util::rt::TokioIo::new(stream);
                                 let _ = hyper::server::conn::http1::Builder::new()
                                     .serve_connection(io, service)
@@ -5630,6 +5704,7 @@ mod tests {
                         Err(_elapsed) => {}
                     }
                 }
+                crate::drain_connection_tasks(connections).await;
             });
         });
         (base_db_url, handle, shutdown)
@@ -5678,6 +5753,7 @@ mod tests {
                     .expect("set save couch nonblocking");
                 let listener =
                     tokio::net::TcpListener::from_std(listener).expect("save couch listener");
+                let mut connections = tokio::task::JoinSet::new();
                 loop {
                     if shutdown_thread.load(std::sync::atomic::Ordering::SeqCst) {
                         break;
@@ -5688,7 +5764,7 @@ mod tests {
                             let service = hyper::service::service_fn(move |req| {
                                 handle_save_couch_req(req, fail_first, fail_status, count.clone())
                             });
-                            tokio::spawn(async move {
+                            connections.spawn(async move {
                                 let io = hyper_util::rt::TokioIo::new(stream);
                                 let _ = hyper::server::conn::http1::Builder::new()
                                     .serve_connection(io, service)
@@ -5699,6 +5775,7 @@ mod tests {
                         Err(_elapsed) => {}
                     }
                 }
+                crate::drain_connection_tasks(connections).await;
             });
         });
         (base_db_url, handle, shutdown, count)
@@ -5785,6 +5862,21 @@ mod tests {
         server.join().expect("json couch join");
         assert!(
             format!("{err:#}").contains("does not exist"),
+            "got: {err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn get_db_uuid_without_uuid_surfaces_explicit_error() {
+        let (base, server, shutdown) = spawn_json_couch(200, r#"{"db_name":"test_db"}"#);
+        let db = CouchDb::new_read_only(&base, None, None, "test_db", "", 30, 3)
+            .await
+            .expect("read-only client");
+        let err = db.get_db_uuid().await.expect_err("missing uuid must error");
+        shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
+        server.join().expect("json couch join");
+        assert!(
+            format!("{err:#}").contains("carries no uuid"),
             "got: {err:#}"
         );
     }
@@ -5883,6 +5975,7 @@ mod tests {
                     .expect("set post couch nonblocking");
                 let listener =
                     tokio::net::TcpListener::from_std(listener).expect("post couch listener");
+                let mut connections = tokio::task::JoinSet::new();
                 loop {
                     if shutdown_thread.load(std::sync::atomic::Ordering::SeqCst) {
                         break;
@@ -5893,7 +5986,7 @@ mod tests {
                             let service = hyper::service::service_fn(move |req| {
                                 handle_count_post_req(req, count.clone())
                             });
-                            tokio::spawn(async move {
+                            connections.spawn(async move {
                                 let io = hyper_util::rt::TokioIo::new(stream);
                                 let _ = hyper::server::conn::http1::Builder::new()
                                     .serve_connection(io, service)
@@ -5904,6 +5997,7 @@ mod tests {
                         Err(_elapsed) => {}
                     }
                 }
+                crate::drain_connection_tasks(connections).await;
             });
         });
         (base_db_url, handle, shutdown, count)
@@ -6029,6 +6123,7 @@ mod tests {
                     .expect("set sequence couch nonblocking");
                 let listener =
                     tokio::net::TcpListener::from_std(listener).expect("sequence couch listener");
+                let mut connections = tokio::task::JoinSet::new();
                 loop {
                     if shutdown_thread.load(std::sync::atomic::Ordering::SeqCst) {
                         break;
@@ -6045,7 +6140,7 @@ mod tests {
                                     count.clone(),
                                 )
                             });
-                            tokio::spawn(async move {
+                            connections.spawn(async move {
                                 let io = hyper_util::rt::TokioIo::new(stream);
                                 let _ = hyper::server::conn::http1::Builder::new()
                                     .serve_connection(io, service)
@@ -6056,6 +6151,7 @@ mod tests {
                         Err(_elapsed) => {}
                     }
                 }
+                crate::drain_connection_tasks(connections).await;
             });
         });
         (base_db_url, handle, shutdown, count)
@@ -6104,6 +6200,7 @@ mod tests {
                     .expect("set ping couch nonblocking");
                 let listener =
                     tokio::net::TcpListener::from_std(listener).expect("ping couch listener");
+                let mut connections = tokio::task::JoinSet::new();
                 loop {
                     if shutdown_thread.load(std::sync::atomic::Ordering::SeqCst) {
                         break;
@@ -6113,7 +6210,7 @@ mod tests {
                             let service = hyper::service::service_fn(move |req| {
                                 handle_ping_couch_req(req, all_docs_status)
                             });
-                            tokio::spawn(async move {
+                            connections.spawn(async move {
                                 let io = hyper_util::rt::TokioIo::new(stream);
                                 let _ = hyper::server::conn::http1::Builder::new()
                                     .serve_connection(io, service)
@@ -6124,6 +6221,7 @@ mod tests {
                         Err(_elapsed) => {}
                     }
                 }
+                crate::drain_connection_tasks(connections).await;
             });
         });
         (base_db_url, handle, shutdown)
@@ -6275,6 +6373,7 @@ mod tests {
                     .expect("set auth couch nonblocking");
                 let listener =
                     tokio::net::TcpListener::from_std(listener).expect("auth couch listener");
+                let mut connections = tokio::task::JoinSet::new();
                 loop {
                     if shutdown_thread.load(std::sync::atomic::Ordering::SeqCst) {
                         break;
@@ -6285,7 +6384,7 @@ mod tests {
                             let service = hyper::service::service_fn(move |req| {
                                 handle_auth_couch_req(req, auth.clone())
                             });
-                            tokio::spawn(async move {
+                            connections.spawn(async move {
                                 let io = hyper_util::rt::TokioIo::new(stream);
                                 let _ = hyper::server::conn::http1::Builder::new()
                                     .serve_connection(io, service)
@@ -6296,6 +6395,7 @@ mod tests {
                         Err(_elapsed) => {}
                     }
                 }
+                crate::drain_connection_tasks(connections).await;
             });
         });
         (base_db_url, handle, shutdown, auth_header)
@@ -6310,7 +6410,14 @@ mod tests {
         auth_header: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     ) -> Result<hyper::Response<http_body_util::Full<hyper::body::Bytes>>, hyper::Error> {
         if let Some(value) = req.headers().get("Authorization") {
-            *auth_header.lock().unwrap() = Some(value.to_str().unwrap_or_default().to_string());
+            *auth_header
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(
+                value
+                    .to_str()
+                    .expect("Authorization header must be valid ASCII")
+                    .to_string(),
+            );
         }
         let mut response =
             hyper::Response::new(http_body_util::Full::new(hyper::body::Bytes::new()));
@@ -6368,6 +6475,7 @@ mod tests {
                     .expect("set all-docs couch nonblocking");
                 let listener =
                     tokio::net::TcpListener::from_std(listener).expect("all-docs couch listener");
+                let mut connections = tokio::task::JoinSet::new();
                 loop {
                     if shutdown_thread.load(std::sync::atomic::Ordering::SeqCst) {
                         break;
@@ -6375,7 +6483,7 @@ mod tests {
                     match tokio::time::timeout(Duration::from_millis(10), listener.accept()).await {
                         Ok(Ok((stream, _))) => {
                             let service = hyper::service::service_fn(handle_all_docs_couch_req);
-                            tokio::spawn(async move {
+                            connections.spawn(async move {
                                 let io = hyper_util::rt::TokioIo::new(stream);
                                 let _ = hyper::server::conn::http1::Builder::new()
                                     .serve_connection(io, service)
@@ -6386,6 +6494,7 @@ mod tests {
                         Err(_elapsed) => {}
                     }
                 }
+                crate::drain_connection_tasks(connections).await;
             });
         });
         (base_db_url, handle, shutdown)

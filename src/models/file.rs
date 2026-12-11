@@ -5,6 +5,7 @@ use couch_rs::document::TypedCouchDocument;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::fmt;
+use tracing::debug;
 
 /// Official Obsidian `LiveSync` marks LZ-compressed chunk data with this leading
 /// marker (`\u000eLZ\u001d`). This tool does not implement the decompressor, so
@@ -48,6 +49,20 @@ impl CouchRev {
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+
+    /// Resolve the revision recorded for a remote record.
+    ///
+    /// A missing or empty revision is a legacy/external record with no usable
+    /// revision. The fallback default revision is recorded explicitly and
+    /// logged at debug level so it cannot silently masquerade as a
+    /// server-assigned revision.
+    #[must_use]
+    pub fn from_remote(rev: Option<&str>) -> Self {
+        rev.and_then(Self::new).unwrap_or_else(|| {
+            debug!("Remote record has no revision; recording the default revision");
+            Self::default()
+        })
     }
 }
 
@@ -472,11 +487,7 @@ pub struct RemoteState {
 impl From<FileDoc> for RemoteState {
     fn from(doc: FileDoc) -> Self {
         let modified_at = doc.modified_at();
-        let couch_rev = doc
-            .rev
-            .as_deref()
-            .and_then(CouchRev::new)
-            .unwrap_or_default();
+        let couch_rev = CouchRev::from_remote(doc.rev.as_deref());
         Self {
             hash: doc.hash,
             size: doc.size,

@@ -1,6 +1,7 @@
 use crate::models::{Change, ChangeType, ExpectedRemote, FileState};
 use chrono::{DateTime, Utc};
 use std::collections::{HashMap, HashSet};
+use tracing::{debug, warn};
 
 /// Whether the on-disk content hash matches the stored hash.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -141,7 +142,14 @@ pub fn polluted_state_repairs(
 /// Parse the generation number from a `CouchDB` revision (`N-hash`).
 #[must_use]
 pub fn rev_generation(rev: &str) -> Option<u64> {
-    rev.split('-').next().and_then(|g| g.parse().ok())
+    let generation = rev.split('-').next()?;
+    generation.parse().map_or_else(
+        |_| {
+            debug!("Revision '{rev}' has no parseable generation");
+            None
+        },
+        Some,
+    )
 }
 
 /// Whether a remote deletion is newer than our last sync.
@@ -362,11 +370,20 @@ fn triage_remote_delete(
 ) {
     let relative_path = local_path.trim_start_matches('/');
     let file_path = root_dir.join(relative_path);
-    let local_mtime = file_path
-        .metadata()
-        .ok()
-        .and_then(|m| m.modified().ok())
-        .map(Into::into);
+    let local_mtime = match crate::local::metadata_if_present_blocking(&file_path) {
+        Ok(Some(metadata)) => match metadata.modified() {
+            Ok(mtime) => Some(mtime.into()),
+            Err(error) => {
+                warn!("Failed to read mtime for {}: {error}", file_path.display());
+                None
+            }
+        },
+        Ok(None) => None,
+        Err(error) => {
+            warn!("Failed to inspect {}: {error}", file_path.display());
+            None
+        }
+    };
     match arbitrate_remote_delete(
         stored_state,
         rc.rev(),

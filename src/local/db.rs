@@ -6,7 +6,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use tracing::info;
+use tracing::{info, warn};
 
 /// Local `SQLite` database for state tracking
 #[derive(Debug)]
@@ -199,10 +199,21 @@ impl LocalDb {
     /// for a `NULL`/absent value or an unparseable string.
     fn string_to_fingerprint(s: &str) -> Option<crate::models::ChangeFingerprint> {
         let (secs, nanos) = s.split_once(':')?;
-        Some(crate::models::ChangeFingerprint {
-            secs: secs.parse().ok()?,
-            nanos: nanos.parse().ok()?,
-        })
+        let secs = match secs.parse::<i64>() {
+            Ok(secs) => secs,
+            Err(error) => {
+                warn!("Stored change fingerprint seconds '{secs}' are invalid: {error}");
+                return None;
+            }
+        };
+        let nanos = match nanos.parse::<i64>() {
+            Ok(nanos) => nanos,
+            Err(error) => {
+                warn!("Stored change fingerprint nanoseconds '{nanos}' are invalid: {error}");
+                return None;
+            }
+        };
+        Some(crate::models::ChangeFingerprint { secs, nanos })
     }
 
     /// Get file state by path
@@ -902,7 +913,7 @@ fn row_to_conflict(row: &rusqlite::Row<'_>) -> rusqlite::Result<Conflict> {
         hash: row.get(4)?,
         size: u64::try_from(row.get::<_, i64>(5)?).unwrap_or(0),
         modified_at: row.get(6)?,
-        couch_rev: CouchRev::new(row.get::<_, String>(7)?.as_str()).unwrap_or_default(),
+        couch_rev: CouchRev::from_remote(Some(row.get::<_, String>(7)?.as_str())),
         deleted: row.get(10)?,
     };
 

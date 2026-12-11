@@ -4,7 +4,10 @@ use crate::config::{
     default_user_config_file,
 };
 use crate::couchdb::{ChangeFeedEntry, ChangesFeed, CouchDb};
-use crate::local::{AsyncFileWatcher, LocalDb, SyncIdentityCheck, compute_file_hash_blocking};
+use crate::local::{
+    AsyncFileWatcher, LocalDb, SyncIdentityCheck, compute_file_hash_blocking, metadata_if_present,
+    metadata_len,
+};
 use crate::matrix::{MatrixNotifier, NOTIFY_TEST_MESSAGE};
 use crate::models::{
     Change, ChangeType, Conflict, CouchRev, DatabaseName, ExpectedRemote, FileState, IgnoreMatcher,
@@ -1691,12 +1694,14 @@ async fn reconcile_live_remote_cursor(
     if let Err(e) = engine.sync().await {
         warn!("Live reconciliation failed: {}", e);
     }
-    let seq = engine
-        .get_checkpoint()
-        .await
-        .ok()
-        .flatten()
-        .map_or_else(|| remote_cursor.checkpoint().to_string(), |cp| cp.last_seq);
+    let seq = match engine.get_checkpoint().await {
+        Ok(Some(checkpoint)) => checkpoint.last_seq,
+        Ok(None) => remote_cursor.checkpoint().to_string(),
+        Err(error) => {
+            warn!("Failed to read checkpoint during cursor recovery: {error}");
+            remote_cursor.checkpoint().to_string()
+        }
+    };
     let cursor = RemoteFeedCursor::new(seq);
     let ack = cursor.checkpoint().to_string();
     *remote_cursor = cursor;
@@ -2419,9 +2424,13 @@ async fn handle_local_change(
     let current_hash = if touched.contains(change.path()) {
         match change.change_type() {
             ChangeType::Created | ChangeType::Modified => {
-                compute_file_hash_blocking(&engine.root_dir().join(change.path()))
-                    .await
-                    .ok()
+                match compute_file_hash_blocking(&engine.root_dir().join(change.path())).await {
+                    Ok(hash) => Some(hash),
+                    Err(error) => {
+                        warn!("Could not hash touched path {}: {error}", change.path());
+                        None
+                    }
+                }
             }
             ChangeType::Deleted => None,
         }
@@ -2496,10 +2505,11 @@ async fn handle_remote_change(
             // local edit.
             let state = engine.get_file_state(&local_rel).await?;
             let file_path = engine.root_dir().join(&local_rel);
-            let local_meta = tokio::fs::metadata(&file_path).await.ok();
+            let local_meta = metadata_if_present(&file_path).await?;
             let local_mtime = local_meta
                 .as_ref()
-                .and_then(|meta| meta.modified().ok())
+                .map(std::fs::Metadata::modified)
+                .transpose()?
                 .map(Into::into);
             // Same-mtime content edits must be protected even when the mtime
             // matches the stored sync-time mtime.
@@ -2527,27 +2537,14 @@ async fn handle_remote_change(
                     touched.mark_absent(&local_rel);
                 }
                 triage::RemoteDeleteVerdict::Conflict => {
-                    let local_state = match state {
-                        Some(s) => s,
-                        None => FileState {
-                            path: local_rel.clone(),
-                            hash: compute_file_hash_blocking(&file_path).await?,
-                            size: file_path.metadata().map_or(0, |m| m.len()),
-                            modified_at: local_mtime.unwrap_or_else(Utc::now),
-                            couch_rev: None,
-                            last_sync_at: Utc::now(),
-                            change_fingerprint: file_path
-                                .metadata()
-                                .ok()
-                                .as_ref()
-                                .and_then(crate::models::ChangeFingerprint::from_metadata),
-                        },
-                    };
+                    let local_state =
+                        local_state_for_conflict(state, &file_path, &local_rel, local_mtime)
+                            .await?;
                     let remote_state = RemoteState {
                         hash: String::new(),
                         size: 0,
                         modified_at: change.mtime().copied().unwrap_or_else(Utc::now),
-                        couch_rev: change.rev().and_then(CouchRev::new).unwrap_or_default(),
+                        couch_rev: CouchRev::from_remote(change.rev()),
                         deleted: true,
                     };
                     engine
@@ -2569,6 +2566,32 @@ async fn handle_remote_change(
     Ok(())
 }
 
+/// Build the local state recorded for a remote-delete conflict, reusing the
+/// stored state when present and inspecting the on-disk file only when it is
+/// absent.
+async fn local_state_for_conflict(
+    state: Option<FileState>,
+    file_path: &Path,
+    local_rel: &str,
+    local_mtime: Option<DateTime<Utc>>,
+) -> Result<FileState> {
+    if let Some(state) = state {
+        return Ok(state);
+    }
+    let local_metadata = metadata_if_present(file_path).await?;
+    Ok(FileState {
+        path: local_rel.to_string(),
+        hash: compute_file_hash_blocking(file_path).await?,
+        size: local_metadata.as_ref().map_or(0, metadata_len),
+        modified_at: local_mtime.unwrap_or_else(Utc::now),
+        couch_rev: None,
+        last_sync_at: Utc::now(),
+        change_fingerprint: local_metadata
+            .as_ref()
+            .and_then(crate::models::ChangeFingerprint::from_metadata),
+    })
+}
+
 /// Apply a remote create/modify to the local tree, arbitrating against any
 /// concurrent local edit and recording the installed content identity only
 /// after a successful write.
@@ -2579,15 +2602,16 @@ async fn apply_live_remote_write(
     change: &Change,
 ) -> Result<()> {
     let file_path = engine.root_dir().join(local_rel);
-    let local_meta = tokio::fs::metadata(&file_path).await.ok();
+    let local_meta = metadata_if_present(&file_path).await?;
     let local_presence = if local_meta.is_some() {
         triage::LocalPresence::Present
     } else {
         triage::LocalPresence::Absent
     };
-    let local_mtime_val = local_meta
-        .and_then(|meta| meta.modified().ok())
-        .unwrap_or_else(SystemTime::now);
+    let local_mtime_val = match local_meta.as_ref() {
+        Some(meta) => meta.modified()?,
+        None => SystemTime::now(),
+    };
     let local_mtime = DateTime::<Utc>::from(local_mtime_val);
 
     // Arbitrate using the authoritative CouchDB revision (remote side)
@@ -6046,6 +6070,7 @@ mod tests {
                     .expect("set db info couch nonblocking");
                 let listener =
                     tokio::net::TcpListener::from_std(listener).expect("db info couch listener");
+                let mut connections = tokio::task::JoinSet::new();
                 loop {
                     if shutdown_thread.load(std::sync::atomic::Ordering::SeqCst) {
                         break;
@@ -6055,7 +6080,7 @@ mod tests {
                             let service = hyper::service::service_fn(move |req| {
                                 handle_db_info_couch_req(req, uuid)
                             });
-                            tokio::spawn(async move {
+                            connections.spawn(async move {
                                 let io = hyper_util::rt::TokioIo::new(stream);
                                 let _ = hyper::server::conn::http1::Builder::new()
                                     .serve_connection(io, service)
@@ -6066,6 +6091,7 @@ mod tests {
                         Err(_elapsed) => {}
                     }
                 }
+                crate::drain_connection_tasks(connections).await;
             });
         });
         (base_db_url, handle, shutdown)
@@ -6189,6 +6215,7 @@ mod tests {
                     .expect("set changes couch nonblocking");
                 let listener =
                     tokio::net::TcpListener::from_std(listener).expect("changes couch listener");
+                let mut connections = tokio::task::JoinSet::new();
                 loop {
                     if shutdown_thread.load(std::sync::atomic::Ordering::SeqCst) {
                         break;
@@ -6196,7 +6223,7 @@ mod tests {
                     match tokio::time::timeout(Duration::from_millis(10), listener.accept()).await {
                         Ok(Ok((stream, _))) => {
                             let service = hyper::service::service_fn(handle_changes_couch_req);
-                            tokio::spawn(async move {
+                            connections.spawn(async move {
                                 let io = hyper_util::rt::TokioIo::new(stream);
                                 let _ = hyper::server::conn::http1::Builder::new()
                                     .serve_connection(io, service)
@@ -6207,6 +6234,7 @@ mod tests {
                         Err(_elapsed) => {}
                     }
                 }
+                crate::drain_connection_tasks(connections).await;
             });
         });
         (base_db_url, handle, shutdown)
@@ -6573,6 +6601,7 @@ mod tests {
                     .expect("set daemon couch nonblocking");
                 let listener =
                     tokio::net::TcpListener::from_std(listener).expect("daemon couch listener");
+                let mut connections = tokio::task::JoinSet::new();
                 loop {
                     if shutdown_thread.load(std::sync::atomic::Ordering::SeqCst) {
                         break;
@@ -6584,7 +6613,7 @@ mod tests {
                             let service = hyper::service::service_fn(move |req| {
                                 handle_daemon_couch_req(req, index.clone(), delete.clone())
                             });
-                            tokio::spawn(async move {
+                            connections.spawn(async move {
                                 let io = hyper_util::rt::TokioIo::new(stream);
                                 let _ = hyper::server::conn::http1::Builder::new()
                                     .serve_connection(io, service)
@@ -6595,6 +6624,7 @@ mod tests {
                         Err(_elapsed) => {}
                     }
                 }
+                crate::drain_connection_tasks(connections).await;
             });
         });
         (base_db_url, handle, shutdown, index_count, delete_count)
