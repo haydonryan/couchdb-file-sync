@@ -6315,6 +6315,10 @@ mod tests {
             .expect("watcher must emit a change")
             .expect("change present");
         assert_eq!(change.path(), "new.txt");
+        assert!(
+            !change.path().is_empty(),
+            "macOS FSEvents root-directory event must not become an empty-path change"
+        );
 
         drop(rx);
         // A further event is needed so the loop attempts a send to the closed
