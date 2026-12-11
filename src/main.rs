@@ -836,6 +836,21 @@ mod tests {
     /// so env-var-dependent tests must be serialized.
     static ENV_LOCK: Mutex<()> = Mutex::new(());
 
+    /// Abort and join fake-server connection tasks so a panic inside a
+    /// connection handler surfaces instead of being dropped with its
+    /// `JoinHandle`.
+    async fn drain_connection_tasks(mut tasks: tokio::task::JoinSet<()>) {
+        tasks.abort_all();
+        while let Some(joined) = tasks.join_next().await {
+            if let Err(error) = joined {
+                assert!(
+                    error.is_cancelled(),
+                    "fake server connection task failed: {error}"
+                );
+            }
+        }
+    }
+
     /// Helper to run an env-dependent test with a saved HOME.
     #[allow(
         unsafe_code,
@@ -845,7 +860,9 @@ mod tests {
     where
         F: FnOnce(),
     {
-        let _guard = ENV_LOCK.lock().unwrap();
+        let _guard = ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let old_home = std::env::var_os("HOME");
         let old_xdg = std::env::var_os("XDG_CONFIG_HOME");
         // Avoid letting a previous test's XDG_CONFIG_HOME leak through
@@ -1633,7 +1650,9 @@ mod tests {
     fn cli_reads_db_env_vars_when_not_provided_on_cli() {
         // argy sources `env`-declared options from the environment when the
         // CLI value is absent.
-        let _guard = ENV_LOCK.lock().unwrap();
+        let _guard = ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         // SAFETY: ENV_LOCK serializes env mutation; no concurrent test reads or writes env vars.
         unsafe {
             std::env::set_var("COUCHDB_FILE_SYNC_DB_URL", "https://env.example.com:5984");
@@ -1766,7 +1785,9 @@ mod tests {
         reason = "test mutates config env vars under ENV_LOCK; std::env::set_var is unsafe in edition 2024"
     )]
     fn load_config_cli_wins_over_env_precedence() {
-        let _guard = ENV_LOCK.lock().unwrap();
+        let _guard = ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let old_url = std::env::var_os("COUCHDB_FILE_SYNC__COUCHDB__URL");
         let old_user = std::env::var_os("COUCHDB_FILE_SYNC__COUCHDB__AUTH__USERNAME");
         let old_pass = std::env::var_os("COUCHDB_FILE_SYNC__COUCHDB__AUTH__PASSWORD");
@@ -2102,6 +2123,7 @@ mod tests {
                     .expect("set sync couch nonblocking");
                 let listener =
                     tokio::net::TcpListener::from_std(listener).expect("sync couch listener");
+                let mut connections = tokio::task::JoinSet::new();
                 loop {
                     if shutdown_thread.load(std::sync::atomic::Ordering::SeqCst) {
                         break;
@@ -2116,7 +2138,7 @@ mod tests {
                             let service = hyper::service::service_fn(move |req| {
                                 handle_sync_couch_req(req, fail_save)
                             });
-                            tokio::spawn(async move {
+                            connections.spawn(async move {
                                 let io = hyper_util::rt::TokioIo::new(stream);
                                 let _ = hyper::server::conn::http1::Builder::new()
                                     .serve_connection(io, service)
@@ -2127,6 +2149,7 @@ mod tests {
                         Err(_elapsed) => {}
                     }
                 }
+                drain_connection_tasks(connections).await;
             });
         });
         (format!("http://{addr}"), handle, shutdown)

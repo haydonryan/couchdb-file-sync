@@ -140,9 +140,14 @@ impl IgnoreMatcher {
     /// warning and skipping them (used by internal/legacy callers).
     #[must_use]
     pub fn from_content(content: &str) -> Self {
-        Self {
-            patterns: Self::parse_patterns(content, ParseMode::Lenient).unwrap_or_default(),
-        }
+        let patterns = match Self::parse_patterns(content, ParseMode::Lenient) {
+            Ok(patterns) => patterns,
+            Err(error) => {
+                warn!("Failed to parse ignore patterns leniently: {error}");
+                Vec::new()
+            }
+        };
+        Self { patterns }
     }
 
     /// Append patterns parsed strictly from `content` to this matcher.

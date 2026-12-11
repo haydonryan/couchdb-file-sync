@@ -1,7 +1,7 @@
 use crate::couchdb::CouchDb;
 use crate::local::{
     LocalDb, RemoteRebuildJournal, Scanner, compute_bytes_hash, compute_file_hash,
-    compute_file_hash_blocking, metadata_len,
+    compute_file_hash_blocking, metadata_if_present, metadata_len,
 };
 use crate::models::{
     Change, ChangeFingerprint, ChangeType, Checkpoint, Conflict, CouchRev, DownloadCount,
@@ -452,14 +452,7 @@ impl ApplyWorker {
     ) -> Result<(usize, Option<String>)> {
         let file_path = self.root_dir.join_contained(local_path)?;
         let metadata = tokio::fs::metadata(&file_path).await?;
-        let mtime = u64::try_from(
-            metadata
-                .modified()?
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis(),
-        )
-        .unwrap_or(0);
+        let mtime = file_mtime_millis(&metadata, &file_path)?;
 
         debug!("[UPLOAD] File path: {:?}", file_path);
         debug!("[UPLOAD] Size: {} bytes", metadata.len());
@@ -1097,6 +1090,31 @@ async fn apply_download_batch(
     }
 
     Ok(())
+}
+
+/// Convert a file metadata snapshot's modification time to milliseconds since
+/// the UNIX epoch, logging clock-skew fallbacks instead of silently defaulting.
+fn file_mtime_millis(metadata: &std::fs::Metadata, file_path: &Path) -> Result<u64> {
+    let millis = metadata
+        .modified()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or_else(
+            |error| {
+                warn!(
+                    "File mtime is before the UNIX epoch for {:?}: {error}; recording 0 ms",
+                    file_path
+                );
+                0
+            },
+            |duration| duration.as_millis(),
+        );
+    Ok(u64::try_from(millis).unwrap_or_else(|_| {
+        warn!(
+            "File mtime exceeds the u64 millisecond range for {:?}; recording u64::MAX",
+            file_path
+        );
+        u64::MAX
+    }))
 }
 
 impl SyncEngine {
@@ -2618,10 +2636,7 @@ impl SyncEngine {
                 hash: remote_hash,
                 size: remote_content.len() as u64,
                 modified_at: remote_modified_at,
-                couch_rev: CouchRev::new(
-                    remote_doc.rev.as_deref().unwrap_or(CouchRev::DEFAULT_REV),
-                )
-                .unwrap_or_default(),
+                couch_rev: CouchRev::from_remote(remote_doc.rev.as_deref()),
                 deleted: remote_doc.deleted,
             };
             debug!("  REMOTE STATE:");
@@ -2650,11 +2665,11 @@ impl SyncEngine {
             let local_path = self.couchdb.get_local_path(rc.path());
             let file_path = self.root_dir.join_contained(&local_path)?;
             let stored_state = stored_states.get(&local_path);
-            let local_meta = tokio::fs::metadata(&file_path).await.ok();
-            let local_mtime = local_meta
-                .as_ref()
-                .and_then(|m| m.modified().ok())
-                .map(Into::into);
+            let local_meta = metadata_if_present(&file_path).await?;
+            let local_mtime = match local_meta.as_ref() {
+                Some(metadata) => Some(metadata.modified()?.into()),
+                None => None,
+            };
             let local_present = local_meta.is_some();
             // Protect same-mtime/preserved-mtime content edits: when the on-disk
             // mtime matches the stored sync-time mtime, still compare content so
@@ -2706,7 +2721,7 @@ impl SyncEngine {
                         hash: String::new(),
                         size: 0,
                         modified_at: rc.mtime().copied().unwrap_or_else(Utc::now),
-                        couch_rev: rc.rev().and_then(CouchRev::new).unwrap_or_default(),
+                        couch_rev: CouchRev::from_remote(rc.rev()),
                         deleted: true,
                     };
                     conflicts.push(Conflict::new(local_path, local_state, remote_state));
@@ -2738,11 +2753,7 @@ impl SyncEngine {
             // Remote state from the tombstone/edit document. Capture the owned
             // metadata fields before moving `doc.hash` into the remote state.
             let modified_at = doc.modified_at();
-            let couch_rev = doc
-                .rev
-                .as_deref()
-                .and_then(CouchRev::new)
-                .unwrap_or_default();
+            let couch_rev = CouchRev::from_remote(doc.rev.as_deref());
             let size = doc.size;
             let deleted = doc.deleted;
             let remote_hash = if doc.hash.is_empty() {
@@ -2772,7 +2783,7 @@ impl SyncEngine {
                 hash: String::new(),
                 size: 0,
                 modified_at: rc.mtime().copied().unwrap_or_else(Utc::now),
-                couch_rev: rc.rev().and_then(CouchRev::new).unwrap_or_default(),
+                couch_rev: CouchRev::from_remote(rc.rev()),
                 deleted: true,
             }
         };
@@ -2927,11 +2938,7 @@ impl SyncEngine {
         }
         // Remote edited since our last sync → record a delete/edit conflict.
         let modified_at = remote_doc.modified_at();
-        let couch_rev = remote_doc
-            .rev
-            .as_deref()
-            .and_then(CouchRev::new)
-            .unwrap_or_default();
+        let couch_rev = CouchRev::from_remote(remote_doc.rev.as_deref());
         let size = remote_doc.size;
         let remote_hash = if remote_doc.hash.is_empty() {
             compute_bytes_hash(&self.couchdb.get_file_content(&remote_path).await?)
@@ -3142,8 +3149,7 @@ impl SyncEngine {
             hash,
             size: content.len() as u64,
             modified_at,
-            couch_rev: CouchRev::new(doc.rev.as_deref().unwrap_or(CouchRev::DEFAULT_REV))
-                .unwrap_or_default(),
+            couch_rev: CouchRev::from_remote(doc.rev.as_deref()),
             deleted: doc.deleted,
         }))
     }
@@ -5047,6 +5053,7 @@ mod tests {
                     .expect("set stateful couch nonblocking");
                 let listener =
                     tokio::net::TcpListener::from_std(listener).expect("stateful couch tokio listener");
+                let mut connections = tokio::task::JoinSet::new();
                 loop {
                     if shutdown_thread.load(std::sync::atomic::Ordering::SeqCst) {
                         break;
@@ -5064,7 +5071,7 @@ mod tests {
                                 let store = store.clone();
                                 async move { handle_stateful_couch_req(req, store, fail_delete).await }
                             });
-                            tokio::spawn(async move {
+                            connections.spawn(async move {
                                 let io = hyper_util::rt::TokioIo::new(stream);
                                 let _ = hyper::server::conn::http1::Builder::new()
                                     .serve_connection(io, service)
@@ -5075,6 +5082,7 @@ mod tests {
                         Err(_elapsed) => {} // no connection yet; re-check shutdown
                     }
                 }
+                crate::drain_connection_tasks(connections).await;
             });
         });
         (base_db_url, handle, shutdown)
@@ -8922,7 +8930,7 @@ mod tests {
             hash: hash.to_string(),
             size: 0,
             modified_at: Utc::now(),
-            couch_rev: CouchRev::new(rev).unwrap_or_default(),
+            couch_rev: CouchRev::new(rev).expect("test snapshot revision must be non-empty"),
             deleted,
         }
     }
@@ -9894,7 +9902,8 @@ mod tests {
                 hash: "remote".to_string(),
                 size: 3,
                 modified_at: Utc::now(),
-                couch_rev: CouchRev::new("2-abc").unwrap_or_default(),
+                couch_rev: CouchRev::new("2-abc")
+                    .expect("test conflict revision must be non-empty"),
                 deleted: false,
             },
         );
