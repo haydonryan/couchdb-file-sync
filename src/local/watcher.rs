@@ -370,6 +370,14 @@ fn should_ignore(path: &Path, matcher: &IgnoreMatcher, root: &Path) -> bool {
         return true; // Ignore if not under root
     };
 
+    // A root-directory event strips to an empty root-relative path. macOS
+    // FSEvents emits such an event for the watched root itself; it is not a
+    // syncable file, and forwarding it would emit an empty-path change.
+    if relative.as_os_str().is_empty() {
+        trace!("Ignoring root-directory watcher event: {}", path.display());
+        return true;
+    }
+
     // Check ignore patterns
     if matcher.should_ignore(relative) {
         trace!("Ignoring path: {}", path.display());
@@ -523,6 +531,16 @@ mod tests {
         let root = Path::new("/root");
         let path = Path::new("/other/file.txt");
         assert!(should_ignore(path, &matcher, root));
+    }
+
+    #[test]
+    fn test_should_ignore_root_directory_event() {
+        let matcher = IgnoreMatcher::empty();
+        let root = Path::new("/root");
+        // macOS FSEvents emits a root-directory event whose path is the root
+        // itself. strip_prefix(root) yields the empty path, which must never
+        // become a syncable change.
+        assert!(should_ignore(root, &matcher, root));
     }
 
     #[test]
@@ -733,6 +751,36 @@ mod tests {
         process_event(event, &sender, &matcher, root);
 
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn test_process_event_root_directory_events_emit_no_change() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(10);
+        let sender = EventSender::new(tx, tokio::sync::mpsc::channel(1).0, Duration::from_secs(1));
+        let matcher = IgnoreMatcher::empty();
+        let root = Path::new("/root");
+
+        // macOS FSEvents reports the watched root as a directory event.
+        // Filtering it prevents an empty root-relative path from being
+        // forwarded as a change (the failure in
+        // `run_local_watcher_emits_a_change_and_exits_when_consumer_closes`).
+        for kind in [
+            EventKind::Create(CreateKind::Folder),
+            EventKind::Modify(ModifyKind::Any),
+            EventKind::Remove(RemoveKind::Any),
+        ] {
+            process_event(
+                debounced_event(kind, vec![PathBuf::from("/root")]),
+                &sender,
+                &matcher,
+                root,
+            );
+        }
+
+        assert!(
+            rx.try_recv().is_err(),
+            "root-directory events must not emit any watcher event"
+        );
     }
 
     // -----------------------------------------------------------------------
