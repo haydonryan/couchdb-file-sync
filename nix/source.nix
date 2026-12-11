@@ -8,7 +8,7 @@
 # repository); the single crate's Cargo files are consumed.
 rustPlatform.buildRustPackage {
   pname = "couchdb-file-sync";
-  version = "0.5.0";
+  version = "0.6.0";
 
   inherit src;
 

@@ -6,6 +6,9 @@ default:
 build:
     cargo build --workspace
 
+semver:
+    cargo semver-checks check-release --baseline-rev "$(git describe --tags --abbrev=0)"
+
 check:
     cargo check --workspace
     cargo fmt --all -- --check

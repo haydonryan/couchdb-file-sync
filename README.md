@@ -20,6 +20,12 @@ A Rust-based filesystem-to-CouchDB synchronization engine with bidirectional syn
 | ❌ | **Live Mode** | Optional filesystem watcher + CouchDB changes feed for low-latency sync |
 | ⚠️ | **Detailed Sync Logs** | `sync` and `daemon` write detailed logs to `$XDG_STATE_HOME/couchdb-file-sync/couchdb-file-sync.log` by default (override via `logging.file`) |
 
+## Release notes
+
+Breaking API changes are documented in [CHANGELOG.md](CHANGELOG.md). v0.6.0 is
+a major release from v0.5.0; it records the ten breaking checks reported by
+`cargo-semver-checks`.
+
 ## Installation
 
 ### From Source
@@ -100,6 +106,12 @@ git config core.hooksPath .githooks
 
 The repository pins Rust 1.100.1 in `rust-toolchain.toml`, including the `clippy` and
 `rustfmt` components; rustup selects it automatically for cargo commands run in the checkout.
+
+### Semver checks
+
+`just semver` compares the working tree against the latest release tag with
+`cargo-semver-checks`, reporting breaking API changes and the release type they
+require.
 
 ### Undefined-behavior checks (Miri)
 

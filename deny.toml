@@ -14,11 +14,8 @@ allow = [
   "CC0-1.0",
   "CDLA-Permissive-2.0",
   "ISC",
-  "MPL-2.0",
-  "OpenSSL",
   "Zlib",
   "Unicode-3.0",
-  "0BSD",
   "Unlicense",
 ]
 confidence-threshold = 0.8
