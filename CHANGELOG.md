@@ -1,5 +1,13 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+
+- Upgraded `rusqlite` to 0.44 and adapted the `CouchRev` and `FileSize`
+  `ToSql` implementations to the new `Assign`-based `to_sql` signature, so the
+  dependency-upgrade CI job no longer fails its post-upgrade checks.
+
 ## [0.6.0] - 2026-12-11
 
 This major release carries ten breaking API checks reported by
