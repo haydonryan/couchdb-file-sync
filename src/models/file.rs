@@ -90,8 +90,8 @@ impl fmt::Display for CouchRev {
 
 // Allow CouchRev to be stored in SQLite
 impl rusqlite::types::ToSql for CouchRev {
-    fn to_sql(&self) -> rusqlite::Result<rusqlite::types::ToSqlOutput<'_>> {
-        Ok(rusqlite::types::ToSqlOutput::from(self.0.as_str()))
+    fn to_sql(&self, a: rusqlite::types::Assign<'_>) -> rusqlite::Result<()> {
+        a.assign_transient_text(self.0.as_str())
     }
 }
 

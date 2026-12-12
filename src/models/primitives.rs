@@ -38,9 +38,9 @@ impl Deref for FileSize {
 }
 
 impl rusqlite::types::ToSql for FileSize {
-    fn to_sql(&self) -> rusqlite::Result<rusqlite::types::ToSqlOutput<'_>> {
+    fn to_sql(&self, a: rusqlite::types::Assign<'_>) -> rusqlite::Result<()> {
         let v: i64 = i64::try_from(self.0).unwrap_or(i64::MAX);
-        Ok(rusqlite::types::ToSqlOutput::from(v))
+        a.assign_int(v)
     }
 }
 

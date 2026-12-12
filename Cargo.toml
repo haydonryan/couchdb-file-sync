@@ -40,7 +40,7 @@ config = { version = "0.15", default-features = false, features = ["yaml"] }
 notify-debouncer-full = "0.8"
 
 # SQLite
-rusqlite = { version = "0.43", features = ["bundled", "chrono", "serde_json"] }
+rusqlite = { version = "0.44", features = ["bundled", "chrono", "serde_json"] }
 
 # Hashing
 sha2 = "0.11"
