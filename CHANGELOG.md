@@ -7,6 +7,11 @@
 - Upgraded `rusqlite` to 0.44 and adapted the `CouchRev` and `FileSize`
   `ToSql` implementations to the new `Assign`-based `to_sql` signature, so the
   dependency-upgrade CI job no longer fails its post-upgrade checks.
+- Aligned the `models::ignore::tests::pathname_pattern_is_root_relative`
+  proptest with gitignore semantics: a pathname pattern hides descendants only
+  when the ancestor directory itself matches the root-relative pattern, so
+  proptest 1.12.0's shrunk `dir/file/outer = "-"` case passes the
+  dependency-upgrade CI test check.
 
 ## [0.6.0] - 2026-12-11
 

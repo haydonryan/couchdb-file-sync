@@ -621,7 +621,15 @@ mod tests {
             let target = format!("{dir}/{file}");
             let nested = format!("{outer}/{dir}/{file}");
             prop_assert!(matcher.is_ignored(&target, PathKind::File));
-            prop_assert!(!matcher.is_ignored(&nested, PathKind::File));
+            // The ancestor prefix `outer/dir` coincides with the pattern only
+            // when all three segments are equal. In that case `outer/dir` is
+            // itself the excluded directory, so gitignore semantics hide every
+            // path beneath it — the root-relative rule still holds otherwise.
+            let ancestor_is_the_pattern = outer == dir && dir == file;
+            prop_assert_eq!(
+                matcher.is_ignored(&nested, PathKind::File),
+                ancestor_is_the_pattern
+            );
         }
 
         #[test]
@@ -857,5 +865,16 @@ mod tests {
         assert!(matcher.is_ignored("cache", PathKind::Directory));
         assert!(!matcher.is_ignored("cache", PathKind::File));
         assert!(!matcher.is_ignored("visible.txt", PathKind::File));
+    }
+
+    #[test]
+    fn pathname_pattern_excludes_descendants_only_when_the_ancestor_matches() {
+        // A pathname pattern ignores the directory it names and everything
+        // beneath it; an unrelated ancestor with the same trailing segments
+        // is not ignored because the pattern is root-relative.
+        let matcher = IgnoreMatcher::from_content("a/a");
+        assert!(matcher.is_ignored("a/a", PathKind::Directory));
+        assert!(matcher.is_ignored("a/a/a", PathKind::File));
+        assert!(!matcher.is_ignored("b/a/a", PathKind::File));
     }
 }
