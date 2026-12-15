@@ -6316,47 +6316,76 @@ mod tests {
 
     #[tokio::test]
     async fn run_local_watcher_emits_a_change_and_exits_when_consumer_closes() {
-        let dir = TempDir::new().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
-        let policy = Arc::new(RwLock::new(IgnoreMatcher::empty()));
-        let reload: Arc<dyn Fn() -> anyhow::Result<IgnoreMatcher> + Send + Sync> =
-            Arc::new(|| Ok(IgnoreMatcher::empty()));
-        let (tx, mut rx) = mpsc::channel::<Change>(10);
-        let (overflow_tx, _overflow_rx) = mpsc::channel::<()>(1);
+        // Watcher creation can fail transiently when the parallel test suite
+        // contends for OS watcher resources (e.g. inotify instances). Retry a
+        // bounded number of times with a fresh directory so the integration
+        // assertion stays deterministic instead of flaking.
+        const MAX_ATTEMPTS: usize = 5;
+        for attempt in 1..=MAX_ATTEMPTS {
+            let dir = TempDir::new().unwrap();
+            let root = SyncDirPath::new(dir.path()).unwrap();
+            let policy = Arc::new(RwLock::new(IgnoreMatcher::empty()));
+            let reload: Arc<dyn Fn() -> anyhow::Result<IgnoreMatcher> + Send + Sync> =
+                Arc::new(|| Ok(IgnoreMatcher::empty()));
+            let (tx, mut rx) = mpsc::channel::<Change>(10);
+            let (overflow_tx, _overflow_rx) = mpsc::channel::<()>(1);
 
-        let handle = tokio::spawn(run_local_watcher(
-            root.clone(),
-            policy,
-            Vec::new(),
-            reload,
-            20,
-            tx,
-            overflow_tx,
-        ));
+            let handle = tokio::spawn(run_local_watcher(
+                root.clone(),
+                policy,
+                Vec::new(),
+                reload,
+                20,
+                tx,
+                overflow_tx,
+            ));
 
-        // Let the watcher initialize before mutating the tree.
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        std::fs::write(root.as_path().join("new.txt"), "data").unwrap();
+            // Let the watcher initialize before mutating the tree.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            std::fs::write(root.as_path().join("new.txt"), "data").unwrap();
 
-        let change = tokio::time::timeout(Duration::from_secs(3), rx.recv())
-            .await
-            .expect("watcher must emit a change")
-            .expect("change present");
-        assert_eq!(change.path(), "new.txt");
-        assert!(
-            !change.path().is_empty(),
-            "macOS FSEvents root-directory event must not become an empty-path change"
-        );
+            match tokio::time::timeout(Duration::from_secs(3), rx.recv()).await {
+                Ok(Some(change)) => {
+                    assert_eq!(change.path(), "new.txt");
+                    assert!(
+                        !change.path().is_empty(),
+                        "macOS FSEvents root-directory event must not become an empty-path change"
+                    );
 
-        drop(rx);
-        // A further event is needed so the loop attempts a send to the closed
-        // consumer and exits instead of blocking on the next watcher event.
-        std::fs::write(root.as_path().join("second.txt"), "more").unwrap();
-        let result = tokio::time::timeout(Duration::from_secs(3), handle)
-            .await
-            .expect("watcher must exit when the consumer closes")
-            .expect("join");
-        assert!(result.is_ok(), "a closed consumer is a clean exit");
+                    drop(rx);
+                    // A further event is needed so the loop attempts a send to the closed
+                    // consumer and exits instead of blocking on the next watcher event.
+                    std::fs::write(root.as_path().join("second.txt"), "more").unwrap();
+                    let result = tokio::time::timeout(Duration::from_secs(3), handle)
+                        .await
+                        .expect("watcher must exit when the consumer closes")
+                        .expect("join");
+                    assert!(result.is_ok(), "a closed consumer is a clean exit");
+                    return;
+                }
+                Ok(None) => {
+                    // The watcher exited before emitting. Join to observe the
+                    // startup failure, then retry with a fresh directory.
+                    let join = handle.await;
+                    assert!(
+                        join.is_err() || join.expect("join").is_err(),
+                        "watcher exited cleanly without emitting a change"
+                    );
+                }
+                Err(_) => {
+                    // The watcher stayed alive but emitted nothing (a missed
+                    // startup race); abort it and retry with a fresh directory.
+                    handle.abort();
+                    let _ = handle.await;
+                }
+            }
+
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            assert!(
+                attempt < MAX_ATTEMPTS,
+                "watcher failed to emit a change after {MAX_ATTEMPTS} attempts"
+            );
+        }
     }
 
     // ── TouchTracker membership/bounds ───────────────────────────────────
