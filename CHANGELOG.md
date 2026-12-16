@@ -4,6 +4,11 @@
 
 ### Fixed
 
+- Retried the `dep-bump-couchdb-file-sync` Concourse job after build 199
+  errored during worker volume creation (`failed to create volume`) instead of
+  reporting a source failure; the baseline `just test` and `just check` gates
+  pass on commit `1d80142`, and the retriggered build 200 confirms the
+  pipeline.
 - Upgraded `rusqlite` to 0.44 and adapted the `CouchRev` and `FileSize`
   `ToSql` implementations to the new `Assign`-based `to_sql` signature, so the
   dependency-upgrade CI job no longer fails its post-upgrade checks.
