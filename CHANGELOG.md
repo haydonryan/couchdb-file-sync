@@ -4,6 +4,11 @@
 
 ### Fixed
 
+- Retried the `dep-bump-couchdb-file-sync` Concourse job after build 203
+  errored during worker volume creation (`failed to create volume`) before any
+  task step ran; the retriggered build 204 passed the pre-push test/clippy gates
+  and pushed the dependency upgrade `796cfb1`, confirming the pipeline is
+  green.
 - Retried the `dep-bump-couchdb-file-sync` Concourse job after build 199
   errored during worker volume creation (`failed to create volume`) instead of
   reporting a source failure; the baseline `just test` and `just check` gates
