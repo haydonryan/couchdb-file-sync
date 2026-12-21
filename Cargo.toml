@@ -13,7 +13,7 @@ path = "src/main.rs"
 
 [dependencies]
 # Async runtime
-tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "signal"] }
+tokio = { version = "1.55", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "signal"] }
 
 # CouchDB client
 # Use rustls (no OpenSSL/system TLS) so the Nix source build stays hermetic —
