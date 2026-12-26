@@ -1,7 +1,7 @@
 use crate::config::RotationConfig;
 use chrono::{Local, NaiveDate};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration as StdDuration, Instant};
 
@@ -10,8 +10,11 @@ const ROTATION_INTERVAL: StdDuration = StdDuration::from_hours(24);
 /// State of the underlying log file.
 #[derive(Debug)]
 enum LogFileState {
-    /// The log file is open and ready for writing.
-    Open(File),
+    /// The log file is open and ready for writing. Writes are buffered so
+    /// consecutive tracing chunks batched by the non-blocking appender reach
+    /// the OS in fewer syscalls; rotation, explicit flush, and shutdown flush
+    /// the buffer before the file is removed, renamed, or dropped.
+    Open(BufWriter<File>),
     /// The log file is closed (e.g. after a failed rotation).
     Closed,
 }
@@ -50,7 +53,7 @@ impl AppLogWriter {
             rotation,
             opened_on: current_date,
             last_rotation_at: Instant::now(),
-            file: LogFileState::Open(file),
+            file: LogFileState::Open(BufWriter::new(file)),
         })
     }
 
@@ -94,7 +97,7 @@ impl AppLogWriter {
         // Closed state and silently stop diagnostics: logging continues to the
         // unrotated file and the error is surfaced below.
         let reopen_result = open_log_file(&self.path).map(|file| {
-            self.file = LogFileState::Open(file);
+            self.file = LogFileState::Open(BufWriter::new(file));
         });
 
         match (rotation_result, reopen_result) {
@@ -153,6 +156,17 @@ impl Write for AppLogWriter {
                 io::ErrorKind::NotConnected,
                 "log file is closed",
             )),
+        }
+    }
+}
+
+impl Drop for AppLogWriter {
+    fn drop(&mut self) {
+        // Best effort: a Drop implementation cannot report an error. BufWriter
+        // also flushes on drop, but flushing explicitly here routes the
+        // cleanup path through the same LogFileState::Open buffer.
+        if let LogFileState::Open(file) = &mut self.file {
+            let _ = file.flush();
         }
     }
 }
@@ -316,6 +330,61 @@ mod tests {
         writer.flush().unwrap();
 
         assert_eq!(fs::read_to_string(&log_path).unwrap(), "day one-day two");
+    }
+
+    #[test]
+    fn buffered_writes_flush_on_explicit_flush_and_drop() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let log_path = tempdir.path().join("app.log");
+        let today = Local::now().date_naive();
+
+        let mut writer =
+            AppLogWriter::new_for_date(&log_path, RotationConfig::Never, today).unwrap();
+        for chunk in [b"chunk one\n".as_slice(), b"chunk two\n", b"chunk three\n"] {
+            writer.write_all(chunk).unwrap();
+        }
+        // Buffered writes do not hit disk until a flush point.
+        assert_eq!(fs::read_to_string(&log_path).unwrap(), "");
+
+        writer.flush().unwrap();
+        assert_eq!(
+            fs::read_to_string(&log_path).unwrap(),
+            "chunk one\nchunk two\nchunk three\n"
+        );
+
+        writer.write_all(b"chunk four\n").unwrap();
+        drop(writer);
+        assert_eq!(
+            fs::read_to_string(&log_path).unwrap(),
+            "chunk one\nchunk two\nchunk three\nchunk four\n"
+        );
+    }
+
+    #[test]
+    fn rotation_flushes_buffered_writes_before_renaming() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let log_path = tempdir.path().join("app.log");
+        let today = Local::now().date_naive();
+
+        let mut writer =
+            AppLogWriter::new_for_date(&log_path, RotationConfig::DailyKeep, today).unwrap();
+        // No explicit flush: rotation must flush the buffer before renaming.
+        writer.write_all(b"buffered day one\n").unwrap();
+        writer.rotate(today + Duration::days(1)).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(
+                tempdir
+                    .path()
+                    .join(format!("app-{}.log", today.format("%Y-%m-%d")))
+            )
+            .unwrap(),
+            "buffered day one\n"
+        );
+
+        writer.write_all(b"day two\n").unwrap();
+        writer.flush().unwrap();
+        assert_eq!(fs::read_to_string(&log_path).unwrap(), "day two\n");
     }
 
     #[test]
