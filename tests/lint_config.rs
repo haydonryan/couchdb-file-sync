@@ -7,13 +7,15 @@
 use std::fs;
 use std::path::Path;
 
+use couchdb_file_sync::test_support::Must;
+
 fn manifest_dir() -> &'static Path {
     Path::new(env!("CARGO_MANIFEST_DIR"))
 }
 
 fn read_config(file: &str) -> String {
     let path = manifest_dir().join(file);
-    fs::read_to_string(&path).expect("read lint configuration")
+    fs::read_to_string(&path).must_with("read lint configuration")
 }
 
 /// Collects `key = value` entries from a TOML table, ignoring comments and
@@ -43,7 +45,7 @@ fn lookup<'a>(entries: &'a [(String, String)], key: &str) -> &'a str {
         .iter()
         .find(|(entry_key, _)| entry_key == key)
         .map(|(_, value)| value.as_str())
-        .expect("lint entry must exist")
+        .must_with("lint entry must exist")
 }
 
 /// Reads a field from an inline TOML table such as `{ level = "warn", priority = -1 }`.
@@ -51,13 +53,13 @@ fn inline_field(table: &str, field: &str) -> String {
     let inner = table
         .strip_prefix('{')
         .and_then(|rest| rest.strip_suffix('}'))
-        .expect("lint group must be an inline table");
+        .must_with("lint group must be an inline table");
     inner
         .split(',')
         .filter_map(|pair| pair.split_once('='))
         .find(|(key, _)| key.trim() == field)
         .map(|(_, value)| value.trim().trim_matches('"').to_string())
-        .expect("inline field must exist")
+        .must_with("inline field must exist")
 }
 
 #[test]
@@ -108,6 +110,6 @@ fn lint_groups_keep_priority_and_deny_lints_stay_enabled() {
             let (key, value) = line.split_once('=')?;
             (key.trim() == "max-fn-params-bools").then(|| value.trim())
         })
-        .expect("clippy.toml must set max-fn-params-bools");
+        .must_with("clippy.toml must set max-fn-params-bools");
     assert_eq!(max_bools, "0", "boolean parameters must stay banned");
 }

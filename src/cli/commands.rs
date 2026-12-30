@@ -573,10 +573,6 @@ pub fn validate_unique_mappings(paths: &[SyncPath]) -> Result<()> {
 ///
 /// Returns an error if the local state DB cannot be opened, the `CouchDB`
 /// connection cannot be established, or the sync pipeline fails.
-#[allow(
-    clippy::too_many_lines,
-    reason = "single cohesive setup + cycle + reporting flow"
-)]
 pub async fn sync(
     path: PathBuf,
     config: &AppConfig,
@@ -619,33 +615,7 @@ pub async fn sync(
 
     // Connect to CouchDB. Dry-run connects read-only so a missing remote
     // database is never created (it surfaces as an explicit error instead).
-    let couchdb = match mode {
-        SyncMode::DryRun => {
-            CouchDb::new_read_only(
-                &config.couchdb.url,
-                config.couchdb.auth.as_ref().map(|a| a.username.as_str()),
-                config.couchdb.auth.as_ref().map(|a| a.password.as_str()),
-                &DatabaseName::new(&config.couchdb.database),
-                &RemotePath::new(remote_path),
-                config.couchdb.timeout_seconds,
-                config.couchdb.retry_attempts,
-            )
-            .await?
-        }
-        SyncMode::Apply => {
-            CouchDb::new(
-                &config.couchdb.url,
-                config.couchdb.auth.as_ref().map(|a| a.username.as_str()),
-                config.couchdb.auth.as_ref().map(|a| a.password.as_str()),
-                &DatabaseName::new(&config.couchdb.database),
-                &RemotePath::new(remote_path),
-                config.couchdb.timeout_seconds,
-                config.couchdb.retry_attempts,
-            )
-            .await?
-        }
-    }
-    .with_legacy_chunk_data(config.sync.legacy_chunk_data);
+    let couchdb = connect_couchdb(config, remote_path, mode).await?;
 
     // Validate that the stored state belongs to the current mapping before
     // reusing it (conservatively binding fresh/legacy state). In dry-run the
@@ -730,6 +700,43 @@ pub async fn sync(
     Ok(report)
 }
 
+/// Connect to the configured `CouchDB` database.
+///
+/// Dry-run connects read-only so a missing remote database is never created.
+async fn connect_couchdb(config: &AppConfig, remote_path: &str, mode: SyncMode) -> Result<CouchDb> {
+    let database = DatabaseName::new(&config.couchdb.database);
+    let remote = RemotePath::new(remote_path);
+    let username = config.couchdb.auth.as_ref().map(|a| a.username.as_str());
+    let password = config.couchdb.auth.as_ref().map(|a| a.password.as_str());
+    let db = match mode {
+        SyncMode::DryRun => {
+            CouchDb::new_read_only(
+                &config.couchdb.url,
+                username,
+                password,
+                &database,
+                &remote,
+                config.couchdb.timeout_seconds,
+                config.couchdb.retry_attempts,
+            )
+            .await?
+        }
+        SyncMode::Apply => {
+            CouchDb::new(
+                &config.couchdb.url,
+                username,
+                password,
+                &database,
+                &remote,
+                config.couchdb.timeout_seconds,
+                config.couchdb.retry_attempts,
+            )
+            .await?
+        }
+    };
+    Ok(db.with_legacy_chunk_data(config.sync.legacy_chunk_data))
+}
+
 /// Rebuild the remote scope from the local filesystem.
 ///
 /// # Errors
@@ -749,17 +756,7 @@ pub async fn rebuild_remote(
     let ignore_matcher = load_ignore_patterns(&path, config)?;
     let db_path = state_db_path(&path);
     let local_db = LocalDb::open(&db_path)?;
-    let couchdb = CouchDb::new(
-        &config.couchdb.url,
-        config.couchdb.auth.as_ref().map(|a| a.username.as_str()),
-        config.couchdb.auth.as_ref().map(|a| a.password.as_str()),
-        &DatabaseName::new(&config.couchdb.database),
-        &RemotePath::new(remote_path),
-        config.couchdb.timeout_seconds,
-        config.couchdb.retry_attempts,
-    )
-    .await?
-    .with_legacy_chunk_data(config.sync.legacy_chunk_data);
+    let couchdb = connect_couchdb(config, remote_path, SyncMode::Apply).await?;
 
     // Rebuild is the explicit decision to reset state for the current mapping.
     let root = resolve_sync_dir(&path)?;
@@ -794,17 +791,7 @@ pub async fn rebuild_local(
     let ignore_matcher = load_ignore_patterns(&path, config)?;
     let db_path = state_db_path(&path);
     let local_db = LocalDb::open(&db_path)?;
-    let couchdb = CouchDb::new(
-        &config.couchdb.url,
-        config.couchdb.auth.as_ref().map(|a| a.username.as_str()),
-        config.couchdb.auth.as_ref().map(|a| a.password.as_str()),
-        &DatabaseName::new(&config.couchdb.database),
-        &RemotePath::new(remote_path),
-        config.couchdb.timeout_seconds,
-        config.couchdb.retry_attempts,
-    )
-    .await?
-    .with_legacy_chunk_data(config.sync.legacy_chunk_data);
+    let couchdb = connect_couchdb(config, remote_path, SyncMode::Apply).await?;
 
     // Rebuild is the explicit decision to reset state for the current mapping.
     let root = resolve_sync_dir(&path)?;
@@ -1605,10 +1592,6 @@ impl Reconcile {
     /// Whether any reconciliation work is pending.
     // `HashSet::is_empty` is not `const`, so this cannot be a `const fn`
     // despite clippy's `missing_const_for_fn` suggestion.
-    #[allow(
-        clippy::missing_const_for_fn,
-        reason = "HashSet::is_empty is not const, so pending() cannot be a const fn"
-    )]
     fn pending(&self) -> bool {
         self.full_rescan || !self.dirty.is_empty()
     }
@@ -1626,15 +1609,33 @@ impl Reconcile {
     }
 }
 
+#[derive(Clone, Copy)]
+struct LiveRunContext<'a> {
+    config: &'a AppConfig,
+    path: &'a Path,
+}
+
+struct LiveLoopChannels {
+    local_rx: mpsc::Receiver<Change>,
+    remote_rx: mpsc::Receiver<ChangeFeedEntry>,
+    ack_tx: mpsc::Sender<String>,
+    reconcile_rx: mpsc::Receiver<()>,
+    overflow_rx: mpsc::Receiver<()>,
+}
+
+/// Error returned when a live-loop source channel closes unexpectedly.
+fn source_closed(kind: &str, path: &Path) -> anyhow::Error {
+    anyhow::anyhow!(
+        "{kind} source for {} closed (source exited)",
+        path.display()
+    )
+}
+
 /// Apply one remote changes-feed entry under ordered application
 /// acknowledgement: apply the change, advance the durable cursor only when the
 /// contiguous prefix is fully applied, and report the cursor back to the
 /// producer. Returns `true` when the live loop should stop (the producer is
 /// gone).
-#[allow(
-    clippy::too_many_arguments,
-    reason = "single cohesive per-entry apply; bundled state would be opaque"
-)]
 async fn apply_live_remote_entry(
     engine: &mut SyncEngine,
     touched: &mut TouchTracker,
@@ -1642,8 +1643,7 @@ async fn apply_live_remote_entry(
     entry: ChangeFeedEntry,
     remote_cursor: &mut RemoteFeedCursor,
     ack_tx: &mpsc::Sender<String>,
-    config: &AppConfig,
-    path: &Path,
+    context: LiveRunContext<'_>,
 ) -> Result<bool> {
     let seq = entry.seq.clone();
     match handle_remote_change(engine, touched, ignore_matcher, entry).await {
@@ -1660,14 +1660,14 @@ async fn apply_live_remote_entry(
             remote_cursor.failed(&seq);
             warn!("Live remote change error: {}", e);
             notify_sync_error_telegram(
-                config,
-                Some(path),
+                context.config,
+                Some(context.path),
                 &format!("Live remote change error: {e}"),
             )
             .await;
             notify_sync_error_matrix(
-                config,
-                Some(path),
+                context.config,
+                Some(context.path),
                 &format!("Live remote change error: {e}"),
             )
             .await;
@@ -1908,14 +1908,18 @@ async fn live_sync_path(path: PathBuf, config: AppConfig) -> Result<()> {
 
     let loop_result = run_live_loop(
         &mut engine,
-        &config,
-        &path,
+        LiveRunContext {
+            config: &config,
+            path: &path,
+        },
         &ignore_policy,
-        local_rx,
-        remote_rx,
-        ack_tx,
-        reconcile_rx,
-        overflow_rx,
+        LiveLoopChannels {
+            local_rx,
+            remote_rx,
+            ack_tx,
+            reconcile_rx,
+            overflow_rx,
+        },
         initial_since,
     )
     .await;
@@ -1932,22 +1936,20 @@ async fn live_sync_path(path: PathBuf, config: AppConfig) -> Result<()> {
 /// source channel closes (its producer exited) or a fatal error occurs, so the
 /// supervisor can apply the restart/failure policy; `Ok(())` only when the
 /// remote feed signals completion.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "single cohesive live select loop; bundling owned channel ends and shared state would obscure ownership"
-)]
 async fn run_live_loop(
     engine: &mut SyncEngine,
-    config: &AppConfig,
-    path: &Path,
+    context: LiveRunContext<'_>,
     ignore_policy: &Arc<RwLock<IgnoreMatcher>>,
-    mut local_rx: mpsc::Receiver<Change>,
-    mut remote_rx: mpsc::Receiver<ChangeFeedEntry>,
-    ack_tx: mpsc::Sender<String>,
-    mut reconcile_rx: mpsc::Receiver<()>,
-    mut overflow_rx: mpsc::Receiver<()>,
+    channels: LiveLoopChannels,
     initial_since: String,
 ) -> Result<()> {
+    let LiveLoopChannels {
+        mut local_rx,
+        mut remote_rx,
+        ack_tx,
+        mut reconcile_rx,
+        mut overflow_rx,
+    } = channels;
     let mut touched = TouchTracker::new();
     let mut remote_cursor = RemoteFeedCursor::new(initial_since);
 
@@ -1955,10 +1957,14 @@ async fn run_live_loop(
     // event that is dropped on overflow must still reach remote without another
     // user edit or daemon restart. Pending work is coalesced and retried on the
     // rescan cadence (`0` disables the periodic rescan).
-    let mut reconcile = (config.sync.rescan_interval_secs > 0)
-        .then(|| Reconcile::new(Duration::from_secs(config.sync.rescan_interval_secs)));
-    let mut rescan_timer =
-        tokio::time::interval(Duration::from_secs(config.sync.rescan_interval_secs.max(1)));
+    let mut reconcile = (context.config.sync.rescan_interval_secs > 0).then(|| {
+        Reconcile::new(Duration::from_secs(
+            context.config.sync.rescan_interval_secs,
+        ))
+    });
+    let mut rescan_timer = tokio::time::interval(Duration::from_secs(
+        context.config.sync.rescan_interval_secs.max(1),
+    ));
     // The first `interval` tick fires immediately; consume it so the cooldown
     // drives the cadence rather than running a spurious first pass.
     rescan_timer.tick().await;
@@ -1968,9 +1974,10 @@ async fn run_live_loop(
     // transition converges immediately rather than waiting for the next event.
     if let Some(r) = reconcile.as_mut() {
         r.mark_full_rescan();
-        attempt_live_reconciliation(engine, Some(r), config, path, ignore_policy).await;
+        attempt_live_reconciliation(engine, Some(r), context.config, context.path, ignore_policy)
+            .await;
     } else {
-        let _ = engine.sync().await;
+        let _ignored = engine.sync().await;
     }
 
     loop {
@@ -1980,33 +1987,27 @@ async fn run_live_loop(
                 // exited; surface that to the supervisor instead of silently
                 // disabling the branch and spinning on the remaining sources.
                 let Some(change) = change else {
-                    return Err(anyhow::anyhow!(
-                        "local watcher source for {} closed (source exited)",
-                        path.display()
-                    ));
+                    return Err(source_closed("local watcher", context.path));
                 };
                 apply_live_local_change(
                     engine,
                     reconcile.as_mut(),
                     &touched,
                     &change,
-                    config,
-                    path,
+                    context.config,
+                    context.path,
                 )
                 .await;
             }
             entry = remote_rx.recv() => {
                 let Some(entry) = entry else {
-                    return Err(anyhow::anyhow!(
-                        "remote changes source for {} closed (source exited)",
-                        path.display()
-                    ));
+                    return Err(source_closed("remote changes", context.path));
                 };
                 // Clone the matcher out of the lock so the read guard is not
                 // held across the await (RwLockReadGuard is not Send).
                 let current_policy = ignore_policy
                     .read()
-                    .map_err(|_| anyhow::anyhow!("ignore policy lock poisoned"))?
+                    .map_err(|err| anyhow::anyhow!("ignore policy lock poisoned: {err}"))?
                     .clone();
                 if apply_live_remote_entry(
                     engine,
@@ -2015,8 +2016,7 @@ async fn run_live_loop(
                     entry,
                     &mut remote_cursor,
                     &ack_tx,
-                    config,
-                    path,
+                    context,
                 )
                 .await?
                 {
@@ -2025,10 +2025,7 @@ async fn run_live_loop(
             }
             rec = reconcile_rx.recv() => {
                 let Some(()) = rec else {
-                    return Err(anyhow::anyhow!(
-                        "remote reconciliation source for {} closed (source exited)",
-                        path.display()
-                    ));
+                    return Err(source_closed("remote reconciliation", context.path));
                 };
                 // The producer hit an invalid resume cursor; reconcile from a
                 // known-good position instead of jumping to "now".
@@ -2038,10 +2035,7 @@ async fn run_live_loop(
             }
             ov = overflow_rx.recv() => {
                 let Some(()) = ov else {
-                    return Err(anyhow::anyhow!(
-                        "watcher overflow source for {} closed (source exited)",
-                        path.display()
-                    ));
+                    return Err(source_closed("watcher overflow", context.path));
                 };
                 if let Some(r) = reconcile.as_mut() {
                     r.mark_full_rescan();
@@ -2054,7 +2048,14 @@ async fn run_live_loop(
 
         // Attempt a bounded reconciliation whenever work is pending and the
         // cooldown has elapsed (runs after any event, and on each timer tick).
-        attempt_live_reconciliation(engine, reconcile.as_mut(), config, path, ignore_policy).await;
+        attempt_live_reconciliation(
+            engine,
+            reconcile.as_mut(),
+            context.config,
+            context.path,
+            ignore_policy,
+        )
+        .await;
     }
 }
 
@@ -2100,7 +2101,7 @@ async fn build_live_sync_engine(
 
     let initial_policy = ignore_policy
         .read()
-        .map_err(|_| anyhow::anyhow!("ignore policy lock poisoned"))?
+        .map_err(|err| anyhow::anyhow!("ignore policy lock poisoned: {err}"))?
         .clone();
     let engine = SyncEngine::with_ignore(couchdb, local_db, sync_dir, initial_policy)
         .with_tombstone_retention(
@@ -2179,7 +2180,7 @@ impl LiveProducerGuard {
             handle.abort();
         }
         for handle in self.handles.drain(..) {
-            let _ = handle.await;
+            let _ignored = handle.await;
         }
     }
 }
@@ -2703,10 +2704,6 @@ pub fn conflicts(path: &Path, format: OutputFormat) -> Result<()> {
 ///
 /// Returns an error if the local state DB cannot be opened or a conflict
 /// cannot be resolved.
-#[allow(
-    clippy::too_many_lines,
-    reason = "large interactive resolution flow; per-conflict UI dominates"
-)]
 pub async fn resolve(path: PathBuf, config: &AppConfig, remote_path: &str) -> Result<()> {
     let _root_lock = acquire_root_lock(&path)?;
     let db_path = state_db_path(&path);
@@ -2719,17 +2716,7 @@ pub async fn resolve(path: PathBuf, config: &AppConfig, remote_path: &str) -> Re
         return Ok(());
     }
 
-    let couchdb = CouchDb::new(
-        &config.couchdb.url,
-        config.couchdb.auth.as_ref().map(|a| a.username.as_str()),
-        config.couchdb.auth.as_ref().map(|a| a.password.as_str()),
-        &DatabaseName::new(&config.couchdb.database),
-        &RemotePath::new(remote_path),
-        config.couchdb.timeout_seconds,
-        config.couchdb.retry_attempts,
-    )
-    .await?
-    .with_legacy_chunk_data(config.sync.legacy_chunk_data);
+    let couchdb = connect_couchdb(config, remote_path, SyncMode::Apply).await?;
 
     let root = resolve_sync_dir(&path)?;
     let identity =
@@ -3102,36 +3089,36 @@ fn format_sync_report(report: &SyncReport, mode: SyncMode) -> String {
     let mut out = String::new();
     out.push('\n');
     if mode == SyncMode::DryRun {
-        let _ = writeln!(out, "Dry run complete — no changes were made");
-        let _ = writeln!(out, "  Would upload:  {}", report.uploaded.0);
-        let _ = writeln!(out, "  Would download: {}", report.downloaded.0);
-        let _ = writeln!(out, "  Would delete (local): {}", report.deleted_local);
-        let _ = writeln!(out, "  Would delete (remote): {}", report.deleted_remote);
+        let _ignored = writeln!(out, "Dry run complete — no changes were made");
+        let _ignored = writeln!(out, "  Would upload:  {}", report.uploaded.0);
+        let _ignored = writeln!(out, "  Would download: {}", report.downloaded.0);
+        let _ignored = writeln!(out, "  Would delete (local): {}", report.deleted_local);
+        let _ignored = writeln!(out, "  Would delete (remote): {}", report.deleted_remote);
     } else if report.errors.is_empty() {
-        let _ = writeln!(out, "Sync complete ✓");
-        let _ = writeln!(out, "  Uploaded:  {}", report.uploaded.0);
-        let _ = writeln!(out, "  Downloaded: {}", report.downloaded.0);
-        let _ = writeln!(out, "  Deleted (local): {}", report.deleted_local);
-        let _ = writeln!(out, "  Deleted (remote): {}", report.deleted_remote);
+        let _ignored = writeln!(out, "Sync complete ✓");
+        let _ignored = writeln!(out, "  Uploaded:  {}", report.uploaded.0);
+        let _ignored = writeln!(out, "  Downloaded: {}", report.downloaded.0);
+        let _ignored = writeln!(out, "  Deleted (local): {}", report.deleted_local);
+        let _ignored = writeln!(out, "  Deleted (remote): {}", report.deleted_remote);
     } else {
-        let _ = writeln!(out, "Sync completed with {} error(s)", report.errors.len());
-        let _ = writeln!(out, "  Uploaded:  {}", report.uploaded.0);
-        let _ = writeln!(out, "  Downloaded: {}", report.downloaded.0);
-        let _ = writeln!(out, "  Deleted (local): {}", report.deleted_local);
-        let _ = writeln!(out, "  Deleted (remote): {}", report.deleted_remote);
+        let _ignored = writeln!(out, "Sync completed with {} error(s)", report.errors.len());
+        let _ignored = writeln!(out, "  Uploaded:  {}", report.uploaded.0);
+        let _ignored = writeln!(out, "  Downloaded: {}", report.downloaded.0);
+        let _ignored = writeln!(out, "  Deleted (local): {}", report.deleted_local);
+        let _ignored = writeln!(out, "  Deleted (remote): {}", report.deleted_remote);
     }
 
     if report.conflicts > 0 {
-        let _ = writeln!(out, "  Conflicts: {} ⚠️", report.conflicts);
+        let _ignored = writeln!(out, "  Conflicts: {} ⚠️", report.conflicts);
         out.push('\n');
-        let _ = writeln!(out, "Run 'couchdb-file-sync conflicts' to see details");
+        let _ignored = writeln!(out, "Run 'couchdb-file-sync conflicts' to see details");
     }
 
     if !report.errors.is_empty() {
         out.push('\n');
-        let _ = writeln!(out, "Errors:");
+        let _ignored = writeln!(out, "Errors:");
         for error in &report.errors {
-            let _ = writeln!(out, "  • {error}");
+            let _ignored = writeln!(out, "  • {error}");
         }
     }
 
@@ -3151,18 +3138,19 @@ mod tests {
     use crate::models::{DownloadCount, FileDoc, PathKind, UploadCount};
     use crate::notify::HttpResponse;
     use crate::notify::tests::{FakeSender, HangingSender, make_conflict};
+    use crate::test_support::{Must, MustErr, remove_env, restore_env, set_env};
     use tempfile::TempDir;
 
     // ── resolve_sync_dir (CLI path resolution) ────────────────────────────
 
     // Regression test for story #2844: `sync ""` / any bad sync path must
     // surface a clean, contextual error instead of panicking on
-    // `SyncDirPath::new(path).unwrap()`.
+    // `SyncDirPath::new(path).must()`.
     #[test]
     fn cli_sync_rejects_empty_path_without_panicking() {
         let result = resolve_sync_dir(Path::new(""));
         assert!(result.is_err(), "expected empty path to fail");
-        let err = result.expect_err("expected empty path to fail");
+        let err = result.must_err_with("expected empty path to fail");
         // The error must be user-facing and contextual, not a panic message.
         let msg = format!("{err:#}");
         assert!(
@@ -3174,21 +3162,21 @@ mod tests {
     #[test]
     fn resolve_sync_dir_accepts_valid_directory() {
         let dir = std::env::temp_dir().join(format!("resolve-sync-dir-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let resolved = resolve_sync_dir(&dir).expect("valid directory should resolve");
-        assert_eq!(resolved.as_path(), dir.canonicalize().unwrap());
-        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).must();
+        let resolved = resolve_sync_dir(&dir).must_with("valid directory should resolve");
+        assert_eq!(resolved.as_path(), dir.canonicalize().must());
+        let _ignored = std::fs::remove_dir_all(&dir);
     }
 
     // ── validate_unique_mappings (duplicate canonical-root rejection) ────
 
     #[test]
     fn distinct_roots_are_accepted() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = TempDir::new().must();
         let a = tmp.path().join("a");
         let b = tmp.path().join("b");
-        std::fs::create_dir_all(&a).unwrap();
-        std::fs::create_dir_all(&b).unwrap();
+        std::fs::create_dir_all(&a).must();
+        std::fs::create_dir_all(&b).must();
         let paths = vec![
             SyncPath {
                 local: a,
@@ -3204,10 +3192,10 @@ mod tests {
 
     #[test]
     fn canonical_root_alias_is_rejected_as_duplicate() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = TempDir::new().must();
         let base = tmp.path().join("base");
         let sub = base.join("sub");
-        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&sub).must();
         // Two spellings that canonicalize to the same root are a duplicate.
         let direct = base.clone();
         let via_sub = base.join("sub").join("..");
@@ -3221,7 +3209,7 @@ mod tests {
                 remote: "notes/".into(),
             },
         ];
-        let err = validate_unique_mappings(&paths).unwrap_err();
+        let err = validate_unique_mappings(&paths).must_err();
         assert!(
             format!("{err:#}").contains("Duplicate sync mapping"),
             "expected duplicate-mapping error, got: {err:#}"
@@ -3331,7 +3319,7 @@ mod tests {
     #[test]
     fn test_print_sync_report_empty() {
         let report = SyncReport::default();
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ignored = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             print_sync_report(&report, SyncMode::Apply);
         }));
     }
@@ -3346,7 +3334,7 @@ mod tests {
             conflicts: 2,
             errors: vec!["timeout".to_string(), "permission denied".to_string()],
         };
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ignored = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             print_sync_report(&report, SyncMode::Apply);
         }));
     }
@@ -3418,7 +3406,7 @@ mod tests {
             conflicts: 3,
             errors: vec![],
         };
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ignored = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             print_sync_report(&report, SyncMode::Apply);
         }));
     }
@@ -3433,7 +3421,7 @@ mod tests {
             conflicts: 0,
             errors: vec![],
         };
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ignored = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             print_sync_report(&report, SyncMode::Apply);
         }));
     }
@@ -3442,35 +3430,35 @@ mod tests {
 
     #[test]
     fn test_state_dir_new_format() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().must();
         let root = dir.path();
-        std::fs::create_dir_all(root.join(".couchdb-file-sync")).unwrap();
+        std::fs::create_dir_all(root.join(".couchdb-file-sync")).must();
         let result = state_dir(root);
         assert_eq!(result, root.join(".couchdb-file-sync"));
     }
 
     #[test]
     fn test_state_dir_old_format() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().must();
         let root = dir.path();
-        std::fs::create_dir_all(root.join(".couchfs")).unwrap();
+        std::fs::create_dir_all(root.join(".couchfs")).must();
         let result = state_dir(root);
         assert_eq!(result, root.join(".couchfs"));
     }
 
     #[test]
     fn test_state_dir_prefers_new_format() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().must();
         let root = dir.path();
-        std::fs::create_dir_all(root.join(".couchdb-file-sync")).unwrap();
-        std::fs::create_dir_all(root.join(".couchfs")).unwrap();
+        std::fs::create_dir_all(root.join(".couchdb-file-sync")).must();
+        std::fs::create_dir_all(root.join(".couchfs")).must();
         let result = state_dir(root);
         assert_eq!(result, root.join(".couchdb-file-sync"));
     }
 
     #[test]
     fn test_state_dir_neither_exists() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().must();
         let root = dir.path();
         let result = state_dir(root);
         assert_eq!(result, root.join(".couchdb-file-sync"));
@@ -3478,7 +3466,7 @@ mod tests {
 
     #[test]
     fn test_state_db_path_construction() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().must();
         let root = dir.path();
         let result = state_db_path(root);
         assert_eq!(result, root.join(".couchdb-file-sync").join("state.db"));
@@ -3486,9 +3474,9 @@ mod tests {
 
     #[test]
     fn test_state_db_path_with_existing_new_dir() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().must();
         let root = dir.path();
-        std::fs::create_dir_all(root.join(".couchdb-file-sync")).unwrap();
+        std::fs::create_dir_all(root.join(".couchdb-file-sync")).must();
         let result = state_db_path(root);
         assert_eq!(result, root.join(".couchdb-file-sync").join("state.db"));
     }
@@ -3501,18 +3489,18 @@ mod tests {
 
     #[test]
     fn test_load_ignore_patterns_no_file() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().must();
         let root = dir.path();
-        let matcher = load_ignore_patterns(root, &default_config()).unwrap();
+        let matcher = load_ignore_patterns(root, &default_config()).must();
         assert!(matcher.is_empty());
     }
 
     #[test]
     fn test_load_ignore_patterns_with_file() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().must();
         let root = dir.path();
-        std::fs::write(root.join(".sync-ignore"), "*.log\n*.tmp\nbuild/\n").unwrap();
-        let matcher = load_ignore_patterns(root, &default_config()).unwrap();
+        std::fs::write(root.join(".sync-ignore"), "*.log\n*.tmp\nbuild/\n").must();
+        let matcher = load_ignore_patterns(root, &default_config()).must();
         assert!(!matcher.is_empty());
         assert!(matcher.is_ignored("debug.log", PathKind::File));
         assert!(matcher.is_ignored("file.tmp", PathKind::File));
@@ -3521,34 +3509,34 @@ mod tests {
 
     #[test]
     fn test_load_ignore_patterns_empty_file() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().must();
         let root = dir.path();
-        std::fs::write(root.join(".sync-ignore"), "").unwrap();
-        let matcher = load_ignore_patterns(root, &default_config()).unwrap();
+        std::fs::write(root.join(".sync-ignore"), "").must();
+        let matcher = load_ignore_patterns(root, &default_config()).must();
         assert!(matcher.is_empty());
     }
 
     #[test]
     fn test_load_ignore_patterns_comments_only() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().must();
         let root = dir.path();
         std::fs::write(
             root.join(".sync-ignore"),
             "# This is a comment\n# Another comment\n",
         )
-        .unwrap();
-        let matcher = load_ignore_patterns(root, &default_config()).unwrap();
+        .must();
+        let matcher = load_ignore_patterns(root, &default_config()).must();
         assert!(matcher.is_empty());
     }
 
     #[test]
     fn test_load_ignore_patterns_yaml_patterns_applied() {
         // YAML ignore.patterns are loaded even without a .sync-ignore file.
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().must();
         let root = dir.path();
         let mut config = default_config();
         config.ignore.patterns = vec!["*.log".into(), "secret/".into()];
-        let matcher = load_ignore_patterns(root, &config).unwrap();
+        let matcher = load_ignore_patterns(root, &config).must();
         assert!(matcher.is_ignored("debug.log", PathKind::File));
         assert!(matcher.is_ignored("secret/creds.txt", PathKind::File));
         assert!(!matcher.is_ignored("main.rs", PathKind::File));
@@ -3557,12 +3545,12 @@ mod tests {
     #[test]
     fn test_load_ignore_patterns_extra_ignore_file_loaded() {
         // An explicitly configured ignore_files entry is read and applied.
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().must();
         let root = dir.path();
-        std::fs::write(root.join("custom.ignore"), "*.tmp\n").unwrap();
+        std::fs::write(root.join("custom.ignore"), "*.tmp\n").must();
         let mut config = default_config();
         config.ignore.ignore_files = vec!["custom.ignore".into()];
-        let matcher = load_ignore_patterns(root, &config).unwrap();
+        let matcher = load_ignore_patterns(root, &config).must();
         assert!(matcher.is_ignored("file.tmp", PathKind::File));
         assert!(!matcher.is_ignored("file.log", PathKind::File));
     }
@@ -3571,11 +3559,11 @@ mod tests {
     fn test_load_ignore_patterns_excludes_conflict_dir_dot_prefix() {
         // A dot-prefixed configured conflict_dir is excluded from sync so its
         // preservation copies never reenter a cycle.
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().must();
         let root = dir.path();
         let mut config = default_config();
         config.conflicts.conflict_dir = Some(PathBuf::from(".conflicts"));
-        let matcher = load_ignore_patterns(root, &config).unwrap();
+        let matcher = load_ignore_patterns(root, &config).must();
         assert!(
             matcher.should_ignore(Path::new(".conflicts/report.pdf.remote")),
             "preservation copy under dot-prefixed conflict_dir must be ignored"
@@ -3587,11 +3575,11 @@ mod tests {
     fn test_load_ignore_patterns_excludes_conflict_dir_non_dot_prefix() {
         // Even a non-dot-prefixed conflict_dir is excluded, so copies cannot
         // reenter sync regardless of the directory name.
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().must();
         let root = dir.path();
         let mut config = default_config();
         config.conflicts.conflict_dir = Some(PathBuf::from("conflicts"));
-        let matcher = load_ignore_patterns(root, &config).unwrap();
+        let matcher = load_ignore_patterns(root, &config).must();
         assert!(
             matcher.should_ignore(Path::new("conflicts/report.pdf.remote")),
             "preservation copy under non-dot conflict_dir must be ignored"
@@ -3606,7 +3594,7 @@ mod tests {
     fn test_validate_conflict_policy_rejects_auto_resolve() {
         let mut config = default_config();
         config.conflicts.auto_resolve = true;
-        let err = validate_conflict_policy(&config).unwrap_err();
+        let err = validate_conflict_policy(&config).must_err();
         assert!(
             err.to_string().contains("auto_resolve is not supported"),
             "error should name the unsupported setting: {err}"
@@ -3633,12 +3621,12 @@ mod tests {
     fn test_load_ignore_patterns_precedence_sync_ignore_overrides_yaml() {
         // .sync-ignore (highest precedence, applied last) can re-include a
         // path ignored by the YAML patterns.
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().must();
         let root = dir.path();
-        std::fs::write(root.join(".sync-ignore"), "!important.log\n").unwrap();
+        std::fs::write(root.join(".sync-ignore"), "!important.log\n").must();
         let mut config = default_config();
         config.ignore.patterns = vec!["*.log".into()];
-        let matcher = load_ignore_patterns(root, &config).unwrap();
+        let matcher = load_ignore_patterns(root, &config).must();
         assert!(matcher.is_ignored("debug.log", PathKind::File));
         assert!(!matcher.is_ignored("important.log", PathKind::File));
     }
@@ -3646,7 +3634,7 @@ mod tests {
     #[test]
     fn test_load_ignore_patterns_fails_closed_on_invalid_yaml_pattern() {
         // A malformed YAML pattern aborts the load instead of being skipped.
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().must();
         let root = dir.path();
         let mut config = default_config();
         config.ignore.patterns = vec!["[invalid".into()];
@@ -3657,7 +3645,7 @@ mod tests {
     fn test_load_ignore_patterns_fails_closed_on_unreadable_ignore_file() {
         // A configured ignore_files entry that is missing aborts the load
         // (fail closed) rather than silently degrading to ignore-nothing.
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().must();
         let root = dir.path();
         let mut config = default_config();
         config.ignore.ignore_files = vec!["missing.ignore".into()];
@@ -3667,9 +3655,9 @@ mod tests {
     #[test]
     fn test_load_ignore_patterns_fails_closed_on_malformed_ignore_file() {
         // A malformed pattern inside a configured ignore file aborts the load.
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().must();
         let root = dir.path();
-        std::fs::write(root.join("custom.ignore"), "*.tmp\n[bad\n").unwrap();
+        std::fs::write(root.join("custom.ignore"), "*.tmp\n[bad\n").must();
         let mut config = default_config();
         config.ignore.ignore_files = vec!["custom.ignore".into()];
         assert!(load_ignore_patterns(root, &config).is_err());
@@ -3679,7 +3667,7 @@ mod tests {
     fn test_load_ignore_patterns_absent_sync_ignore_is_optional() {
         // The default .sync-ignore is optional: a missing one is fine, unlike
         // an explicitly configured ignore_files entry.
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().must();
         let root = dir.path();
         assert!(load_ignore_patterns(root, &default_config()).is_ok());
     }
@@ -3828,11 +3816,11 @@ mod tests {
 
     #[tokio::test]
     async fn reconcile_live_remote_cursor_acks_open_producer_and_stops_closed_producer() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
         let mut engine = SyncEngine::new(
             CouchDb::for_test_with_canned("prefix/", CannedCouch::default()),
-            LocalDb::open_in_memory().expect("in-memory LocalDb"),
+            LocalDb::open_in_memory().must_with("in-memory LocalDb"),
             root.clone(),
         );
 
@@ -3842,12 +3830,12 @@ mod tests {
         let (ack_tx, mut ack_rx) = mpsc::channel::<String>(1);
         let stop = reconcile_live_remote_cursor(&mut engine, &ack_tx, &mut cursor)
             .await
-            .expect("reconcile must succeed");
+            .must_with("reconcile must succeed");
         assert!(!stop, "an open producer must not stop the live loop");
         let ack = tokio::time::timeout(Duration::from_secs(5), ack_rx.recv())
             .await
-            .expect("ack must be delivered promptly, not leave the test blocked")
-            .expect("ack channel must remain open");
+            .must_with("ack must be delivered promptly, not leave the test blocked")
+            .must_with("ack channel must remain open");
         assert_eq!(
             ack,
             cursor.checkpoint(),
@@ -3860,14 +3848,14 @@ mod tests {
         drop(ack_rx);
         let stop = reconcile_live_remote_cursor(&mut engine, &ack_tx, &mut cursor)
             .await
-            .expect("reconcile must succeed");
+            .must_with("reconcile must succeed");
         assert!(stop, "a closed producer must stop the live loop");
     }
 
     #[tokio::test]
     async fn apply_live_remote_entry_acks_checkpoint_and_stops_on_closed_producer() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
         let remote_prefix = "prefix/";
         let first_path = format!("{remote_prefix}first.txt");
         let second_path = format!("{remote_prefix}second.txt");
@@ -3890,7 +3878,7 @@ mod tests {
         };
         let mut engine = SyncEngine::with_ignore(
             CouchDb::for_test_with_canned(remote_prefix, canned),
-            LocalDb::open_in_memory().expect("in-memory LocalDb"),
+            LocalDb::open_in_memory().must_with("in-memory LocalDb"),
             root.clone(),
             IgnoreMatcher::empty(),
         );
@@ -3918,16 +3906,18 @@ mod tests {
             first_entry,
             &mut cursor,
             &ack_tx,
-            &config,
-            dir.path(),
+            LiveRunContext {
+                config: &config,
+                path: dir.path(),
+            },
         )
         .await
-        .expect("entry apply must succeed");
+        .must_with("entry apply must succeed");
         assert!(!stop, "an open producer must not stop the live loop");
         let ack = tokio::time::timeout(Duration::from_secs(5), ack_rx.recv())
             .await
-            .expect("ack must be delivered promptly, not leave the test blocked")
-            .expect("ack channel must remain open");
+            .must_with("ack must be delivered promptly, not leave the test blocked")
+            .must_with("ack channel must remain open");
         assert_eq!(
             ack,
             cursor.checkpoint(),
@@ -3957,50 +3947,72 @@ mod tests {
             second_entry,
             &mut cursor,
             &ack_tx,
-            &config,
-            dir.path(),
+            LiveRunContext {
+                config: &config,
+                path: dir.path(),
+            },
         )
         .await
-        .expect("entry apply must succeed");
+        .must_with("entry apply must succeed");
         assert!(stop, "a closed producer must stop the live loop");
     }
 
+    fn replay_canned(
+        first_path: &str,
+        second_path: &str,
+        content_errors: std::collections::HashSet<String>,
+    ) -> CannedCouch {
+        CannedCouch {
+            metadata: std::collections::HashMap::from([
+                (
+                    first_path.to_string(),
+                    FileDoc::new(first_path.to_string(), String::new(), 5),
+                ),
+                (
+                    second_path.to_string(),
+                    FileDoc::new(second_path.to_string(), String::new(), 6),
+                ),
+            ]),
+            contents: std::collections::HashMap::from([
+                (first_path.to_string(), b"first".to_vec()),
+                (second_path.to_string(), b"second".to_vec()),
+            ]),
+            content_errors,
+            ..Default::default()
+        }
+    }
+
+    fn replay_entry(path: &str, size: u64, seq: &str) -> ChangeFeedEntry {
+        ChangeFeedEntry {
+            change: Change::remote_created(
+                path.to_string(),
+                "hash".to_string(),
+                size,
+                Utc::now(),
+                seq.to_string(),
+            ),
+            seq: seq.to_string(),
+        }
+    }
+
     #[tokio::test]
-    #[allow(
-        clippy::too_many_lines,
-        reason = "end-to-end checkpoint/replay regression test; splitting would obscure ordering"
-    )]
     async fn live_remote_checkpoint_never_passes_a_failed_entry_and_restart_replays() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
-        std::fs::create_dir_all(root.as_path().join(".couchdb-file-sync")).unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
+        std::fs::create_dir_all(root.as_path().join(".couchdb-file-sync")).must();
         let state_path = root.as_path().join(".couchdb-file-sync/state.db");
-        let local = LocalDb::open(&state_path).unwrap();
-        local.save_checkpoint("0-before").unwrap();
+        let local = LocalDb::open(&state_path).must();
+        local.save_checkpoint("0-before").must();
 
         let remote_prefix = "prefix/";
         let first_path = format!("{remote_prefix}first.txt");
         let second_path = format!("{remote_prefix}second.txt");
 
-        let canned = CannedCouch {
-            metadata: std::collections::HashMap::from([
-                (
-                    first_path.clone(),
-                    FileDoc::new(first_path.clone(), String::new(), 5),
-                ),
-                (
-                    second_path.clone(),
-                    FileDoc::new(second_path.clone(), String::new(), 6),
-                ),
-            ]),
-            contents: std::collections::HashMap::from([
-                (first_path.clone(), b"first".to_vec()),
-                (second_path.clone(), b"second".to_vec()),
-            ]),
-            // Inject a failure on the FIRST remote event's content download.
-            content_errors: std::collections::HashSet::from([first_path.clone()]),
-            ..Default::default()
-        };
+        let canned = replay_canned(
+            &first_path,
+            &second_path,
+            std::collections::HashSet::from([first_path.clone()]),
+        );
         let mut engine = SyncEngine::with_ignore(
             CouchDb::for_test_with_canned(remote_prefix, canned),
             local,
@@ -4010,26 +4022,8 @@ mod tests {
         let mut touched = TouchTracker::new();
         let mut cursor = RemoteFeedCursor::new("0-before".to_string());
 
-        let first_entry = ChangeFeedEntry {
-            change: Change::remote_created(
-                first_path.clone(),
-                "hash".to_string(),
-                5,
-                Utc::now(),
-                "1-first".to_string(),
-            ),
-            seq: "1-first".to_string(),
-        };
-        let second_entry = ChangeFeedEntry {
-            change: Change::remote_created(
-                second_path.clone(),
-                "hash".to_string(),
-                6,
-                Utc::now(),
-                "2-second".to_string(),
-            ),
-            seq: "2-second".to_string(),
-        };
+        let first_entry = replay_entry(&first_path, 5, "1-first");
+        let second_entry = replay_entry(&second_path, 6, "2-second");
 
         // Session 1: the first event fails to apply...
         let first_result = handle_remote_change(
@@ -4055,7 +4049,7 @@ mod tests {
             second_entry,
         )
         .await
-        .expect("second event should apply");
+        .must_with("second event should apply");
         assert_eq!(
             cursor.applied("2-second"),
             None,
@@ -4067,8 +4061,8 @@ mod tests {
         let cp = engine
             .get_checkpoint()
             .await
-            .unwrap()
-            .expect("checkpoint exists");
+            .must()
+            .must_with("checkpoint exists");
         assert_eq!(
             cp.last_seq, "0-before",
             "checkpoint must never pass uncommitted work"
@@ -4077,52 +4071,27 @@ mod tests {
         // Restart: a fresh engine from the same durable DB, now with the content
         // fetch fixed. The failed first event is re-fetched from the pinned
         // checkpoint and must apply; both events end up applied.
-        let canned_ok = CannedCouch {
-            metadata: std::collections::HashMap::from([
-                (
-                    first_path.clone(),
-                    FileDoc::new(first_path.clone(), String::new(), 5),
-                ),
-                (
-                    second_path.clone(),
-                    FileDoc::new(second_path.clone(), String::new(), 6),
-                ),
-            ]),
-            contents: std::collections::HashMap::from([
-                (first_path.clone(), b"first".to_vec()),
-                (second_path.clone(), b"second".to_vec()),
-            ]),
-            ..Default::default()
-        };
+        let canned_ok = replay_canned(&first_path, &second_path, std::collections::HashSet::new());
         let mut engine2 = SyncEngine::with_ignore(
             CouchDb::for_test_with_canned(remote_prefix, canned_ok),
-            LocalDb::open(&state_path).unwrap(),
+            LocalDb::open(&state_path).must(),
             root.clone(),
             IgnoreMatcher::empty(),
         );
         let mut touched2 = TouchTracker::new();
         let mut cursor2 =
-            RemoteFeedCursor::new(engine2.get_checkpoint().await.unwrap().unwrap().last_seq);
+            RemoteFeedCursor::new(engine2.get_checkpoint().await.must().must().last_seq);
 
-        for (path, size, seq, rev) in [
-            (first_path.clone(), 5, "1-first", "1-first"),
-            (second_path.clone(), 6, "2-second", "2-second"),
+        for (path, size, seq) in [
+            (first_path.clone(), 5, "1-first"),
+            (second_path.clone(), 6, "2-second"),
         ] {
-            let entry = ChangeFeedEntry {
-                change: Change::remote_created(
-                    path.clone(),
-                    "hash".to_string(),
-                    size,
-                    Utc::now(),
-                    rev.to_string(),
-                ),
-                seq: seq.to_string(),
-            };
+            let entry = replay_entry(&path, size, seq);
             handle_remote_change(&mut engine2, &mut touched2, &IgnoreMatcher::empty(), entry)
                 .await
-                .expect("both events must apply after restart");
+                .must_with("both events must apply after restart");
             if let Some(advance_to) = cursor2.applied(seq) {
-                engine2.save_checkpoint(&advance_to).await.unwrap();
+                engine2.save_checkpoint(&advance_to).await.must();
             }
         }
 
@@ -4134,27 +4103,29 @@ mod tests {
         let cp2 = engine2
             .get_checkpoint()
             .await
-            .unwrap()
-            .expect("checkpoint exists after restart");
+            .must()
+            .must_with("checkpoint exists after restart");
         assert_eq!(cp2.last_seq, "2-second");
     }
 
     #[tokio::test]
     async fn bootstrap_live_resumes_from_durable_checkpoint_not_now() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
         let canned = CannedCouch {
             last_seq: "99-after".to_string(),
             ..Default::default()
         };
         let mut engine = SyncEngine::with_ignore(
             CouchDb::for_test_with_canned("prefix/", canned),
-            LocalDb::open_in_memory().unwrap(),
+            LocalDb::open_in_memory().must(),
             root.clone(),
             IgnoreMatcher::empty(),
         );
 
-        let since = bootstrap_live_sync(&mut engine).await.expect("bootstrap");
+        let since = bootstrap_live_sync(&mut engine)
+            .await
+            .must_with("bootstrap");
         assert_eq!(
             since, "99-after",
             "live feed must resume from the durable checkpoint, never from 'now'"
@@ -4163,8 +4134,8 @@ mod tests {
 
     #[tokio::test]
     async fn bootstrap_live_unknown_checkpoint_after_failure_errors_not_now() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
         // A remote change whose content cannot be fetched makes the bootstrap
         // sync record an error and therefore NOT save a checkpoint.
         let remote = "prefix/fail.txt".to_string();
@@ -4186,7 +4157,7 @@ mod tests {
         };
         let mut engine = SyncEngine::with_ignore(
             CouchDb::for_test_with_canned("prefix/", canned),
-            LocalDb::open_in_memory().unwrap(),
+            LocalDb::open_in_memory().must(),
             root.clone(),
             IgnoreMatcher::empty(),
         );
@@ -4224,12 +4195,12 @@ mod tests {
 
     #[tokio::test]
     async fn live_transient_create_failure_marks_dirty_and_converges() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
-        std::fs::write(dir.path().join("new.txt"), "hello").unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
+        std::fs::write(dir.path().join("new.txt"), "hello").must();
 
         let mut engine = live_engine_with_transient_failures(
-            LocalDb::open_in_memory().expect("in-memory LocalDb"),
+            LocalDb::open_in_memory().must_with("in-memory LocalDb"),
             root.clone(),
             vec!["prefix/new.txt".to_string()],
             Vec::new(),
@@ -4242,23 +4213,23 @@ mod tests {
         // reconciliation and the error must reach the caller (supervisor).
         handle_local_change(&mut engine, Some(&mut reconcile), &touched, &change)
             .await
-            .expect_err("transient upload failure must surface as an error");
+            .must_err_with("transient upload failure must surface as an error");
         assert!(reconcile.pending(), "failed path must be queued");
         assert!(reconcile.dirty.contains("new.txt"));
 
         // The reconciliation rescan retries the failed upload and converges.
-        let report = engine.sync().await.expect("reconciliation sync");
+        let report = engine.sync().await.must_with("reconciliation sync");
         assert!(report.errors.is_empty(), "reconcile must not leave errors");
         assert!(report.uploaded.0 >= 1, "the failed create must be retried");
     }
 
     #[tokio::test]
     async fn live_transient_edit_failure_marks_dirty_and_converges() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
-        std::fs::write(dir.path().join("edit.txt"), "v1").unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
+        std::fs::write(dir.path().join("edit.txt"), "v1").must();
         // Seed a tracked state, then edit the file so triage sees a change.
-        let local = LocalDb::open_in_memory().expect("in-memory LocalDb");
+        let local = LocalDb::open_in_memory().must_with("in-memory LocalDb");
         local
             .save_file_state(&FileState::new(
                 "edit.txt".to_string(),
@@ -4266,8 +4237,8 @@ mod tests {
                 2,
                 Utc::now(),
             ))
-            .expect("seed state");
-        std::fs::write(dir.path().join("edit.txt"), "v2").unwrap();
+            .must_with("seed state");
+        std::fs::write(dir.path().join("edit.txt"), "v2").must();
 
         let mut engine = live_engine_with_transient_failures(
             local,
@@ -4282,20 +4253,20 @@ mod tests {
 
         handle_local_change(&mut engine, Some(&mut reconcile), &touched, &change)
             .await
-            .expect_err("transient upload failure must surface as an error");
+            .must_err_with("transient upload failure must surface as an error");
         assert!(reconcile.dirty.contains("edit.txt"));
 
-        let report = engine.sync().await.expect("reconciliation sync");
+        let report = engine.sync().await.must_with("reconciliation sync");
         assert!(report.errors.is_empty(), "reconcile must not leave errors");
         assert!(report.uploaded.0 >= 1, "the failed edit must be retried");
     }
 
     #[tokio::test]
     async fn live_transient_delete_failure_marks_dirty_and_converges() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
-        std::fs::write(dir.path().join("del.txt"), "data").unwrap();
-        let local = LocalDb::open_in_memory().expect("in-memory LocalDb");
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
+        std::fs::write(dir.path().join("del.txt"), "data").must();
+        let local = LocalDb::open_in_memory().must_with("in-memory LocalDb");
         local
             .save_file_state(&FileState::new(
                 "del.txt".to_string(),
@@ -4303,7 +4274,7 @@ mod tests {
                 4,
                 Utc::now(),
             ))
-            .expect("seed state");
+            .must_with("seed state");
         let mut engine = live_engine_with_transient_failures(
             local,
             root.clone(),
@@ -4313,15 +4284,15 @@ mod tests {
 
         let mut reconcile = Reconcile::new(Duration::from_secs(30));
         let touched = TouchTracker::new();
-        std::fs::remove_file(dir.path().join("del.txt")).unwrap();
+        std::fs::remove_file(dir.path().join("del.txt")).must();
         let change = Change::local_deleted("del.txt".to_string());
 
         handle_local_change(&mut engine, Some(&mut reconcile), &touched, &change)
             .await
-            .expect_err("transient delete failure must surface as an error");
+            .must_err_with("transient delete failure must surface as an error");
         assert!(reconcile.dirty.contains("del.txt"));
 
-        let report = engine.sync().await.expect("reconciliation sync");
+        let report = engine.sync().await.must_with("reconciliation sync");
         assert!(report.errors.is_empty(), "reconcile must not leave errors");
         assert!(
             report.deleted_remote >= 1,
@@ -4335,12 +4306,12 @@ mod tests {
         // larger than the channel capacity). The overflow notice sets
         // `full_rescan`, and the bounded reconciliation converges the untracked
         // file without another user edit.
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
-        std::fs::write(dir.path().join("burst.txt"), "data").unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
+        std::fs::write(dir.path().join("burst.txt"), "data").must();
 
         let mut engine = live_engine_with_transient_failures(
-            LocalDb::open_in_memory().expect("in-memory LocalDb"),
+            LocalDb::open_in_memory().must_with("in-memory LocalDb"),
             root.clone(),
             Vec::new(),
             Vec::new(),
@@ -4355,7 +4326,7 @@ mod tests {
             "overflow marks a full rescan, not a specific path"
         );
 
-        let report = engine.sync().await.expect("reconciliation sync");
+        let report = engine.sync().await.must_with("reconciliation sync");
         assert_eq!(report.errors, [] as [String; 0]);
         assert!(
             report.uploaded.0 >= 1,
@@ -4389,8 +4360,8 @@ mod tests {
             run_with_restart_budget(worker, "test-worker", 3, Duration::from_millis(1)),
         )
         .await
-        .expect("restart budget must terminate promptly, not loop unbounded")
-        .expect_err("budget exhaustion must surface an error");
+        .must_with("restart budget must terminate promptly, not loop unbounded")
+        .must_err_with("budget exhaustion must surface an error");
         assert!(err.to_string().contains("injected source failure"));
         assert_eq!(
             calls.load(std::sync::atomic::Ordering::SeqCst),
@@ -4417,8 +4388,8 @@ mod tests {
             run_with_restart_budget(worker, "test-worker", 3, Duration::from_millis(1)),
         )
         .await
-        .expect("restart budget must terminate promptly, not loop unbounded")
-        .expect_err("a clean source exit is also a restart trigger");
+        .must_with("restart budget must terminate promptly, not loop unbounded")
+        .must_err_with("a clean source exit is also a restart trigger");
         assert!(err.to_string().contains("giving up"));
         assert_eq!(
             calls.load(std::sync::atomic::Ordering::SeqCst),
@@ -4432,10 +4403,10 @@ mod tests {
         // A closed local watcher source (producer exited) must surface as an
         // error so the supervisor can restart it, not leave the loop spinning
         // on the remaining channels.
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
         let mut engine = live_engine_with_transient_failures(
-            LocalDb::open_in_memory().expect("in-memory LocalDb"),
+            LocalDb::open_in_memory().must_with("in-memory LocalDb"),
             root.clone(),
             Vec::new(),
             Vec::new(),
@@ -4453,19 +4424,23 @@ mod tests {
             Duration::from_secs(5),
             run_live_loop(
                 &mut engine,
-                &config,
-                dir.path(),
+                LiveRunContext {
+                    config: &config,
+                    path: dir.path(),
+                },
                 &Arc::new(RwLock::new(IgnoreMatcher::empty())),
-                local_rx,
-                remote_rx,
-                ack_tx,
-                reconcile_rx,
-                overflow_rx,
+                LiveLoopChannels {
+                    local_rx,
+                    remote_rx,
+                    ack_tx,
+                    reconcile_rx,
+                    overflow_rx,
+                },
                 "0".to_string(),
             ),
         )
         .await
-        .expect("live loop must return on a closed source, not spin");
+        .must_with("live loop must return on a closed source, not spin");
 
         assert!(
             result.is_err(),
@@ -4478,12 +4453,12 @@ mod tests {
         // An edit that lands during the bootstrap-to-watch transition (captured
         // by the watcher started before bootstrap) must be reconciled by the
         // after-bootstrap pass rather than left stranded.
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
-        std::fs::write(dir.path().join("transition.txt"), "hi").unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
+        std::fs::write(dir.path().join("transition.txt"), "hi").must();
 
         let mut engine = live_engine_with_transient_failures(
-            LocalDb::open_in_memory().expect("in-memory LocalDb"),
+            LocalDb::open_in_memory().must_with("in-memory LocalDb"),
             root.clone(),
             Vec::new(),
             Vec::new(),
@@ -4501,19 +4476,23 @@ mod tests {
             Duration::from_secs(5),
             run_live_loop(
                 &mut engine,
-                &config,
-                dir.path(),
+                LiveRunContext {
+                    config: &config,
+                    path: dir.path(),
+                },
                 &Arc::new(RwLock::new(IgnoreMatcher::empty())),
-                local_rx,
-                remote_rx,
-                ack_tx,
-                reconcile_rx,
-                overflow_rx,
+                LiveLoopChannels {
+                    local_rx,
+                    remote_rx,
+                    ack_tx,
+                    reconcile_rx,
+                    overflow_rx,
+                },
                 "0".to_string(),
             ),
         )
         .await
-        .expect("live loop must return after the reconcile pass");
+        .must_with("live loop must return after the reconcile pass");
 
         assert!(result.is_err(), "closed source surfaces as an error");
 
@@ -4523,7 +4502,7 @@ mod tests {
             engine
                 .get_file_state("transition.txt")
                 .await
-                .unwrap()
+                .must()
                 .is_some(),
             "edit landed during bootstrap must be reconciled after bootstrap"
         );
@@ -4616,14 +4595,14 @@ mod tests {
         let config = notify_test_config();
         let sender = Arc::new(FakeSender::new(vec![Ok(ok_response())]));
         let (notifier, outcome) = matrix_notify_test_notifier(&config, sender.clone())
-            .expect("complete Matrix credentials must build the test notifier");
+            .must_with("complete Matrix credentials must build the test notifier");
         assert_eq!(outcome.matrix_url, "https://matrix.example.com");
         assert_eq!(outcome.message, NOTIFY_TEST_MESSAGE);
 
         notifier
             .send_test_message()
             .await
-            .expect("fake sender accepts the test send");
+            .must_with("fake sender accepts the test send");
 
         let urls = sender.urls();
         assert_eq!(urls.len(), 1);
@@ -4731,8 +4710,8 @@ mod tests {
     /// Store `conflict` in a fresh per-root DB and return its path.
     fn db_with_conflict(dir: &TempDir, conflict: &Conflict) -> PathBuf {
         let db_path = dir.path().join("state.db");
-        let db = LocalDb::open(&db_path).unwrap();
-        db.store_conflict(conflict).unwrap();
+        let db = LocalDb::open(&db_path).must();
+        db.store_conflict(conflict).must();
         drop(db);
         db_path
     }
@@ -4740,7 +4719,7 @@ mod tests {
     #[tokio::test]
     async fn both_channels_each_receive_conflict_once() {
         let config = delivery_config(NotifyOnConflict::Enabled);
-        let dir = TempDir::new().unwrap();
+        let dir = TempDir::new().must();
         let db_path = db_with_conflict(&dir, &make_conflict("/a.txt", "2-abc"));
 
         let tg_sender = Arc::new(FakeSender::new(vec![Ok(ok_response())]));
@@ -4776,7 +4755,7 @@ mod tests {
     #[tokio::test]
     async fn failed_channel_retries_without_duplicating_successful_channel() {
         let config = delivery_config(NotifyOnConflict::Enabled);
-        let dir = TempDir::new().unwrap();
+        let dir = TempDir::new().must();
         let db_path = db_with_conflict(&dir, &make_conflict("/a.txt", "2-abc"));
 
         // Telegram succeeds; Matrix fails on its first attempt.
@@ -4846,8 +4825,8 @@ mod tests {
         let config = delivery_config(NotifyOnConflict::Enabled);
         // Two independent roots, each holding a conflict at the same relative
         // path. Each root has its own local DB, so both are delivered.
-        let dir_a = TempDir::new().unwrap();
-        let dir_b = TempDir::new().unwrap();
+        let dir_a = TempDir::new().must();
+        let dir_b = TempDir::new().must();
         let db_a = db_with_conflict(&dir_a, &make_conflict("/same.txt", "2-abc"));
         let db_b = db_with_conflict(&dir_b, &make_conflict("/same.txt", "2-abc"));
 
@@ -4883,7 +4862,7 @@ mod tests {
     #[tokio::test]
     async fn recurrent_conflict_new_generation_is_notified_again() {
         let config = delivery_config(NotifyOnConflict::Enabled);
-        let dir = TempDir::new().unwrap();
+        let dir = TempDir::new().must();
         let db_path = dir.path().join("state.db");
 
         let tg_sender = Arc::new(FakeSender::new(vec![Ok(ok_response()), Ok(ok_response())]));
@@ -4891,9 +4870,8 @@ mod tests {
 
         // First conflict at generation 2.
         {
-            let db = LocalDb::open(&db_path).unwrap();
-            db.store_conflict(&make_conflict("/a.txt", "2-abc"))
-                .unwrap();
+            let db = LocalDb::open(&db_path).must();
+            db.store_conflict(&make_conflict("/a.txt", "2-abc")).must();
         }
         notify_conflicts(
             "telegram",
@@ -4921,9 +4899,8 @@ mod tests {
         // A recurrent conflict at the same path with a new generation is a
         // brand-new conflict and is delivered again.
         {
-            let db = LocalDb::open(&db_path).unwrap();
-            db.store_conflict(&make_conflict("/a.txt", "3-def"))
-                .unwrap();
+            let db = LocalDb::open(&db_path).must();
+            db.store_conflict(&make_conflict("/a.txt", "3-def")).must();
         }
         notify_conflicts(
             "telegram",
@@ -4944,7 +4921,7 @@ mod tests {
     #[tokio::test]
     async fn disabled_conflict_notifications_send_none() {
         let config = delivery_config(NotifyOnConflict::Disabled);
-        let dir = TempDir::new().unwrap();
+        let dir = TempDir::new().must();
         let db_path = db_with_conflict(&dir, &make_conflict("/a.txt", "2-abc"));
 
         let tg_sender = Arc::new(FakeSender::new(vec![Ok(ok_response())]));
@@ -4970,7 +4947,7 @@ mod tests {
     #[tokio::test]
     async fn hung_notifier_times_out_and_sync_continues() {
         let config = delivery_config(NotifyOnConflict::Enabled);
-        let dir = TempDir::new().unwrap();
+        let dir = TempDir::new().must();
         let db_path = db_with_conflict(&dir, &make_conflict("/a.txt", "2-abc"));
 
         // A notifier whose HTTP transport never responds must not block sync:
@@ -4995,9 +4972,9 @@ mod tests {
         );
 
         // Nothing was marked delivered, so it remains retryable next cycle.
-        let db = LocalDb::open(&db_path).unwrap();
+        let db = LocalDb::open(&db_path).must();
         assert!(
-            db.delivered_conflicts("telegram").unwrap().is_empty(),
+            db.delivered_conflicts("telegram").must().is_empty(),
             "timed-out delivery must stay retryable"
         );
     }
@@ -5008,28 +4985,9 @@ mod tests {
     /// variables, mirroring the pattern in `main.rs` tests.
     static INSTALL_ENV_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
-    #[allow(
-        unsafe_code,
-        reason = "test-only env restore helper; callers hold INSTALL_ENV_LOCK so mutation is serialized"
-    )]
-    fn restore_env_var(key: &str, previous: Option<std::ffi::OsString>) {
-        match previous {
-            Some(v) => {
-                // SAFETY: callers hold `INSTALL_ENV_LOCK`, so this test-only
-                // environment mutation cannot race another test thread.
-                unsafe { std::env::set_var(key, v) }
-            }
-            None => {
-                // SAFETY: the same lock-serialized test-only mutation; removing
-                // a variable set under exclusive access is safe.
-                unsafe { std::env::remove_var(key) }
-            }
-        }
-    }
-
     fn assert_no_staging_residue(dir: &Path) {
         let leftovers: Vec<String> = std::fs::read_dir(dir)
-            .unwrap()
+            .must()
             .filter_map(Result::ok)
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .filter(|name| name.contains(".new-"))
@@ -5084,16 +5042,16 @@ mod tests {
 
     #[test]
     fn install_binary_replaces_existing_target_atomically() {
-        let dir = TempDir::new().unwrap();
+        let dir = TempDir::new().must();
         let source = dir.path().join("new-bin");
         let target = dir.path().join("couchdb-file-sync");
-        std::fs::write(&source, "new-content").unwrap();
-        std::fs::write(&target, "old-content").unwrap();
+        std::fs::write(&source, "new-content").must();
+        std::fs::write(&target, "old-content").must();
 
-        install_binary(&source, &target).expect("atomic replace should succeed");
+        install_binary(&source, &target).must_with("atomic replace should succeed");
 
         assert_eq!(
-            std::fs::read_to_string(&target).unwrap(),
+            std::fs::read_to_string(&target).must(),
             "new-content",
             "target must hold the new executable"
         );
@@ -5102,51 +5060,51 @@ mod tests {
 
     #[test]
     fn install_binary_replaces_running_executable() {
-        let dir = TempDir::new().unwrap();
+        let dir = TempDir::new().must();
         let source = dir.path().join("new-bin");
         let target = dir.path().join("couchdb-file-sync");
-        std::fs::write(&source, "#!/bin/sh\necho new\nexit 0\n").unwrap();
-        std::fs::write(&target, "#!/bin/sh\nsleep 30\n").unwrap();
-        set_mode(&source, 0o755).unwrap();
-        set_mode(&target, 0o755).unwrap();
+        std::fs::write(&source, "#!/bin/sh\necho new\nexit 0\n").must();
+        std::fs::write(&target, "#!/bin/sh\nsleep 30\n").must();
+        set_mode(&source, 0o755).must();
+        set_mode(&target, 0o755).must();
 
         // Hold the old inode "in use" by executing it as a background child;
         // a direct in-place copy would fail with ETXTBSY, but the atomic
         // rename must still swap in the new executable.
         let mut child = std::process::Command::new(&target)
             .spawn()
-            .expect("old binary should be executable");
+            .must_with("old binary should be executable");
 
         install_binary(&source, &target)
-            .expect("atomic upgrade over a running executable succeeds");
+            .must_with("atomic upgrade over a running executable succeeds");
 
         assert_eq!(
-            std::fs::read_to_string(&target).unwrap(),
+            std::fs::read_to_string(&target).must(),
             "#!/bin/sh\necho new\nexit 0\n",
             "target path must now point at the new executable"
         );
         assert_no_staging_residue(dir.path());
 
-        let _ = child.kill();
-        let _ = child.wait();
+        let _ignored = child.kill();
+        let _ignored = child.wait();
     }
 
     #[test]
     fn install_binary_preserves_old_target_on_stage_failure() {
-        let dir = TempDir::new().unwrap();
+        let dir = TempDir::new().must();
         let source = dir.path().join("missing-source");
         let target = dir.path().join("couchdb-file-sync");
-        std::fs::write(&target, "old-content").unwrap();
+        std::fs::write(&target, "old-content").must();
 
-        let err =
-            install_binary(&source, &target).expect_err("copying from a missing source must fail");
+        let err = install_binary(&source, &target)
+            .must_err_with("copying from a missing source must fail");
 
         assert!(
             format!("{err:#}").contains("Failed to stage"),
             "expected a staging failure, got: {err:#}"
         );
         assert_eq!(
-            std::fs::read_to_string(&target).unwrap(),
+            std::fs::read_to_string(&target).must(),
             "old-content",
             "a failed install must leave the previous executable untouched"
         );
@@ -5155,46 +5113,40 @@ mod tests {
 
     #[test]
     fn install_binary_repeated_install_leaves_no_residue() {
-        let dir = TempDir::new().unwrap();
+        let dir = TempDir::new().must();
         let source = dir.path().join("new-bin");
         let target = dir.path().join("couchdb-file-sync");
-        std::fs::write(&source, "v1").unwrap();
+        std::fs::write(&source, "v1").must();
 
-        install_binary(&source, &target).unwrap();
-        std::fs::write(&source, "v2").unwrap();
-        install_binary(&source, &target).unwrap();
+        install_binary(&source, &target).must();
+        std::fs::write(&source, "v2").must();
+        install_binary(&source, &target).must();
 
-        assert_eq!(std::fs::read_to_string(&target).unwrap(), "v2");
+        assert_eq!(std::fs::read_to_string(&target).must(), "v2");
         assert_no_staging_residue(dir.path());
     }
 
     #[test]
-    #[allow(
-        unsafe_code,
-        reason = "test mutates COUCHDB_FILE_SYNC_SYSTEMCTL under INSTALL_ENV_LOCK; std::env::set_var is unsafe in edition 2024"
-    )]
     fn run_systemctl_user_surfaces_manager_permission_errors() {
-        let dir = TempDir::new().unwrap();
+        let dir = TempDir::new().must();
         let bin = dir.path().join("bin");
-        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&bin).must();
         // Fake systemctl that always fails (e.g. permission denied).
         let fake = bin.join("systemctl");
-        std::fs::write(&fake, "#!/bin/sh\nexit 1\n").unwrap();
-        set_mode(&fake, 0o755).unwrap();
+        std::fs::write(&fake, "#!/bin/sh\nexit 1\n").must();
+        set_mode(&fake, 0o755).must();
 
         let _guard = INSTALL_ENV_LOCK.lock();
         let old = std::env::var_os("COUCHDB_FILE_SYNC_SYSTEMCTL");
         // SAFETY: `INSTALL_ENV_LOCK` serializes all environment mutations in
         // these tests, and the guard is held until the variable is restored
         // below, so no concurrent test observes the change.
-        unsafe {
-            std::env::set_var("COUCHDB_FILE_SYNC_SYSTEMCTL", &fake);
-        }
+        set_env("COUCHDB_FILE_SYNC_SYSTEMCTL", &fake);
 
         let result = run_systemctl_user(&["daemon-reload"]);
-        restore_env_var("COUCHDB_FILE_SYNC_SYSTEMCTL", old);
+        restore_env("COUCHDB_FILE_SYNC_SYSTEMCTL", old);
 
-        let err = result.expect_err("a failing systemctl must surface an error");
+        let err = result.must_err_with("a failing systemctl must surface an error");
         assert!(
             format!("{err:#}").contains("exited with status"),
             "got: {err:#}"
@@ -5202,43 +5154,33 @@ mod tests {
     }
 
     #[test]
-    #[allow(
-        unsafe_code,
-        reason = "test mutates COUCHDB_FILE_SYNC_SYSTEMCTL under INSTALL_ENV_LOCK; std::env::set_var is unsafe in edition 2024"
-    )]
     fn run_systemctl_user_ignore_missing_ignores_missing_unit() {
-        let dir = TempDir::new().unwrap();
+        let dir = TempDir::new().must();
         let bin = dir.path().join("bin");
-        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&bin).must();
         // Fake systemctl that fails for both the op and `status` -> missing unit.
         let fake = bin.join("systemctl");
-        std::fs::write(&fake, "#!/bin/sh\nexit 1\n").unwrap();
-        set_mode(&fake, 0o755).unwrap();
+        std::fs::write(&fake, "#!/bin/sh\nexit 1\n").must();
+        set_mode(&fake, 0o755).must();
 
         let _guard = INSTALL_ENV_LOCK.lock();
         let old = std::env::var_os("COUCHDB_FILE_SYNC_SYSTEMCTL");
         // SAFETY: `INSTALL_ENV_LOCK` serializes all environment mutations in
         // these tests, and the guard is held until the variable is restored
         // below, so no concurrent test observes the change.
-        unsafe {
-            std::env::set_var("COUCHDB_FILE_SYNC_SYSTEMCTL", &fake);
-        }
+        set_env("COUCHDB_FILE_SYNC_SYSTEMCTL", &fake);
 
         let result = run_systemctl_user_ignore_missing(&["disable", "--now", SYSTEMD_UNIT_NAME]);
-        restore_env_var("COUCHDB_FILE_SYNC_SYSTEMCTL", old);
+        restore_env("COUCHDB_FILE_SYNC_SYSTEMCTL", old);
 
-        result.expect("a missing unit must be ignored");
+        result.must_with("a missing unit must be ignored");
     }
 
     #[test]
-    #[allow(
-        unsafe_code,
-        reason = "test mutates COUCHDB_FILE_SYNC_SYSTEMCTL under INSTALL_ENV_LOCK; std::env::set_var is unsafe in edition 2024"
-    )]
     fn run_systemctl_user_ignore_missing_propagates_unrelated_manager_failure() {
-        let dir = TempDir::new().unwrap();
+        let dir = TempDir::new().must();
         let bin = dir.path().join("bin");
-        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&bin).must();
         // Fake systemctl: the requested op fails but `status` succeeds -> the
         // unit exists, so the failure is a real manager error, not a missing unit.
         let fake = bin.join("systemctl");
@@ -5246,22 +5188,20 @@ mod tests {
             &fake,
             "#!/bin/sh\n[ \"$2\" = \"status\" ] && exit 0 || exit 1\n",
         )
-        .unwrap();
-        set_mode(&fake, 0o755).unwrap();
+        .must();
+        set_mode(&fake, 0o755).must();
 
         let _guard = INSTALL_ENV_LOCK.lock();
         let old = std::env::var_os("COUCHDB_FILE_SYNC_SYSTEMCTL");
         // SAFETY: `INSTALL_ENV_LOCK` serializes all environment mutations in
         // these tests, and the guard is held until the variable is restored
         // below, so no concurrent test observes the change.
-        unsafe {
-            std::env::set_var("COUCHDB_FILE_SYNC_SYSTEMCTL", &fake);
-        }
+        set_env("COUCHDB_FILE_SYNC_SYSTEMCTL", &fake);
 
         let result = run_systemctl_user_ignore_missing(&["disable", "--now", SYSTEMD_UNIT_NAME]);
-        restore_env_var("COUCHDB_FILE_SYNC_SYSTEMCTL", old);
+        restore_env("COUCHDB_FILE_SYNC_SYSTEMCTL", old);
 
-        let err = result.expect_err("uninstall must not ignore a real manager failure");
+        let err = result.must_err_with("uninstall must not ignore a real manager failure");
         assert!(
             format!("{err:#}").contains("exited with status"),
             "got: {err:#}"
@@ -5269,14 +5209,10 @@ mod tests {
     }
 
     #[test]
-    #[allow(
-        unsafe_code,
-        reason = "test mutates COUCHDB_FILE_SYNC_SYSTEMCTL under INSTALL_ENV_LOCK; std::env::set_var is unsafe in edition 2024"
-    )]
     fn reload_and_enable_service_explicitly_restarts_after_enable() {
-        let dir = TempDir::new().unwrap();
+        let dir = TempDir::new().must();
         let fake_bin = dir.path().join("fakebin");
-        std::fs::create_dir_all(&fake_bin).unwrap();
+        std::fs::create_dir_all(&fake_bin).must();
 
         // Fake systemctl that records every invocation and succeeds. Only
         // `COUCHDB_FILE_SYNC_SYSTEMCTL` is mutated here (never HOME/XDG), so
@@ -5288,24 +5224,22 @@ mod tests {
             &fake,
             format!("#!/bin/sh\necho \"$@\" >> '{}'\nexit 0\n", log.display()),
         )
-        .unwrap();
-        set_mode(&fake, 0o755).unwrap();
+        .must();
+        set_mode(&fake, 0o755).must();
 
         let _guard = INSTALL_ENV_LOCK.lock();
         let old_sys = std::env::var_os("COUCHDB_FILE_SYNC_SYSTEMCTL");
         // SAFETY: `INSTALL_ENV_LOCK` serializes all environment mutations in
         // these tests, and the guard is held until the variable is restored
         // below, so no concurrent test observes the change.
-        unsafe {
-            std::env::set_var("COUCHDB_FILE_SYNC_SYSTEMCTL", &fake);
-        }
+        set_env("COUCHDB_FILE_SYNC_SYSTEMCTL", &fake);
 
         let result = reload_and_enable_service();
-        restore_env_var("COUCHDB_FILE_SYNC_SYSTEMCTL", old_sys);
+        restore_env("COUCHDB_FILE_SYNC_SYSTEMCTL", old_sys);
 
-        result.expect("reload_and_enable_service should succeed with a fake systemctl");
+        result.must_with("reload_and_enable_service should succeed with a fake systemctl");
 
-        let calls = std::fs::read_to_string(&log).unwrap();
+        let calls = std::fs::read_to_string(&log).must();
         assert!(
             calls.contains("daemon-reload"),
             "must reload systemd: {calls}"
@@ -5324,17 +5258,17 @@ mod tests {
 
     #[tokio::test]
     async fn init_fresh_directory_creates_state_db_and_default_ignore() {
-        let dir = TempDir::new().unwrap();
+        let dir = TempDir::new().must();
         let root = dir.path().join("sync-root");
         init(&root, None, None, PathConfigured::Configured)
             .await
-            .expect("init must create a fresh sync directory");
+            .must_with("init must create a fresh sync directory");
 
         assert!(
             root.join(".couchdb-file-sync").join("state.db").exists(),
             "init must create the state database"
         );
-        let ignore = std::fs::read_to_string(root.join(".sync-ignore")).unwrap();
+        let ignore = std::fs::read_to_string(root.join(".sync-ignore")).must();
         assert!(
             ignore.contains(".couchdb-file-sync/"),
             "default ignore must protect the internal state dir: {ignore}"
@@ -5344,21 +5278,21 @@ mod tests {
 
     #[tokio::test]
     async fn init_returns_early_when_new_state_db_already_exists() {
-        let dir = TempDir::new().unwrap();
+        let dir = TempDir::new().must();
         let root = dir.path().join("sync-root");
-        std::fs::create_dir_all(root.join(".couchdb-file-sync")).unwrap();
-        std::fs::write(root.join(".couchdb-file-sync").join("state.db"), "sentinel").unwrap();
+        std::fs::create_dir_all(root.join(".couchdb-file-sync")).must();
+        std::fs::write(root.join(".couchdb-file-sync").join("state.db"), "sentinel").must();
 
         init(&root, None, None, PathConfigured::Configured)
             .await
-            .unwrap();
+            .must();
 
         assert!(
             !root.join(".sync-ignore").exists(),
             "an already-initialized root must not create a default ignore file"
         );
         assert_eq!(
-            std::fs::read_to_string(root.join(".couchdb-file-sync").join("state.db")).unwrap(),
+            std::fs::read_to_string(root.join(".couchdb-file-sync").join("state.db")).must(),
             "sentinel",
             "init must not overwrite an existing state database"
         );
@@ -5366,14 +5300,14 @@ mod tests {
 
     #[tokio::test]
     async fn init_returns_early_when_only_legacy_state_db_exists() {
-        let dir = TempDir::new().unwrap();
+        let dir = TempDir::new().must();
         let root = dir.path().join("sync-root");
-        std::fs::create_dir_all(root.join(".couchfs")).unwrap();
-        std::fs::write(root.join(".couchfs").join("state.db"), "legacy").unwrap();
+        std::fs::create_dir_all(root.join(".couchfs")).must();
+        std::fs::write(root.join(".couchfs").join("state.db"), "legacy").must();
 
         init(&root, None, None, PathConfigured::Configured)
             .await
-            .unwrap();
+            .must();
 
         assert!(
             !root.join(".sync-ignore").exists(),
@@ -5384,17 +5318,17 @@ mod tests {
 
     #[tokio::test]
     async fn init_preserves_existing_custom_ignore_file() {
-        let dir = TempDir::new().unwrap();
+        let dir = TempDir::new().must();
         let root = dir.path().join("sync-root");
-        std::fs::create_dir_all(&root).unwrap();
-        std::fs::write(root.join(".sync-ignore"), "# custom\nsecret/\n").unwrap();
+        std::fs::create_dir_all(&root).must();
+        std::fs::write(root.join(".sync-ignore"), "# custom\nsecret/\n").must();
 
         init(&root, None, None, PathConfigured::Configured)
             .await
-            .unwrap();
+            .must();
 
         assert_eq!(
-            std::fs::read_to_string(root.join(".sync-ignore")).unwrap(),
+            std::fs::read_to_string(root.join(".sync-ignore")).must(),
             "# custom\nsecret/\n",
             "init must never overwrite a user-authored ignore file"
         );
@@ -5421,7 +5355,7 @@ mod tests {
     fn telegram_conflict_notifier_requires_both_fields_nonempty() {
         let mut config = AppConfig::default();
         config.notifications.telegram.credentials = Some(telegram_credentials("tok", "chat"));
-        let notifier = telegram_conflict_notifier(&config).expect("complete credentials");
+        let notifier = telegram_conflict_notifier(&config).must_with("complete credentials");
         let debug = format!("{notifier:?}");
         assert!(debug.contains("chat_id: \"chat\""), "got: {debug}");
 
@@ -5453,7 +5387,7 @@ mod tests {
         );
 
         config.notifications.notify_on_sync_error = true;
-        let notifier = telegram_error_notifier(&config).expect("enabled error notifications");
+        let notifier = telegram_error_notifier(&config).must_with("enabled error notifications");
         assert!(format!("{notifier:?}").contains("chat_id: \"chat\""));
 
         config.notifications.telegram.credentials = Some(telegram_credentials("tok", ""));
@@ -5469,7 +5403,7 @@ mod tests {
             "tok",
             "!room:example.com",
         ));
-        let notifier = matrix_conflict_notifier(&config).expect("complete credentials");
+        let notifier = matrix_conflict_notifier(&config).must_with("complete credentials");
         let debug = format!("{notifier:?}");
         assert!(
             debug.contains("homeserver_url: \"https://mx.example.com\""),
@@ -5513,7 +5447,7 @@ mod tests {
         );
 
         config.notifications.notify_on_sync_error = true;
-        let notifier = matrix_error_notifier(&config).expect("enabled error notifications");
+        let notifier = matrix_error_notifier(&config).must_with("enabled error notifications");
         assert!(format!("{notifier:?}").contains("room_id: \"!room:example.com\""));
 
         config.notifications.matrix.credentials =
@@ -5559,7 +5493,7 @@ mod tests {
             "tok",
             "!room:example.com",
         ));
-        let credentials = require_matrix_credentials(&config).expect("complete credentials");
+        let credentials = require_matrix_credentials(&config).must_with("complete credentials");
         assert_eq!(credentials.homeserver_url, "https://mx.example.com");
         assert_eq!(credentials.access_token, "tok");
         assert_eq!(credentials.room_id, "!room:example.com");
@@ -5568,26 +5502,18 @@ mod tests {
     // ── systemctl path + PATH quoting ──────────────────────────────────────
 
     #[test]
-    #[allow(
-        unsafe_code,
-        reason = "test mutates COUCHDB_FILE_SYNC_SYSTEMCTL under INSTALL_ENV_LOCK; std::env::set_var is unsafe in edition 2024"
-    )]
     fn systemctl_path_env_override_and_empty_fallback() {
         let _guard = INSTALL_ENV_LOCK.lock();
         let old = std::env::var_os("COUCHDB_FILE_SYNC_SYSTEMCTL");
 
         // SAFETY: INSTALL_ENV_LOCK serializes env mutation; no concurrent test
         // reads or writes env vars.
-        unsafe {
-            std::env::set_var("COUCHDB_FILE_SYNC_SYSTEMCTL", "/opt/custom/systemctl");
-        }
+        set_env("COUCHDB_FILE_SYNC_SYSTEMCTL", "/opt/custom/systemctl");
         assert_eq!(systemctl_path(), PathBuf::from("/opt/custom/systemctl"));
 
         // SAFETY: INSTALL_ENV_LOCK serializes env mutation; no concurrent test
         // reads or writes env vars.
-        unsafe {
-            std::env::set_var("COUCHDB_FILE_SYNC_SYSTEMCTL", "");
-        }
+        set_env("COUCHDB_FILE_SYNC_SYSTEMCTL", "");
         assert_eq!(
             systemctl_path(),
             PathBuf::from("systemctl"),
@@ -5596,12 +5522,10 @@ mod tests {
 
         // SAFETY: INSTALL_ENV_LOCK serializes env mutation; no concurrent test
         // reads or writes env vars.
-        unsafe {
-            std::env::remove_var("COUCHDB_FILE_SYNC_SYSTEMCTL");
-        }
+        remove_env("COUCHDB_FILE_SYNC_SYSTEMCTL");
         assert_eq!(systemctl_path(), PathBuf::from("systemctl"));
 
-        restore_env_var("COUCHDB_FILE_SYNC_SYSTEMCTL", old);
+        restore_env("COUCHDB_FILE_SYNC_SYSTEMCTL", old);
     }
 
     #[test]
@@ -5626,23 +5550,23 @@ mod tests {
 
     #[test]
     fn remove_if_exists_removes_file_and_ignores_missing() {
-        let dir = TempDir::new().unwrap();
+        let dir = TempDir::new().must();
         let file = dir.path().join("artifact");
-        std::fs::write(&file, "data").unwrap();
+        std::fs::write(&file, "data").must();
 
-        remove_if_exists(&file).expect("existing file must be removed");
+        remove_if_exists(&file).must_with("existing file must be removed");
         assert!(!file.exists());
-        remove_if_exists(&file).expect("a missing file is a no-op");
+        remove_if_exists(&file).must_with("a missing file is a no-op");
     }
 
     #[test]
     fn remove_if_exists_propagates_non_not_found_errors() {
-        let dir = TempDir::new().unwrap();
+        let dir = TempDir::new().must();
         let dir_path = dir.path().join("directory");
-        std::fs::create_dir_all(&dir_path).unwrap();
+        std::fs::create_dir_all(&dir_path).must();
 
         let err = remove_if_exists(&dir_path)
-            .expect_err("remove_file on a directory must surface an error");
+            .must_err_with("remove_file on a directory must surface an error");
         assert!(
             format!("{err:#}").contains("Failed to remove"),
             "got: {err:#}"
@@ -5653,28 +5577,27 @@ mod tests {
 
     fn root_with_state_db(dir: &TempDir) -> PathBuf {
         let root = dir.path().join("sync-root");
-        std::fs::create_dir_all(root.join(".couchdb-file-sync")).unwrap();
+        std::fs::create_dir_all(root.join(".couchdb-file-sync")).must();
         root
     }
 
     #[test]
     fn conflicts_for_reads_stored_conflicts() {
-        let dir = TempDir::new().unwrap();
+        let dir = TempDir::new().must();
         let root = root_with_state_db(&dir);
         let db_path = root.join(".couchdb-file-sync").join("state.db");
-        let db = LocalDb::open(&db_path).unwrap();
-        db.store_conflict(&make_conflict("/a.txt", "2-abc"))
-            .unwrap();
+        let db = LocalDb::open(&db_path).must();
+        db.store_conflict(&make_conflict("/a.txt", "2-abc")).must();
         drop(db);
 
-        let conflicts = conflicts_for(&root).expect("stored conflict must be read");
+        let conflicts = conflicts_for(&root).must_with("stored conflict must be read");
         assert_eq!(conflicts.len(), 1);
         assert_eq!(conflicts[0].path, "/a.txt");
     }
 
     #[test]
     fn conflicts_for_errors_when_state_db_cannot_open() {
-        let dir = TempDir::new().unwrap();
+        let dir = TempDir::new().must();
         let root = dir.path().join("missing-root");
         assert!(
             conflicts_for(&root).is_err(),
@@ -5684,25 +5607,24 @@ mod tests {
 
     #[test]
     fn status_summary_reports_counts_conflicts_and_checkpoint() {
-        let dir = TempDir::new().unwrap();
+        let dir = TempDir::new().must();
         let root = root_with_state_db(&dir);
-        std::fs::write(root.join("a.txt"), "a").unwrap();
-        std::fs::write(root.join("b.txt"), "b").unwrap();
+        std::fs::write(root.join("a.txt"), "a").must();
+        std::fs::write(root.join("b.txt"), "b").must();
         let db_path = root.join(".couchdb-file-sync").join("state.db");
-        let db = LocalDb::open(&db_path).unwrap();
+        let db = LocalDb::open(&db_path).must();
         db.save_file_state(&FileState::new(
             "a.txt".to_string(),
             "hash-a".to_string(),
             1,
             Utc::now(),
         ))
-        .unwrap();
-        db.store_conflict(&make_conflict("/a.txt", "2-abc"))
-            .unwrap();
-        db.save_checkpoint("7-seq").unwrap();
+        .must();
+        db.store_conflict(&make_conflict("/a.txt", "2-abc")).must();
+        db.save_checkpoint("7-seq").must();
         drop(db);
 
-        let summary = status_summary(&root).expect("status must read state");
+        let summary = status_summary(&root).must_with("status must read state");
         assert_eq!(summary.sync_directory, root);
         assert_eq!(summary.tracked_files, 1);
         assert_eq!(summary.pending_conflicts, 1);
@@ -5716,20 +5638,20 @@ mod tests {
 
     #[test]
     fn validate_sync_mapping_bound_matched_and_mismatched() {
-        let db = LocalDb::open_in_memory().unwrap();
+        let db = LocalDb::open_in_memory().must();
         let identity = SyncIdentity::new("/root", "db", "uuid-1", "notes/");
 
         // Fresh state binds conservatively and persists the binding.
-        validate_sync_mapping(&db, &identity, PersistBind::Persist).expect("fresh bind");
-        assert_eq!(db.get_sync_identity().unwrap(), Some(identity.clone()));
+        validate_sync_mapping(&db, &identity, PersistBind::Persist).must_with("fresh bind");
+        assert_eq!(db.get_sync_identity().must(), Some(identity.clone()));
 
         // Same identity matches without error.
-        validate_sync_mapping(&db, &identity, PersistBind::Persist).expect("matched");
+        validate_sync_mapping(&db, &identity, PersistBind::Persist).must_with("matched");
 
         // A changed mapping must fail closed.
         let changed = SyncIdentity::new("/root", "db", "uuid-2", "notes/");
         let err = validate_sync_mapping(&db, &changed, PersistBind::Persist)
-            .expect_err("changed mapping must be rejected");
+            .must_err_with("changed mapping must be rejected");
         assert!(
             format!("{err:#}").contains("Sync mapping changed"),
             "got: {err:#}"
@@ -5738,13 +5660,13 @@ mod tests {
 
     #[test]
     fn validate_sync_mapping_read_only_does_not_persist_bind() {
-        let db = LocalDb::open_in_memory().unwrap();
+        let db = LocalDb::open_in_memory().must();
         let identity = SyncIdentity::new("/root", "db", "uuid-1", "notes/");
 
         validate_sync_mapping(&db, &identity, PersistBind::ReadOnly)
-            .expect("read-only validation of fresh state");
+            .must_with("read-only validation of fresh state");
         assert_eq!(
-            db.get_sync_identity().unwrap(),
+            db.get_sync_identity().must(),
             None,
             "read-only validation must never write the binding"
         );
@@ -5752,10 +5674,10 @@ mod tests {
 
     #[test]
     fn bind_sync_mapping_persists_identity() {
-        let db = LocalDb::open_in_memory().unwrap();
+        let db = LocalDb::open_in_memory().must();
         let identity = SyncIdentity::new("/root", "db", "uuid-1", "notes/");
-        bind_sync_mapping(&db, &identity).expect("bind");
-        assert_eq!(db.get_sync_identity().unwrap(), Some(identity));
+        bind_sync_mapping(&db, &identity).must_with("bind");
+        assert_eq!(db.get_sync_identity().must(), Some(identity));
     }
 
     // ── install helpers ────────────────────────────────────────────────────
@@ -5774,13 +5696,13 @@ mod tests {
 
     #[test]
     fn write_service_file_writes_rendered_unit() {
-        let dir = TempDir::new().unwrap();
+        let dir = TempDir::new().must();
         let paths = install_paths_in(&dir);
-        std::fs::create_dir_all(&paths.systemd_user_dir).unwrap();
+        std::fs::create_dir_all(&paths.systemd_user_dir).must();
 
-        write_service_file(&paths).expect("service file must be written");
+        write_service_file(&paths).must_with("service file must be written");
 
-        let content = std::fs::read_to_string(&paths.service_file).unwrap();
+        let content = std::fs::read_to_string(&paths.service_file).must();
         assert!(content.contains("ExecStart="), "got: {content}");
         assert!(content.contains("Environment=PATH="), "got: {content}");
         assert!(content.contains("[Service]"), "got: {content}");
@@ -5788,14 +5710,10 @@ mod tests {
     }
 
     #[test]
-    #[allow(
-        unsafe_code,
-        reason = "test mutates COUCHDB_FILE_SYNC_SYSTEMCTL under INSTALL_ENV_LOCK; std::env::set_var is unsafe in edition 2024"
-    )]
     fn stop_and_disable_service_propagates_manager_failure() {
-        let dir = TempDir::new().unwrap();
+        let dir = TempDir::new().must();
         let bin = dir.path().join("bin");
-        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&bin).must();
         // The requested disable fails, but `status` succeeds: the unit exists,
         // so the failure is a real manager error and must not be ignored.
         let fake = bin.join("systemctl");
@@ -5803,19 +5721,17 @@ mod tests {
             &fake,
             "#!/bin/sh\n[ \"$2\" = \"status\" ] && exit 0 || exit 1\n",
         )
-        .unwrap();
-        set_mode(&fake, 0o755).unwrap();
+        .must();
+        set_mode(&fake, 0o755).must();
 
         let _guard = INSTALL_ENV_LOCK.lock();
         let old = std::env::var_os("COUCHDB_FILE_SYNC_SYSTEMCTL");
         // SAFETY: INSTALL_ENV_LOCK serializes env mutation; no concurrent test
         // reads or writes env vars.
-        unsafe {
-            std::env::set_var("COUCHDB_FILE_SYNC_SYSTEMCTL", &fake);
-        }
+        set_env("COUCHDB_FILE_SYNC_SYSTEMCTL", &fake);
 
         let result = stop_and_disable_service();
-        restore_env_var("COUCHDB_FILE_SYNC_SYSTEMCTL", old);
+        restore_env("COUCHDB_FILE_SYNC_SYSTEMCTL", old);
 
         assert!(
             result.is_err(),
@@ -5824,26 +5740,18 @@ mod tests {
     }
 
     #[test]
-    #[allow(
-        unsafe_code,
-        reason = "test mutates HOME under INSTALL_ENV_LOCK; std::env::set_var is unsafe in edition 2024"
-    )]
     fn install_paths_detect_treats_empty_xdg_vars_as_unset() {
-        let dir = TempDir::new().unwrap();
+        let dir = TempDir::new().must();
         let _guard = INSTALL_ENV_LOCK.lock();
         let old_home = std::env::var_os("HOME");
         let old_bin = std::env::var_os("XDG_BIN_HOME");
         let old_config = std::env::var_os("XDG_CONFIG_HOME");
 
-        // SAFETY: INSTALL_ENV_LOCK serializes env mutation; no concurrent test
-        // reads or writes env vars.
-        unsafe {
-            std::env::set_var("HOME", dir.path());
-            std::env::set_var("XDG_BIN_HOME", "");
-            std::env::set_var("XDG_CONFIG_HOME", "");
-        }
+        set_env("HOME", dir.path());
+        set_env("XDG_BIN_HOME", "");
+        set_env("XDG_CONFIG_HOME", "");
 
-        let paths = InstallPaths::detect().expect("HOME is set");
+        let paths = InstallPaths::detect().must_with("HOME is set");
         assert_eq!(paths.bin_dir, dir.path().join(".local").join("bin"));
         assert_eq!(
             paths.systemd_user_dir,
@@ -5854,28 +5762,22 @@ mod tests {
             dir.path().join(".local/bin/couchdb-file-sync")
         );
 
-        restore_env_var("HOME", old_home);
-        restore_env_var("XDG_BIN_HOME", old_bin);
-        restore_env_var("XDG_CONFIG_HOME", old_config);
+        restore_env("HOME", old_home);
+        restore_env("XDG_BIN_HOME", old_bin);
+        restore_env("XDG_CONFIG_HOME", old_config);
     }
 
     #[test]
-    #[allow(
-        unsafe_code,
-        reason = "test removes HOME under INSTALL_ENV_LOCK; std::env::remove_var is unsafe in edition 2024"
-    )]
     fn install_and_uninstall_services_fail_closed_without_home() {
         let _guard = INSTALL_ENV_LOCK.lock();
         let old_home = std::env::var_os("HOME");
         // SAFETY: INSTALL_ENV_LOCK serializes env mutation; no concurrent test
         // reads or writes env vars.
-        unsafe {
-            std::env::remove_var("HOME");
-        }
+        remove_env("HOME");
 
         let install = install_user_service();
         let uninstall = uninstall_user_service();
-        restore_env_var("HOME", old_home);
+        restore_env("HOME", old_home);
 
         assert!(
             install.is_err(),
@@ -5918,12 +5820,12 @@ mod tests {
 
     #[tokio::test]
     async fn attempt_live_reconciliation_runs_due_pending_sync_and_resets() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
-        std::fs::write(root.as_path().join("pending.txt"), "data").unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
+        std::fs::write(root.as_path().join("pending.txt"), "data").must();
         let mut engine = SyncEngine::with_ignore(
             CouchDb::for_test_with_canned("prefix/", CannedCouch::default()),
-            LocalDb::open_in_memory().unwrap(),
+            LocalDb::open_in_memory().must(),
             root.clone(),
             IgnoreMatcher::empty(),
         );
@@ -5946,23 +5848,19 @@ mod tests {
             "a successful reconciliation must clear pending work"
         );
         assert!(
-            engine
-                .get_file_state("pending.txt")
-                .await
-                .unwrap()
-                .is_some(),
+            engine.get_file_state("pending.txt").await.must().is_some(),
             "the pending local file must be synced by the reconciliation pass"
         );
     }
 
     #[tokio::test]
     async fn attempt_live_reconciliation_skips_when_nothing_is_pending() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
-        std::fs::write(root.as_path().join("untracked.txt"), "data").unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
+        std::fs::write(root.as_path().join("untracked.txt"), "data").must();
         let mut engine = SyncEngine::with_ignore(
             CouchDb::for_test_with_canned("prefix/", CannedCouch::default()),
-            LocalDb::open_in_memory().unwrap(),
+            LocalDb::open_in_memory().must(),
             root.clone(),
             IgnoreMatcher::empty(),
         );
@@ -5986,7 +5884,7 @@ mod tests {
             engine
                 .get_file_state("untracked.txt")
                 .await
-                .unwrap()
+                .must()
                 .is_none(),
             "a non-pending reconciliation must not run a sync cycle"
         );
@@ -5994,8 +5892,8 @@ mod tests {
 
     #[tokio::test]
     async fn apply_live_remote_write_materializes_remote_content() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
         let remote = "prefix/a.txt";
         let content = b"abc";
         let canned = CannedCouch {
@@ -6008,7 +5906,7 @@ mod tests {
         };
         let mut engine = SyncEngine::with_ignore(
             CouchDb::for_test_with_canned("prefix/", canned),
-            LocalDb::open_in_memory().unwrap(),
+            LocalDb::open_in_memory().must(),
             root.clone(),
             IgnoreMatcher::empty(),
         );
@@ -6023,10 +5921,10 @@ mod tests {
 
         apply_live_remote_write(&mut engine, &mut touched, "a.txt", &change)
             .await
-            .expect("live remote write");
+            .must_with("live remote write");
 
         assert_eq!(
-            std::fs::read(root.as_path().join("a.txt")).unwrap(),
+            std::fs::read(root.as_path().join("a.txt")).must(),
             content,
             "an applied remote write must materialize the remote bytes locally"
         );
@@ -6034,8 +5932,8 @@ mod tests {
 
     #[tokio::test]
     async fn live_sync_path_surfaces_unreachable_couchdb() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
+        let dir = tempfile::TempDir::new().must();
+        let root = SyncDirPath::new(dir.path()).must();
         let mut config = AppConfig::default();
         config.couchdb.url = "http://127.0.0.1:1".to_string();
         let result = live_sync_path(root.as_path().to_path_buf(), config).await;
@@ -6054,8 +5952,8 @@ mod tests {
         std::thread::JoinHandle<()>,
         Arc<std::sync::atomic::AtomicBool>,
     ) {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind db info couch");
-        let addr = listener.local_addr().expect("db info couch addr");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").must_with("bind db info couch");
+        let addr = listener.local_addr().must_with("db info couch addr");
         let base_db_url = format!("http://{addr}");
         let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let shutdown_thread = shutdown.clone();
@@ -6063,13 +5961,13 @@ mod tests {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
-                .expect("db info couch runtime");
+                .must_with("db info couch runtime");
             runtime.block_on(async move {
                 listener
                     .set_nonblocking(true)
-                    .expect("set db info couch nonblocking");
+                    .must_with("set db info couch nonblocking");
                 let listener =
-                    tokio::net::TcpListener::from_std(listener).expect("db info couch listener");
+                    tokio::net::TcpListener::from_std(listener).must_with("db info couch listener");
                 let mut connections = tokio::task::JoinSet::new();
                 loop {
                     if shutdown_thread.load(std::sync::atomic::Ordering::SeqCst) {
@@ -6082,7 +5980,7 @@ mod tests {
                             });
                             connections.spawn(async move {
                                 let io = hyper_util::rt::TokioIo::new(stream);
-                                let _ = hyper::server::conn::http1::Builder::new()
+                                let _ignored = hyper::server::conn::http1::Builder::new()
                                     .serve_connection(io, service)
                                     .await;
                             });
@@ -6097,14 +5995,11 @@ mod tests {
         (base_db_url, handle, shutdown)
     }
 
-    #[allow(
-        clippy::unused_async,
-        reason = "fake HTTP handlers must be async to satisfy hyper's `service_fn`"
-    )]
     async fn handle_db_info_couch_req(
         req: hyper::Request<hyper::body::Incoming>,
         uuid: &'static str,
     ) -> Result<hyper::Response<http_body_util::Full<hyper::body::Bytes>>, hyper::Error> {
+        std::future::ready(()).await;
         let mut response =
             hyper::Response::new(http_body_util::Full::new(hyper::body::Bytes::new()));
         match req.method().clone() {
@@ -6134,16 +6029,16 @@ mod tests {
         let (base, server, shutdown) = spawn_db_info_couch("uuid-123");
         let couch = CouchDb::new(&base, None, None, "test_db", "prefix/", 30, 3)
             .await
-            .expect("connect to fake db");
-        let dir = TempDir::new().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
+            .must_with("connect to fake db");
+        let dir = TempDir::new().must();
+        let root = SyncDirPath::new(dir.path()).must();
 
         let identity = sync_identity_for(&couch, &root, "test_db", "/notes/")
             .await
-            .expect("identity");
+            .must_with("identity");
 
         shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
-        server.join().expect("db info couch join");
+        server.join().must_with("db info couch join");
 
         assert_eq!(identity.db_uuid, "uuid-123");
         assert_eq!(identity.database, "test_db");
@@ -6154,9 +6049,9 @@ mod tests {
     #[tokio::test]
     async fn build_live_sync_engine_applies_retention_and_orphan_grace_bounds() {
         let (base, server, shutdown) = spawn_db_info_couch("uuid-123");
-        let dir = TempDir::new().unwrap();
+        let dir = TempDir::new().must();
         let root = dir.path().join("root");
-        std::fs::create_dir_all(root.join(".couchdb-file-sync")).unwrap();
+        std::fs::create_dir_all(root.join(".couchdb-file-sync")).must();
 
         // Zero means disabled for both optional windows.
         let mut config = AppConfig::default();
@@ -6167,7 +6062,7 @@ mod tests {
         config.sync.orphan_chunk_grace_secs = 0;
         let (_, engine) = build_live_sync_engine(&root, &config)
             .await
-            .expect("build live engine");
+            .must_with("build live engine");
         let debug = format!("{engine:?}");
         assert!(debug.contains("tombstone_retention: None"), "got: {debug}");
         assert!(debug.contains("orphan_chunk_grace: None"), "got: {debug}");
@@ -6177,7 +6072,7 @@ mod tests {
         config.sync.orphan_chunk_grace_secs = 2;
         let (_, engine) = build_live_sync_engine(&root, &config)
             .await
-            .expect("build live engine");
+            .must_with("build live engine");
         let debug = format!("{engine:?}");
         assert!(
             debug.contains("tombstone_retention: Some(1s)"),
@@ -6189,7 +6084,7 @@ mod tests {
         );
 
         shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
-        server.join().expect("db info couch join");
+        server.join().must_with("db info couch join");
     }
 
     // ── run_remote_changes ───────────────────────────────────────────────
@@ -6199,8 +6094,8 @@ mod tests {
         std::thread::JoinHandle<()>,
         Arc<std::sync::atomic::AtomicBool>,
     ) {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind changes couch");
-        let addr = listener.local_addr().expect("changes couch addr");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").must_with("bind changes couch");
+        let addr = listener.local_addr().must_with("changes couch addr");
         let base_db_url = format!("http://{addr}");
         let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let shutdown_thread = shutdown.clone();
@@ -6208,13 +6103,13 @@ mod tests {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
-                .expect("changes couch runtime");
+                .must_with("changes couch runtime");
             runtime.block_on(async move {
                 listener
                     .set_nonblocking(true)
-                    .expect("set changes couch nonblocking");
+                    .must_with("set changes couch nonblocking");
                 let listener =
-                    tokio::net::TcpListener::from_std(listener).expect("changes couch listener");
+                    tokio::net::TcpListener::from_std(listener).must_with("changes couch listener");
                 let mut connections = tokio::task::JoinSet::new();
                 loop {
                     if shutdown_thread.load(std::sync::atomic::Ordering::SeqCst) {
@@ -6225,7 +6120,7 @@ mod tests {
                             let service = hyper::service::service_fn(handle_changes_couch_req);
                             connections.spawn(async move {
                                 let io = hyper_util::rt::TokioIo::new(stream);
-                                let _ = hyper::server::conn::http1::Builder::new()
+                                let _ignored = hyper::server::conn::http1::Builder::new()
                                     .serve_connection(io, service)
                                     .await;
                             });
@@ -6240,10 +6135,6 @@ mod tests {
         (base_db_url, handle, shutdown)
     }
 
-    #[allow(
-        clippy::unused_async,
-        reason = "fake HTTP handlers must be async to satisfy hyper's `service_fn`"
-    )]
     async fn handle_changes_couch_req(
         req: hyper::Request<hyper::body::Incoming>,
     ) -> Result<hyper::Response<http_body_util::Full<hyper::body::Bytes>>, hyper::Error> {
@@ -6295,23 +6186,23 @@ mod tests {
 
         let entry = tokio::time::timeout(Duration::from_secs(5), rx.recv())
             .await
-            .expect("feed must deliver an entry")
-            .expect("entry present");
+            .must_with("feed must deliver an entry")
+            .must_with("entry present");
         assert_eq!(entry.seq, "1-a");
         assert_eq!(entry.change.path(), "prefix/a.txt");
 
         // Acknowledge the applied entry so the feed advances, then close the
         // consumer channel so the next send fails and the feed exits cleanly.
-        ack_tx.send("1-a".to_string()).await.unwrap();
+        ack_tx.send("1-a".to_string()).await.must();
         drop(rx);
         let result = tokio::time::timeout(Duration::from_secs(5), handle)
             .await
-            .expect("feed must exit when the consumer closes")
-            .expect("join");
+            .must_with("feed must exit when the consumer closes")
+            .must_with("join");
         assert!(result.is_ok(), "a closed consumer is a clean exit");
 
         shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
-        server.join().expect("changes couch join");
+        server.join().must_with("changes couch join");
     }
 
     #[tokio::test]
@@ -6322,8 +6213,8 @@ mod tests {
         // assertion stays deterministic instead of flaking.
         const MAX_ATTEMPTS: usize = 5;
         for attempt in 1..=MAX_ATTEMPTS {
-            let dir = TempDir::new().unwrap();
-            let root = SyncDirPath::new(dir.path()).unwrap();
+            let dir = TempDir::new().must();
+            let root = SyncDirPath::new(dir.path()).must();
             let policy = Arc::new(RwLock::new(IgnoreMatcher::empty()));
             let reload: Arc<dyn Fn() -> anyhow::Result<IgnoreMatcher> + Send + Sync> =
                 Arc::new(|| Ok(IgnoreMatcher::empty()));
@@ -6342,7 +6233,7 @@ mod tests {
 
             // Let the watcher initialize before mutating the tree.
             tokio::time::sleep(Duration::from_millis(100)).await;
-            std::fs::write(root.as_path().join("new.txt"), "data").unwrap();
+            std::fs::write(root.as_path().join("new.txt"), "data").must();
 
             match tokio::time::timeout(Duration::from_secs(3), rx.recv()).await {
                 Ok(Some(change)) => {
@@ -6355,11 +6246,11 @@ mod tests {
                     drop(rx);
                     // A further event is needed so the loop attempts a send to the closed
                     // consumer and exits instead of blocking on the next watcher event.
-                    std::fs::write(root.as_path().join("second.txt"), "more").unwrap();
+                    std::fs::write(root.as_path().join("second.txt"), "more").must();
                     let result = tokio::time::timeout(Duration::from_secs(3), handle)
                         .await
-                        .expect("watcher must exit when the consumer closes")
-                        .expect("join");
+                        .must_with("watcher must exit when the consumer closes")
+                        .must_with("join");
                     assert!(result.is_ok(), "a closed consumer is a clean exit");
                     return;
                 }
@@ -6368,7 +6259,7 @@ mod tests {
                     // startup failure, then retry with a fresh directory.
                     let join = handle.await;
                     assert!(
-                        join.is_err() || join.expect("join").is_err(),
+                        join.is_err() || join.must_with("join").is_err(),
                         "watcher exited cleanly without emitting a change"
                     );
                 }
@@ -6376,7 +6267,7 @@ mod tests {
                     // The watcher stayed alive but emitted nothing (a missed
                     // startup race); abort it and retry with a fresh directory.
                     handle.abort();
-                    let _ = handle.await;
+                    let _ignored = handle.await;
                 }
             }
 
@@ -6425,20 +6316,20 @@ mod tests {
 
     #[tokio::test]
     async fn handle_remote_change_skips_echo_when_revision_matches() {
-        let dir = TempDir::new().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
-        let local = LocalDb::open_in_memory().unwrap();
+        let dir = TempDir::new().must();
+        let root = SyncDirPath::new(dir.path()).must();
+        let local = LocalDb::open_in_memory().must();
         local
             .save_file_state(&FileState {
                 path: "a.txt".to_string(),
                 hash: "local".to_string(),
                 size: 3,
                 modified_at: Utc::now(),
-                couch_rev: Some(CouchRev::new("1-a").unwrap()),
+                couch_rev: Some(CouchRev::new("1-a").must()),
                 last_sync_at: Utc::now(),
                 change_fingerprint: None,
             })
-            .unwrap();
+            .must();
         let mut engine = SyncEngine::with_ignore(
             CouchDb::for_test_with_canned("prefix/", remote_file_canned("prefix/a.txt", b"abc")),
             local,
@@ -6458,7 +6349,7 @@ mod tests {
         };
         handle_remote_change(&mut engine, &mut touched, &IgnoreMatcher::empty(), entry)
             .await
-            .expect("echo handling");
+            .must_with("echo handling");
         assert!(
             !root.as_path().join("a.txt").exists(),
             "a remote echo matching the stored revision must not be downloaded"
@@ -6467,20 +6358,20 @@ mod tests {
 
     #[tokio::test]
     async fn handle_remote_change_applies_edit_when_revision_differs() {
-        let dir = TempDir::new().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
-        let local = LocalDb::open_in_memory().unwrap();
+        let dir = TempDir::new().must();
+        let root = SyncDirPath::new(dir.path()).must();
+        let local = LocalDb::open_in_memory().must();
         local
             .save_file_state(&FileState {
                 path: "a.txt".to_string(),
                 hash: "old".to_string(),
                 size: 3,
                 modified_at: Utc::now(),
-                couch_rev: Some(CouchRev::new("1-old").unwrap()),
+                couch_rev: Some(CouchRev::new("1-old").must()),
                 last_sync_at: Utc::now(),
                 change_fingerprint: None,
             })
-            .unwrap();
+            .must();
         let mut engine = SyncEngine::with_ignore(
             CouchDb::for_test_with_canned("prefix/", remote_file_canned("prefix/a.txt", b"abc")),
             local,
@@ -6500,9 +6391,9 @@ mod tests {
         };
         handle_remote_change(&mut engine, &mut touched, &IgnoreMatcher::empty(), entry)
             .await
-            .expect("edit handling");
+            .must_with("edit handling");
         assert_eq!(
-            std::fs::read(root.as_path().join("a.txt")).unwrap(),
+            std::fs::read(root.as_path().join("a.txt")).must(),
             b"abc",
             "a remote revision change must be downloaded"
         );
@@ -6510,23 +6401,23 @@ mod tests {
 
     #[tokio::test]
     async fn handle_remote_change_protects_same_mtime_local_edit_on_delete() {
-        let dir = TempDir::new().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
+        let dir = TempDir::new().must();
+        let root = SyncDirPath::new(dir.path()).must();
         let file = root.as_path().join("a.txt");
-        std::fs::write(&file, "edited").unwrap();
-        let modified_at = std::fs::metadata(&file).unwrap().modified().unwrap().into();
-        let local = LocalDb::open_in_memory().unwrap();
+        std::fs::write(&file, "edited").must();
+        let modified_at = std::fs::metadata(&file).must().modified().must().into();
+        let local = LocalDb::open_in_memory().must();
         local
             .save_file_state(&FileState {
                 path: "a.txt".to_string(),
                 hash: "stored-old".to_string(),
                 size: 6,
                 modified_at,
-                couch_rev: Some(CouchRev::new("1-old").unwrap()),
+                couch_rev: Some(CouchRev::new("1-old").must()),
                 last_sync_at: Utc::now(),
                 change_fingerprint: None,
             })
-            .unwrap();
+            .must();
         let mut engine = SyncEngine::with_ignore(
             CouchDb::for_test_with_canned("prefix/", CannedCouch::default()),
             local,
@@ -6544,13 +6435,13 @@ mod tests {
         };
         handle_remote_change(&mut engine, &mut touched, &IgnoreMatcher::empty(), entry)
             .await
-            .expect("delete arbitration");
+            .must_with("delete arbitration");
         assert!(
             file.exists(),
             "a same-mtime local content edit must be protected from remote deletion"
         );
         assert_eq!(
-            engine.get_conflicts().await.unwrap().len(),
+            engine.get_conflicts().await.must().len(),
             1,
             "the delete/edit race must be recorded as a conflict"
         );
@@ -6558,21 +6449,21 @@ mod tests {
 
     #[tokio::test]
     async fn handle_local_change_arbitrates_delete_against_remote_edit() {
-        let dir = TempDir::new().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
-        std::fs::write(root.as_path().join("a.txt"), "local").unwrap();
-        let local = LocalDb::open_in_memory().unwrap();
+        let dir = TempDir::new().must();
+        let root = SyncDirPath::new(dir.path()).must();
+        std::fs::write(root.as_path().join("a.txt"), "local").must();
+        let local = LocalDb::open_in_memory().must();
         local
             .save_file_state(&FileState {
                 path: "a.txt".to_string(),
                 hash: "local".to_string(),
                 size: 5,
                 modified_at: Utc::now(),
-                couch_rev: Some(CouchRev::new("1-old").unwrap()),
+                couch_rev: Some(CouchRev::new("1-old").must()),
                 last_sync_at: Utc::now(),
                 change_fingerprint: None,
             })
-            .unwrap();
+            .must();
         let remote = "prefix/a.txt";
         let mut remote_doc = FileDoc::new(remote.to_string(), "remote-hash".to_string(), 6);
         remote_doc.rev = Some("2-new".to_string());
@@ -6592,10 +6483,10 @@ mod tests {
 
         handle_local_change(&mut engine, None, &touched, &change)
             .await
-            .expect("delete arbitration");
+            .must_with("delete arbitration");
 
         assert_eq!(
-            engine.get_conflicts().await.unwrap().len(),
+            engine.get_conflicts().await.must().len(),
             1,
             "the delete/edit race must be recorded as a conflict"
         );
@@ -6610,8 +6501,8 @@ mod tests {
         Arc<std::sync::atomic::AtomicUsize>,
         Arc<std::sync::atomic::AtomicUsize>,
     ) {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind daemon couch");
-        let addr = listener.local_addr().expect("daemon couch addr");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").must_with("bind daemon couch");
+        let addr = listener.local_addr().must_with("daemon couch addr");
         let base_db_url = format!("http://{addr}");
         let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let shutdown_thread = shutdown.clone();
@@ -6623,13 +6514,13 @@ mod tests {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
-                .expect("daemon couch runtime");
+                .must_with("daemon couch runtime");
             runtime.block_on(async move {
                 listener
                     .set_nonblocking(true)
-                    .expect("set daemon couch nonblocking");
+                    .must_with("set daemon couch nonblocking");
                 let listener =
-                    tokio::net::TcpListener::from_std(listener).expect("daemon couch listener");
+                    tokio::net::TcpListener::from_std(listener).must_with("daemon couch listener");
                 let mut connections = tokio::task::JoinSet::new();
                 loop {
                     if shutdown_thread.load(std::sync::atomic::Ordering::SeqCst) {
@@ -6644,7 +6535,7 @@ mod tests {
                             });
                             connections.spawn(async move {
                                 let io = hyper_util::rt::TokioIo::new(stream);
-                                let _ = hyper::server::conn::http1::Builder::new()
+                                let _ignored = hyper::server::conn::http1::Builder::new()
                                     .serve_connection(io, service)
                                     .await;
                             });
@@ -6659,24 +6550,21 @@ mod tests {
         (base_db_url, handle, shutdown, index_count, delete_count)
     }
 
-    #[allow(
-        clippy::unused_async,
-        reason = "fake HTTP handlers must be async to satisfy hyper's `service_fn`"
-    )]
     async fn handle_daemon_couch_req(
         req: hyper::Request<hyper::body::Incoming>,
         index_count: Arc<std::sync::atomic::AtomicUsize>,
         delete_count: Arc<std::sync::atomic::AtomicUsize>,
     ) -> Result<hyper::Response<http_body_util::Full<hyper::body::Bytes>>, hyper::Error> {
+        std::future::ready(()).await;
         let mut response =
             hyper::Response::new(http_body_util::Full::new(hyper::body::Bytes::new()));
         let path = req.uri().path().to_string();
         match req.method().clone() {
             hyper::Method::POST if path.ends_with("_all_docs") => {
                 *response.body_mut() =
-                    http_body_util::Full::new(hyper::body::Bytes::from_static(
-                        br#"{"total_rows":1,"offset":0,"rows":[{"id":"prefix/dead.txt","key":"prefix/dead.txt","value":{"rev":"1-a"},"doc":{"_id":"prefix/dead.txt","_rev":"1-a","path":"prefix/dead.txt","type":"plain","hash":"h","size":0,"children":[],"ctime":1,"mtime":1,"deleted_at":1,"deleted":true}}]}"#,
-                    ));
+            http_body_util::Full::new(hyper::body::Bytes::from_static(
+                br#"{"total_rows":1,"offset":0,"rows":[{"id":"prefix/dead.txt","key":"prefix/dead.txt","value":{"rev":"1-a"},"doc":{"_id":"prefix/dead.txt","_rev":"1-a","path":"prefix/dead.txt","type":"plain","hash":"h","size":0,"children":[],"ctime":1,"mtime":1,"deleted_at":1,"deleted":true}}]}"#,
+            ));
             }
             hyper::Method::POST if path.ends_with("_index") => {
                 index_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -6687,15 +6575,15 @@ mod tests {
             }
             hyper::Method::GET if path.ends_with("_changes") => {
                 *response.body_mut() =
-                    http_body_util::Full::new(hyper::body::Bytes::from_static(
-                        br#"{"results":[{"id":"prefix/dead.txt","seq":"1-a","deleted":true,"changes":[{"rev":"1-a"}],"doc":{"_id":"prefix/dead.txt","_rev":"1-a","path":"prefix/dead.txt","type":"plain","hash":"h","size":0,"children":[],"ctime":1,"mtime":1,"deleted_at":1,"deleted":true}}],"last_seq":"1-a"}"#,
-                    ));
+            http_body_util::Full::new(hyper::body::Bytes::from_static(
+                br#"{"results":[{"id":"prefix/dead.txt","seq":"1-a","deleted":true,"changes":[{"rev":"1-a"}],"doc":{"_id":"prefix/dead.txt","_rev":"1-a","path":"prefix/dead.txt","type":"plain","hash":"h","size":0,"children":[],"ctime":1,"mtime":1,"deleted_at":1,"deleted":true}}],"last_seq":"1-a"}"#,
+            ));
             }
             hyper::Method::GET => {
                 *response.body_mut() =
-                    http_body_util::Full::new(hyper::body::Bytes::from_static(
-                        br#"{"uuid":"uuid-123","cluster":{"q":1,"n":1,"w":1,"r":1},"compact_running":false,"db_name":"test_db","disk_format_version":8,"doc_count":1,"doc_del_count":1,"instance_start_time":"0","purge_seq":"0","sizes":{"file":0,"external":0,"active":0},"update_seq":"1","props":{}}"#,
-                    ));
+            http_body_util::Full::new(hyper::body::Bytes::from_static(
+                br#"{"uuid":"uuid-123","cluster":{"q":1,"n":1,"w":1,"r":1},"compact_running":false,"db_name":"test_db","disk_format_version":8,"doc_count":1,"doc_del_count":1,"instance_start_time":"0","purge_seq":"0","sizes":{"file":0,"external":0,"active":0},"update_seq":"1","props":{}}"#,
+            ));
             }
             hyper::Method::DELETE => {
                 delete_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -6726,17 +6614,17 @@ mod tests {
     #[tokio::test]
     async fn daemon_sync_disabled_retention_and_grace_skip_prune_and_orphan() {
         let (base, server, shutdown, index, delete) = spawn_daemon_couch();
-        let dir = TempDir::new().unwrap();
+        let dir = TempDir::new().must();
         let root = dir.path().join("root");
-        std::fs::create_dir_all(root.join(".couchdb-file-sync")).unwrap();
+        std::fs::create_dir_all(root.join(".couchdb-file-sync")).must();
         let mut config = daemon_config(base);
         config.sync.tombstone_retention_secs = 0;
         config.sync.orphan_chunk_grace_secs = 0;
 
-        daemon_sync(&root, &config).await.expect("daemon sync");
+        daemon_sync(&root, &config).await.must_with("daemon sync");
 
         shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
-        server.join().expect("daemon couch join");
+        server.join().must_with("daemon couch join");
         assert_eq!(
             index.load(std::sync::atomic::Ordering::SeqCst),
             0,
@@ -6752,17 +6640,17 @@ mod tests {
     #[tokio::test]
     async fn daemon_sync_enabled_retention_and_grace_run_prune_and_orphan() {
         let (base, server, shutdown, index, delete) = spawn_daemon_couch();
-        let dir = TempDir::new().unwrap();
+        let dir = TempDir::new().must();
         let root = dir.path().join("root");
-        std::fs::create_dir_all(root.join(".couchdb-file-sync")).unwrap();
+        std::fs::create_dir_all(root.join(".couchdb-file-sync")).must();
         let mut config = daemon_config(base);
         config.sync.tombstone_retention_secs = 1;
         config.sync.orphan_chunk_grace_secs = 1;
 
-        daemon_sync(&root, &config).await.expect("daemon sync");
+        daemon_sync(&root, &config).await.must_with("daemon sync");
 
         shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
-        server.join().expect("daemon couch join");
+        server.join().must_with("daemon couch join");
         assert_eq!(
             index.load(std::sync::atomic::Ordering::SeqCst),
             1,
@@ -6794,9 +6682,9 @@ mod tests {
 
     #[tokio::test]
     async fn supervise_live_worker_surfaces_unreachable_couchdb_after_budget() {
-        let dir = TempDir::new().unwrap();
+        let dir = TempDir::new().must();
         let root = dir.path().join("root");
-        std::fs::create_dir_all(root.join(".couchdb-file-sync")).unwrap();
+        std::fs::create_dir_all(root.join(".couchdb-file-sync")).must();
         let mut config = AppConfig::default();
         config.couchdb.url = "http://127.0.0.1:1".to_string();
         let result = supervise_live_worker(root.clone(), config).await;
@@ -6809,19 +6697,19 @@ mod tests {
     #[tokio::test]
     async fn sync_disabled_retention_and_grace_skip_prune_and_orphan() {
         let (base, server, shutdown, index, delete) = spawn_daemon_couch();
-        let dir = TempDir::new().unwrap();
+        let dir = TempDir::new().must();
         let root = dir.path().join("root");
-        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&root).must();
         let mut config = daemon_config(base);
         config.sync.tombstone_retention_secs = 0;
         config.sync.orphan_chunk_grace_secs = 0;
 
         sync(root, &config, &config.couchdb.remote_path, SyncMode::Apply)
             .await
-            .expect("apply sync");
+            .must_with("apply sync");
 
         shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
-        server.join().expect("daemon couch join");
+        server.join().must_with("daemon couch join");
         assert_eq!(
             index.load(std::sync::atomic::Ordering::SeqCst),
             0,
@@ -6837,19 +6725,19 @@ mod tests {
     #[tokio::test]
     async fn sync_enabled_retention_and_grace_run_prune_and_orphan() {
         let (base, server, shutdown, index, delete) = spawn_daemon_couch();
-        let dir = TempDir::new().unwrap();
+        let dir = TempDir::new().must();
         let root = dir.path().join("root");
-        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&root).must();
         let mut config = daemon_config(base);
         config.sync.tombstone_retention_secs = 1;
         config.sync.orphan_chunk_grace_secs = 1;
 
         sync(root, &config, &config.couchdb.remote_path, SyncMode::Apply)
             .await
-            .expect("apply sync");
+            .must_with("apply sync");
 
         shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
-        server.join().expect("daemon couch join");
+        server.join().must_with("daemon couch join");
         assert_eq!(
             index.load(std::sync::atomic::Ordering::SeqCst),
             1,

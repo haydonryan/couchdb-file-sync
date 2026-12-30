@@ -166,7 +166,7 @@ impl Drop for AppLogWriter {
         // also flushes on drop, but flushing explicitly here routes the
         // cleanup path through the same LogFileState::Open buffer.
         if let LogFileState::Open(file) = &mut self.file {
-            let _ = file.flush();
+            let _ignored = file.flush();
         }
     }
 }
@@ -224,6 +224,7 @@ fn rotated_log_path(path: &Path, date: NaiveDate) -> PathBuf {
 mod tests {
     use super::{AppLogWriter, rotated_log_path};
     use crate::config::RotationConfig;
+    use crate::test_support::{Must, remove_env, set_env};
     use chrono::{Duration, Local, NaiveDate};
     use std::fs;
     use std::io::Write;
@@ -231,42 +232,42 @@ mod tests {
 
     #[test]
     fn delete_policy_removes_previous_day_log_on_rotation() {
-        let tempdir = tempfile::tempdir().unwrap();
+        let tempdir = tempfile::tempdir().must();
         let log_path = tempdir.path().join("app.log");
         let today = Local::now().date_naive();
 
         let mut writer =
-            AppLogWriter::new_for_date(&log_path, RotationConfig::DailyDelete, today).unwrap();
-        writer.write_all(b"day one").unwrap();
-        writer.rotate(today + Duration::days(1)).unwrap();
-        writer.write_all(b"day two").unwrap();
-        writer.flush().unwrap();
+            AppLogWriter::new_for_date(&log_path, RotationConfig::DailyDelete, today).must();
+        writer.write_all(b"day one").must();
+        writer.rotate(today + Duration::days(1)).must();
+        writer.write_all(b"day two").must();
+        writer.flush().must();
 
-        assert_eq!(fs::read_to_string(&log_path).unwrap(), "day two");
+        assert_eq!(fs::read_to_string(&log_path).must(), "day two");
         assert!(!tempdir.path().join("app-2026-03-17.log").exists());
     }
 
     #[test]
     fn keep_policy_renames_previous_day_log_on_rotation() {
-        let tempdir = tempfile::tempdir().unwrap();
+        let tempdir = tempfile::tempdir().must();
         let log_path = tempdir.path().join("app.log");
         let today = Local::now().date_naive();
 
         let mut writer =
-            AppLogWriter::new_for_date(&log_path, RotationConfig::DailyKeep, today).unwrap();
-        writer.write_all(b"day one").unwrap();
-        writer.rotate(today + Duration::days(1)).unwrap();
-        writer.write_all(b"day two").unwrap();
-        writer.flush().unwrap();
+            AppLogWriter::new_for_date(&log_path, RotationConfig::DailyKeep, today).must();
+        writer.write_all(b"day one").must();
+        writer.rotate(today + Duration::days(1)).must();
+        writer.write_all(b"day two").must();
+        writer.flush().must();
 
-        assert_eq!(fs::read_to_string(&log_path).unwrap(), "day two");
+        assert_eq!(fs::read_to_string(&log_path).must(), "day two");
         assert_eq!(
             fs::read_to_string(
                 tempdir
                     .path()
                     .join(format!("app-{}.log", today.format("%Y-%m-%d")))
             )
-            .unwrap(),
+            .must(),
             "day one"
         );
     }
@@ -275,7 +276,7 @@ mod tests {
     fn rotated_log_name_preserves_extension() {
         let rotated = rotated_log_path(
             Path::new("/tmp/couchdb-file-sync.log"),
-            NaiveDate::from_ymd_opt(2026, 3, 17).unwrap(),
+            NaiveDate::from_ymd_opt(2026, 3, 17).must(),
         );
 
         assert_eq!(
@@ -286,29 +287,28 @@ mod tests {
 
     #[test]
     fn never_config_does_not_rotate() {
-        let tempdir = tempfile::tempdir().unwrap();
+        let tempdir = tempfile::tempdir().must();
         let log_path = tempdir.path().join("app.log");
         let today = Local::now().date_naive();
 
-        let mut writer =
-            AppLogWriter::new_for_date(&log_path, RotationConfig::Never, today).unwrap();
+        let mut writer = AppLogWriter::new_for_date(&log_path, RotationConfig::Never, today).must();
 
         // Ensure we don't attempt rotation for Never
-        writer.write_all(b"some content").unwrap();
+        writer.write_all(b"some content").must();
         // rotate() is a no-op for Never, so calling it explicitly should not change anything
-        writer.rotate(today + Duration::days(1)).unwrap();
-        writer.write_all(b" more content").unwrap();
-        writer.flush().unwrap();
+        writer.rotate(today + Duration::days(1)).must();
+        writer.write_all(b" more content").must();
+        writer.flush().must();
 
         assert_eq!(
-            fs::read_to_string(&log_path).unwrap(),
+            fs::read_to_string(&log_path).must(),
             "some content more content"
         );
     }
 
     #[test]
     fn rotation_failure_recovers_and_continues_logging() {
-        let tempdir = tempfile::tempdir().unwrap();
+        let tempdir = tempfile::tempdir().must();
         let log_path = tempdir.path().join("app.log");
         let today = Local::now().date_naive();
         let rotated_path = tempdir
@@ -316,61 +316,60 @@ mod tests {
             .join(format!("app-{}.log", today.format("%Y-%m-%d")));
 
         let mut writer =
-            AppLogWriter::new_for_date(&log_path, RotationConfig::DailyKeep, today).unwrap();
-        writer.write_all(b"day one").unwrap();
+            AppLogWriter::new_for_date(&log_path, RotationConfig::DailyKeep, today).must();
+        writer.write_all(b"day one").must();
 
         // Force a rotation failure by placing a non-empty directory at the
         // rotated target name so `remove_file`/`rename` both fail.
-        fs::create_dir_all(rotated_path.join("blocker")).unwrap();
+        fs::create_dir_all(rotated_path.join("blocker")).must();
 
         // Rotation fails, but the writer recovers and logging continues to the
         // same unrotated file.
-        writer.rotate(today + Duration::days(1)).unwrap();
-        writer.write_all(b"-day two").unwrap();
-        writer.flush().unwrap();
+        writer.rotate(today + Duration::days(1)).must();
+        writer.write_all(b"-day two").must();
+        writer.flush().must();
 
-        assert_eq!(fs::read_to_string(&log_path).unwrap(), "day one-day two");
+        assert_eq!(fs::read_to_string(&log_path).must(), "day one-day two");
     }
 
     #[test]
     fn buffered_writes_flush_on_explicit_flush_and_drop() {
-        let tempdir = tempfile::tempdir().unwrap();
+        let tempdir = tempfile::tempdir().must();
         let log_path = tempdir.path().join("app.log");
         let today = Local::now().date_naive();
 
-        let mut writer =
-            AppLogWriter::new_for_date(&log_path, RotationConfig::Never, today).unwrap();
+        let mut writer = AppLogWriter::new_for_date(&log_path, RotationConfig::Never, today).must();
         for chunk in [b"chunk one\n".as_slice(), b"chunk two\n", b"chunk three\n"] {
-            writer.write_all(chunk).unwrap();
+            writer.write_all(chunk).must();
         }
         // Buffered writes do not hit disk until a flush point.
-        assert_eq!(fs::read_to_string(&log_path).unwrap(), "");
+        assert_eq!(fs::read_to_string(&log_path).must(), "");
 
-        writer.flush().unwrap();
+        writer.flush().must();
         assert_eq!(
-            fs::read_to_string(&log_path).unwrap(),
+            fs::read_to_string(&log_path).must(),
             "chunk one\nchunk two\nchunk three\n"
         );
 
-        writer.write_all(b"chunk four\n").unwrap();
+        writer.write_all(b"chunk four\n").must();
         drop(writer);
         assert_eq!(
-            fs::read_to_string(&log_path).unwrap(),
+            fs::read_to_string(&log_path).must(),
             "chunk one\nchunk two\nchunk three\nchunk four\n"
         );
     }
 
     #[test]
     fn rotation_flushes_buffered_writes_before_renaming() {
-        let tempdir = tempfile::tempdir().unwrap();
+        let tempdir = tempfile::tempdir().must();
         let log_path = tempdir.path().join("app.log");
         let today = Local::now().date_naive();
 
         let mut writer =
-            AppLogWriter::new_for_date(&log_path, RotationConfig::DailyKeep, today).unwrap();
+            AppLogWriter::new_for_date(&log_path, RotationConfig::DailyKeep, today).must();
         // No explicit flush: rotation must flush the buffer before renaming.
-        writer.write_all(b"buffered day one\n").unwrap();
-        writer.rotate(today + Duration::days(1)).unwrap();
+        writer.write_all(b"buffered day one\n").must();
+        writer.rotate(today + Duration::days(1)).must();
 
         assert_eq!(
             fs::read_to_string(
@@ -378,50 +377,44 @@ mod tests {
                     .path()
                     .join(format!("app-{}.log", today.format("%Y-%m-%d")))
             )
-            .unwrap(),
+            .must(),
             "buffered day one\n"
         );
 
-        writer.write_all(b"day two\n").unwrap();
-        writer.flush().unwrap();
-        assert_eq!(fs::read_to_string(&log_path).unwrap(), "day two\n");
+        writer.write_all(b"day two\n").must();
+        writer.flush().must();
+        assert_eq!(fs::read_to_string(&log_path).must(), "day two\n");
     }
 
     #[test]
-    #[allow(
-        unsafe_code,
-        reason = "test mutates HOME under ENV_LOCK; std::env::set_var is unsafe in edition 2024"
-    )]
     fn expands_tilde_and_preserves_spaces_in_log_path() {
         // Serialize HOME mutation against other logging tests.
         static ENV_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
         let _guard = ENV_LOCK.lock();
 
-        let tempdir = tempfile::tempdir().unwrap();
+        let tempdir = tempfile::tempdir().must();
         let old_home = std::env::var_os("HOME");
         // SAFETY: HOME mutation is serialized by ENV_LOCK, so no other logging test reads or writes HOME concurrently.
-        unsafe {
-            std::env::set_var("HOME", tempdir.path());
-        }
+        set_env("HOME", tempdir.path());
 
         // A path with both a tilde and spaces must expand ~ and keep the
         // spaces intact rather than creating a literal `~` directory.
         let log_path = PathBuf::from("~/My Logs/couchdb-file-sync.log");
         let writer_result =
             AppLogWriter::new_for_date(&log_path, RotationConfig::Never, Local::now().date_naive());
-        let mut writer = writer_result.unwrap();
+        let mut writer = writer_result.must();
 
         let expanded = tempdir.path().join("My Logs").join("couchdb-file-sync.log");
-        writer.write_all(b"hello").unwrap();
-        writer.flush().unwrap();
-        assert_eq!(fs::read_to_string(&expanded).unwrap(), "hello");
+        writer.write_all(b"hello").must();
+        writer.flush().must();
+        assert_eq!(fs::read_to_string(&expanded).must(), "hello");
         assert!(!tempdir.path().join("~").exists());
 
         match old_home {
             // SAFETY: serialized by ENV_LOCK; no other logging test touches HOME.
-            Some(home) => unsafe { std::env::set_var("HOME", home) },
+            Some(home) => set_env("HOME", home),
             // SAFETY: serialized by ENV_LOCK; no other logging test touches HOME.
-            None => unsafe { std::env::remove_var("HOME") },
+            None => remove_env("HOME"),
         }
     }
 }

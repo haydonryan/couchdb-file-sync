@@ -15,8 +15,14 @@ use tracing::{debug, error, info, trace, warn};
 pub struct FileWatcher {
     root_dir: SyncDirPath,
     /// The debouncer is stored to keep the watcher alive; dropped on `FileWatcher::drop`.
-    _debouncer: Option<Debouncer<RecommendedWatcher, RecommendedCache>>,
+    debouncer: Option<Debouncer<RecommendedWatcher, RecommendedCache>>,
     event_rx: mpsc::Receiver<WatcherEvent>,
+}
+
+impl Drop for FileWatcher {
+    fn drop(&mut self) {
+        drop(self.debouncer.take());
+    }
 }
 
 /// Events emitted by the file watcher
@@ -112,7 +118,7 @@ impl EventSender {
             // Signal overflow so the live loop schedules a bounded rescan that
             // recovers the dropped change(s). `try_send` on the capacity-1
             // notice coalesces a burst into a single pending reconciliation.
-            let _ = self.overflow_tx.try_send(());
+            let _ignored = self.overflow_tx.try_send(());
         }
     }
 }
@@ -166,7 +172,7 @@ impl FileWatcher {
                                     };
                                     *guard = new_policy;
                                     info!("Reloaded ignore policy after ignore-file change");
-                                    let _ = reload_signal.try_send(());
+                                    let _ignored = reload_signal.try_send(());
                                 }
                                 Err(e) => {
                                     error!(
@@ -203,7 +209,7 @@ impl FileWatcher {
 
         Ok(Self {
             root_dir,
-            _debouncer: Some(debouncer),
+            debouncer: Some(debouncer),
             event_rx,
         })
     }
@@ -450,6 +456,7 @@ impl AsyncFileWatcher {
 mod tests {
     use super::*;
     use crate::models::{ChangeSource, ChangeType};
+    use crate::test_support::Must;
     use notify_debouncer_full::notify::event::{
         CreateKind, DataChange, ModifyKind, RemoveKind, RenameMode,
     };
@@ -466,8 +473,8 @@ mod tests {
     fn test_watcher(root: &Path) -> FileWatcher {
         let (_tx, event_rx) = tokio::sync::mpsc::channel(100);
         FileWatcher {
-            root_dir: SyncDirPath::new(root).expect("valid test root"),
-            _debouncer: None,
+            root_dir: SyncDirPath::new(root).must_with("valid test root"),
+            debouncer: None,
             event_rx,
         }
     }
@@ -609,7 +616,7 @@ mod tests {
         let w = test_watcher(&root);
 
         let event = WatcherEvent::FileCreated(PathBuf::from("/root/new.txt"));
-        let change = w.event_to_change(event).unwrap();
+        let change = w.event_to_change(event).must();
         assert_eq!(change.path(), "new.txt");
         assert_eq!(change.change_type(), ChangeType::Created);
         assert_eq!(change.source(), ChangeSource::Local);
@@ -621,7 +628,7 @@ mod tests {
         let w = test_watcher(&root);
 
         let event = WatcherEvent::FileModified(PathBuf::from("/root/existing.txt"));
-        let change = w.event_to_change(event).unwrap();
+        let change = w.event_to_change(event).must();
         assert_eq!(change.path(), "existing.txt");
         assert_eq!(change.change_type(), ChangeType::Modified);
         assert_eq!(change.source(), ChangeSource::Local);
@@ -633,7 +640,7 @@ mod tests {
         let w = test_watcher(&root);
 
         let event = WatcherEvent::FileDeleted(PathBuf::from("/root/gone.txt"));
-        let change = w.event_to_change(event).unwrap();
+        let change = w.event_to_change(event).must();
         assert_eq!(change.path(), "gone.txt");
         assert_eq!(change.change_type(), ChangeType::Deleted);
         assert_eq!(change.source(), ChangeSource::Local);
@@ -648,7 +655,7 @@ mod tests {
             PathBuf::from("/root/old.txt"),
             PathBuf::from("/root/new.txt"),
         );
-        let change = w.event_to_change(event).unwrap();
+        let change = w.event_to_change(event).must();
         // Renamed produces a local_created for the destination
         assert_eq!(change.path(), "new.txt");
         assert_eq!(change.change_type(), ChangeType::Created);
@@ -707,7 +714,7 @@ mod tests {
         let ff_path = root.join("\u{FFFD}.txt");
         let change = w
             .event_to_change(WatcherEvent::FileCreated(ff_path))
-            .expect("a valid replacement-character path must produce a change");
+            .must_with("a valid replacement-character path must produce a change");
         assert_eq!(change.path(), "\u{FFFD}.txt");
     }
 
@@ -728,7 +735,7 @@ mod tests {
 
         process_event(event, &sender, &matcher, root);
 
-        let received = rx.try_recv().unwrap();
+        let received = rx.try_recv().must();
         assert_eq!(
             received,
             WatcherEvent::FileCreated(PathBuf::from("/root/new.txt"))
@@ -816,7 +823,7 @@ mod tests {
 
         process_event(event, &sender, &matcher, root);
 
-        let received = rx.try_recv().unwrap();
+        let received = rx.try_recv().must();
         assert_eq!(
             received,
             WatcherEvent::FileModified(PathBuf::from("/root/file.txt"))
@@ -837,7 +844,7 @@ mod tests {
 
         process_event(event, &sender, &matcher, root);
 
-        let received = rx.try_recv().unwrap();
+        let received = rx.try_recv().must();
         assert_eq!(
             received,
             WatcherEvent::FileModified(PathBuf::from("/root/file.txt"))
@@ -861,7 +868,7 @@ mod tests {
 
         process_event(event, &sender, &matcher, root);
 
-        let received = rx.try_recv().unwrap();
+        let received = rx.try_recv().must();
         assert_eq!(
             received,
             WatcherEvent::FileDeleted(PathBuf::from("/root/old.txt"))
@@ -882,7 +889,7 @@ mod tests {
 
         process_event(event, &sender, &matcher, root);
 
-        let received = rx.try_recv().unwrap();
+        let received = rx.try_recv().must();
         assert_eq!(
             received,
             WatcherEvent::FileCreated(PathBuf::from("/root/new.txt"))
@@ -1018,7 +1025,7 @@ mod tests {
 
         process_event(event, &sender, &matcher, root);
 
-        let received = rx.try_recv().unwrap();
+        let received = rx.try_recv().must();
         assert_eq!(
             received,
             WatcherEvent::FileDeleted(PathBuf::from("/root/gone.txt"))
@@ -1066,33 +1073,29 @@ mod tests {
     // Debouncer ownership (story #2663 regression guard)
     // -----------------------------------------------------------------------
     #[test]
-    #[allow(
-        clippy::used_underscore_binding,
-        reason = "the test reads the underscore-prefixed debouncer field to prove ownership"
-    )]
     fn file_watcher_owns_debouncer() {
         // FileWatcher must own the notify Debouncer (not Box::leak it) so the
         // watcher thread is cleaned up when FileWatcher is dropped. If the
         // debouncer were leaked again and the struct field removed, this test
         // would stop compiling; if a watcher were constructed without owning
         // the debouncer, this assertion would fail at runtime.
-        let tmp = tempfile::tempdir().expect("temporary dir");
-        let (_overflow_tx, _overflow_rx) = tokio::sync::mpsc::channel(1);
+        let tmp = tempfile::tempdir().must_with("temporary dir");
+        let (overflow_tx, _overflow_rx) = tokio::sync::mpsc::channel(1);
         let policy = Arc::new(RwLock::new(IgnoreMatcher::empty()));
         let reload: Arc<dyn Fn() -> anyhow::Result<IgnoreMatcher> + Send + Sync> =
             Arc::new(|| Ok(IgnoreMatcher::empty()));
         let watcher = FileWatcher::new(
-            SyncDirPath::new(tmp.path()).expect("valid test root"),
+            SyncDirPath::new(tmp.path()).must_with("valid test root"),
             policy,
             Vec::new(),
             reload,
             100,
-            _overflow_tx,
+            overflow_tx,
         )
-        .expect("watcher starts");
+        .must_with("watcher starts");
 
         assert!(
-            watcher._debouncer.is_some(),
+            watcher.debouncer.is_some(),
             "FileWatcher must hold the notify debouncer so it is cleaned up on Drop"
         );
     }
@@ -1157,7 +1160,7 @@ mod tests {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
             self.0
                 .lock()
-                .expect("shared buffer lock poisoned")
+                .must_with("shared buffer lock poisoned")
                 .extend_from_slice(buf);
             Ok(buf.len())
         }
@@ -1194,7 +1197,7 @@ mod tests {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone(),
         )
-        .expect("tracing output is utf-8");
+        .must_with("tracing output is utf-8");
         assert!(
             output.contains("dropped file-watcher event"),
             "expected a drop warning to be logged, got: {output}"
@@ -1231,7 +1234,7 @@ mod tests {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone(),
         )
-        .expect("tracing output is utf-8");
+        .must_with("tracing output is utf-8");
         let warn_count = output.matches("dropped file-watcher event").count();
         assert_eq!(
             warn_count, 1,
@@ -1281,7 +1284,7 @@ mod tests {
         // Poison the rate-limit mutex by panicking while holding its guard, as
         // would happen if another thread panicked mid-warning on the watcher
         // hot path. catch_unwind prevents the panic from failing this test.
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ignored = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _guard = warn
                 .last
                 .lock()

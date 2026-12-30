@@ -9,6 +9,9 @@ pub mod notify;
 pub mod sync;
 pub mod telegram;
 
+#[doc(hidden)]
+pub mod test_support;
+
 // Re-export commonly used types
 pub use config::AppConfig;
 pub use couchdb::CouchDb;

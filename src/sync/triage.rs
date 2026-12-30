@@ -628,6 +628,7 @@ pub fn plan_local_rebuild(
 mod tests {
     use super::*;
     use crate::models::file::CouchRev;
+    use crate::test_support::Must;
 
     use chrono::{Duration, NaiveDateTime, Utc};
     use tempfile::TempDir;
@@ -640,7 +641,7 @@ mod tests {
             hash: "abc".to_string(),
             size: 1,
             modified_at: last_sync_at,
-            couch_rev: Some(CouchRev::new("1-abc").unwrap()),
+            couch_rev: Some(CouchRev::new("1-abc").must()),
             last_sync_at,
             change_fingerprint: None,
         }
@@ -686,7 +687,7 @@ mod tests {
     fn utc(ymd: &str) -> DateTime<Utc> {
         NaiveDateTime::parse_from_str(ymd, "%Y-%m-%d %H:%M:%S")
             .map(|d| d.and_utc())
-            .unwrap()
+            .must()
     }
 
     // ── is_polluted_state_path ──────────────────────────────────────
@@ -827,7 +828,7 @@ mod tests {
         let last_sync = utc("2026-03-23 17:12:33");
         // Our last stored rev is generation 3; the tombstone is generation 4.
         let mut state = make_state("f", last_sync);
-        state.couch_rev = Some(CouchRev::new("3-abc").unwrap());
+        state.couch_rev = Some(CouchRev::new("3-abc").must());
         // Remote clock is ~2 days behind ours → delete_time looks stale.
         let skewed_delete_time = last_sync - Duration::days(2);
 
@@ -844,7 +845,7 @@ mod tests {
         // stale even if its wall-clock time looks "new" (the reverse skew).
         let last_sync = utc("2026-03-23 17:12:33");
         let mut state = make_state("f", last_sync);
-        state.couch_rev = Some(CouchRev::new("3-abc").unwrap());
+        state.couch_rev = Some(CouchRev::new("3-abc").must());
         let future_delete_time = last_sync + Duration::days(2);
 
         assert!(!remote_delete_is_new(
@@ -1386,8 +1387,8 @@ mod tests {
         // The existence check must resolve against the sync root (root_dir),
         // not the process CWD, so a remote file whose local counterpart exists
         // under the root is not downloaded/overwritten.
-        let temp_dir = TempDir::new().unwrap();
-        std::fs::write(temp_dir.path().join("f.txt"), b"local copy").unwrap();
+        let temp_dir = TempDir::new().must();
+        std::fs::write(temp_dir.path().join("f.txt"), b"local copy").must();
 
         let remote = vec![remote_change(
             "f.txt",
@@ -1410,8 +1411,8 @@ mod tests {
         // not silently skipped as if it were an untracked local file. The old
         // `exists()` check wrongly treated the directory as a file and skipped
         // it, leaving the remote file permanently unsynced.
-        let temp_dir = TempDir::new().unwrap();
-        std::fs::create_dir_all(temp_dir.path().join("f.txt")).unwrap();
+        let temp_dir = TempDir::new().must();
+        std::fs::create_dir_all(temp_dir.path().join("f.txt")).must();
 
         let remote = vec![remote_change(
             "f.txt",
@@ -1439,7 +1440,7 @@ mod tests {
         )];
         let mut states = HashMap::new();
         let mut state = make_state("f.txt", utc("2026-07-28 10:00:00"));
-        state.couch_rev = Some(CouchRev::new("1-abc").unwrap());
+        state.couch_rev = Some(CouchRev::new("1-abc").must());
         states.insert("f.txt".to_string(), state);
 
         let result = triage_changes(Vec::new(), remote, &states, "", std::path::Path::new(""));
@@ -1457,7 +1458,7 @@ mod tests {
         )];
         let mut states = HashMap::new();
         let mut state = make_state("f.txt", utc("2026-07-28 10:00:00"));
-        state.couch_rev = Some(CouchRev::new("1-abc").unwrap());
+        state.couch_rev = Some(CouchRev::new("1-abc").must());
         states.insert("f.txt".to_string(), state);
 
         let result = triage_changes(Vec::new(), remote, &states, "", std::path::Path::new(""));

@@ -414,6 +414,7 @@ impl IgnoreMatcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::Must;
     use proptest::prelude::*;
 
     #[test]
@@ -564,7 +565,7 @@ mod tests {
     }
 
     fn safe_segment() -> impl Strategy<Value = String> {
-        proptest::string::string_regex("[a-z0-9_-]{1,12}").unwrap()
+        proptest::string::string_regex("[a-z0-9_-]{1,12}").must()
     }
 
     fn malformed_pattern() -> impl Strategy<Value = &'static str> {
@@ -634,7 +635,7 @@ mod tests {
 
         #[test]
         fn slashless_pattern_compiles_as_basename(name in safe_segment()) {
-            let entry = IgnoreMatcher::compile_pattern(&name, PatternPolarity::Exclude).unwrap();
+            let entry = IgnoreMatcher::compile_pattern(&name, PatternPolarity::Exclude).must();
             prop_assert!(entry.basename.is_some());
             prop_assert!(entry.pathname.is_none());
             prop_assert!(!entry.dir_only);
@@ -647,18 +648,18 @@ mod tests {
             dir in safe_segment(),
             file in safe_segment(),
         ) {
-            let entry = IgnoreMatcher::compile_pattern(&format!("{dir}/{file}"), PatternPolarity::Exclude).unwrap();
+            let entry = IgnoreMatcher::compile_pattern(&format!("{dir}/{file}"), PatternPolarity::Exclude).must();
             prop_assert!(entry.pathname.is_some());
             prop_assert!(entry.basename.is_none());
         }
 
         #[test]
         fn compile_pattern_tracks_directory_only_and_anchor(name in safe_segment()) {
-            let directory_entry = IgnoreMatcher::compile_pattern(&format!("{name}/"), PatternPolarity::Exclude).unwrap();
+            let directory_entry = IgnoreMatcher::compile_pattern(&format!("{name}/"), PatternPolarity::Exclude).must();
             prop_assert!(directory_entry.dir_only);
             prop_assert!(!directory_entry.anchored);
             prop_assert!(directory_entry.basename.is_some());
-            let anchored_entry = IgnoreMatcher::compile_pattern(&format!("/{name}"), PatternPolarity::Exclude).unwrap();
+            let anchored_entry = IgnoreMatcher::compile_pattern(&format!("/{name}"), PatternPolarity::Exclude).must();
             prop_assert!(anchored_entry.anchored);
             prop_assert!(!anchored_entry.dir_only);
             prop_assert!(anchored_entry.basename.is_some());
@@ -669,7 +670,7 @@ mod tests {
             name in safe_segment(),
             polarity in prop::sample::select(vec![PatternPolarity::Exclude, PatternPolarity::Include]),
         ) {
-            let entry = IgnoreMatcher::compile_pattern(&name, polarity).unwrap();
+            let entry = IgnoreMatcher::compile_pattern(&name, polarity).must();
             prop_assert_eq!(entry.is_negation, polarity == PatternPolarity::Include);
         }
 
@@ -748,7 +749,7 @@ mod tests {
 
     #[test]
     fn matches_prefix_basename_matches_any_component_and_kind() {
-        let entry = IgnoreMatcher::compile_pattern("*.log", PatternPolarity::Exclude).unwrap();
+        let entry = IgnoreMatcher::compile_pattern("*.log", PatternPolarity::Exclude).must();
         assert!(entry.matches_prefix("debug.log", PathKind::File));
         assert!(entry.matches_prefix("dir/debug.log", PathKind::File));
         assert!(entry.matches_prefix("debug.log", PathKind::Directory));
@@ -757,8 +758,7 @@ mod tests {
 
     #[test]
     fn matches_prefix_anchored_basename_only_matches_at_root() {
-        let entry =
-            IgnoreMatcher::compile_pattern("/secret.txt", PatternPolarity::Exclude).unwrap();
+        let entry = IgnoreMatcher::compile_pattern("/secret.txt", PatternPolarity::Exclude).must();
         assert!(entry.matches_prefix("secret.txt", PathKind::File));
         assert!(
             !entry.matches_prefix("dir/secret.txt", PathKind::File),
@@ -769,7 +769,7 @@ mod tests {
 
     #[test]
     fn matches_prefix_directory_only_rejects_files_at_every_depth() {
-        let entry = IgnoreMatcher::compile_pattern("cache/", PatternPolarity::Exclude).unwrap();
+        let entry = IgnoreMatcher::compile_pattern("cache/", PatternPolarity::Exclude).must();
         assert!(entry.matches_prefix("cache", PathKind::Directory));
         assert!(entry.matches_prefix("nested/cache", PathKind::Directory));
         assert!(!entry.matches_prefix("cache", PathKind::File));
@@ -778,7 +778,7 @@ mod tests {
 
     #[test]
     fn matches_prefix_pathname_matches_full_root_relative_path() {
-        let entry = IgnoreMatcher::compile_pattern("docs/*.md", PatternPolarity::Exclude).unwrap();
+        let entry = IgnoreMatcher::compile_pattern("docs/*.md", PatternPolarity::Exclude).must();
         assert!(entry.matches_prefix("docs/readme.md", PathKind::File));
         assert!(
             !entry.matches_prefix("other/docs/readme.md", PathKind::File),
@@ -789,7 +789,7 @@ mod tests {
 
     #[test]
     fn matches_prefix_directory_only_pathname_rejects_files() {
-        let entry = IgnoreMatcher::compile_pattern("docs/", PatternPolarity::Exclude).unwrap();
+        let entry = IgnoreMatcher::compile_pattern("docs/", PatternPolarity::Exclude).must();
         assert!(entry.matches_prefix("docs", PathKind::Directory));
         assert!(!entry.matches_prefix("docs", PathKind::File));
     }
@@ -809,7 +809,7 @@ mod tests {
     #[test]
     fn parse_patterns_lenient_skips_malformed_and_strict_fails() {
         // Lenient mode drops the malformed line and keeps the valid one.
-        let lenient = IgnoreMatcher::parse_patterns("*.log\n[bad\n", ParseMode::Lenient).unwrap();
+        let lenient = IgnoreMatcher::parse_patterns("*.log\n[bad\n", ParseMode::Lenient).must();
         assert_eq!(lenient.len(), 1);
         assert!(lenient[0].matches_prefix("debug.log", PathKind::File));
 
@@ -819,12 +819,12 @@ mod tests {
 
     #[test]
     fn parse_patterns_escaped_markers_are_literal_not_comment_or_negation() {
-        let hash = IgnoreMatcher::parse_patterns("\\#literal", ParseMode::Strict).unwrap();
+        let hash = IgnoreMatcher::parse_patterns("\\#literal", ParseMode::Strict).must();
         assert_eq!(hash.len(), 1);
         assert!(!hash[0].is_negation);
         assert!(hash[0].matches_prefix("#literal", PathKind::File));
 
-        let bang = IgnoreMatcher::parse_patterns("\\!bang", ParseMode::Strict).unwrap();
+        let bang = IgnoreMatcher::parse_patterns("\\!bang", ParseMode::Strict).must();
         assert_eq!(bang.len(), 1);
         assert!(!bang[0].is_negation);
         assert!(bang[0].matches_prefix("!bang", PathKind::File));
@@ -833,25 +833,24 @@ mod tests {
     #[test]
     fn parse_patterns_skips_comments_empty_and_bare_negation() {
         let entries =
-            IgnoreMatcher::parse_patterns("# comment\n\n!\n*.tmp\n", ParseMode::Strict).unwrap();
+            IgnoreMatcher::parse_patterns("# comment\n\n!\n*.tmp\n", ParseMode::Strict).must();
         assert_eq!(entries.len(), 1);
         assert!(entries[0].matches_prefix("file.tmp", PathKind::File));
     }
 
     #[test]
     fn matches_walks_ancestors_and_marks_ancestors_as_directories() {
-        let dir_only = IgnoreMatcher::compile_pattern("cache/", PatternPolarity::Exclude).unwrap();
+        let dir_only = IgnoreMatcher::compile_pattern("cache/", PatternPolarity::Exclude).must();
         assert!(dir_only.matches("cache/x.txt", PathKind::File));
         assert!(dir_only.matches("cache", PathKind::Directory));
         assert!(!dir_only.matches("cache", PathKind::File));
 
         let anchored =
-            IgnoreMatcher::compile_pattern("/secret.txt", PatternPolarity::Exclude).unwrap();
+            IgnoreMatcher::compile_pattern("/secret.txt", PatternPolarity::Exclude).must();
         assert!(anchored.matches("secret.txt", PathKind::File));
         assert!(!anchored.matches("dir/secret.txt", PathKind::File));
 
-        let pathname =
-            IgnoreMatcher::compile_pattern("docs/*.md", PatternPolarity::Exclude).unwrap();
+        let pathname = IgnoreMatcher::compile_pattern("docs/*.md", PatternPolarity::Exclude).must();
         assert!(pathname.matches("docs/readme.md", PathKind::File));
         assert!(!pathname.matches("other/docs/readme.md", PathKind::File));
         assert!(!pathname.matches("docs/readme.txt", PathKind::File));

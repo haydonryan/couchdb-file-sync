@@ -14,6 +14,8 @@ use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
+use couchdb_file_sync::test_support::Must;
+
 const fn binary() -> &'static str {
     env!("CARGO_BIN_EXE_couchdb-file-sync")
 }
@@ -28,23 +30,19 @@ const RELEASE_TIMEOUT: Duration = Duration::from_secs(15);
 /// Spawn a poll-mode daemon on `root` and return it plus a channel feeding its
 /// stdout lines. Poll mode is used so the daemon acquires and holds the root
 /// lock for its lifetime without needing a live `CouchDB` to stay alive.
-#[allow(
-    clippy::expect_used,
-    reason = "test helper must abort if spawning the daemon fails"
-)]
 fn spawn_daemon(root: &Path) -> (Child, Receiver<String>) {
     let mut child = Command::new(binary())
         .args([
             "daemon",
-            root.to_str().expect("root is valid UTF-8"),
+            root.to_str().must_with("root is valid UTF-8"),
             "--interval",
             "100000",
         ])
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .expect("spawn daemon");
-    let stdout = child.stdout.take().expect("daemon stdout piped");
+        .must_with("spawn daemon");
+    let stdout = child.stdout.take().must_with("daemon stdout piped");
     let (tx, rx) = channel();
     std::thread::spawn(move || {
         for line in BufReader::new(stdout).lines() {
@@ -75,17 +73,17 @@ fn wait_for_line(rx: &Receiver<String>, needle: &str, timeout: Duration) -> bool
 
 /// Stop a daemon, tolerating an already-exited child.
 fn stop(mut child: Child) {
-    let _ = child.kill();
-    let _ = child.wait();
+    let _ignored = child.kill();
+    let _ignored = child.wait();
 }
 
 #[test]
 fn mutating_processes_serialize_per_root_and_owner_death_releases() {
-    let dir = tempfile::tempdir().expect("create temp dir");
+    let dir = tempfile::tempdir().must_with("create temp dir");
     let root_a = dir.path().join("rootA");
     let root_b = dir.path().join("rootB");
-    std::fs::create_dir_all(&root_a).expect("create rootA");
-    std::fs::create_dir_all(&root_b).expect("create rootB");
+    std::fs::create_dir_all(&root_a).must_with("create rootA");
+    std::fs::create_dir_all(&root_b).must_with("create rootB");
 
     // First mutator on rootA acquires and holds the lock.
     let (daemon_a1, rx_a1) = spawn_daemon(&root_a);
@@ -122,9 +120,9 @@ fn mutating_processes_serialize_per_root_and_owner_death_releases() {
 
 #[test]
 fn canonical_root_aliases_contend_on_one_lock() {
-    let dir = tempfile::tempdir().expect("create temp dir");
+    let dir = tempfile::tempdir().must_with("create temp dir");
     let root = dir.path().join("root");
-    std::fs::create_dir_all(&root).expect("create root");
+    std::fs::create_dir_all(&root).must_with("create root");
     // A path spelling that canonicalizes to the same root (`root/.`).
     let alias = root.join(".");
 

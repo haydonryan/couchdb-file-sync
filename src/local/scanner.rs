@@ -531,14 +531,10 @@ impl Scanner {
 /// # Errors
 ///
 /// Returns an error if the file cannot be opened or read.
-#[allow(
-    clippy::large_stack_arrays,
-    reason = "a fixed 64 KiB read buffer avoids per-chunk heap allocation"
-)]
 pub fn compute_file_hash(path: &Path) -> Result<String> {
     let mut file = fs_io::open_file(path)?;
     let mut hasher = Sha256::new();
-    let mut buffer = [0u8; 64 * 1024];
+    let mut buffer = vec![0_u8; 64 * 1024];
     loop {
         let bytes_read = file.read(&mut buffer)?;
         if bytes_read == 0 {
@@ -578,6 +574,7 @@ mod tests {
     use super::*;
     use crate::models::IgnoreMatcher;
     use crate::models::change::{ChangeSource, ChangeType};
+    use crate::test_support::Must;
     use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
@@ -588,22 +585,22 @@ mod tests {
     /// outside the racily-clean timestamp-granularity window.
     fn set_mtime(path: &Path, time: SystemTime) {
         std::fs::File::open(path)
-            .expect("open file")
+            .must_with("open file")
             .set_times(std::fs::FileTimes::new().set_modified(time))
-            .expect("set file mtime");
+            .must_with("set file mtime");
     }
 
     #[test]
     fn test_compute_file_hash() {
-        let temp_dir = TempDir::new().unwrap();
+        let temp_dir = TempDir::new().must();
         let file_path = temp_dir.path().join("test.txt");
 
-        let mut file = std::fs::File::create(&file_path).unwrap();
-        file.write_all(b"hello world").unwrap();
+        let mut file = std::fs::File::create(&file_path).must();
+        file.write_all(b"hello world").must();
         drop(file);
 
-        let hash1 = compute_file_hash(&file_path).unwrap();
-        let hash2 = compute_file_hash(&file_path).unwrap();
+        let hash1 = compute_file_hash(&file_path).must();
+        let hash2 = compute_file_hash(&file_path).must();
 
         assert_eq!(hash1, hash2, "Hash should be consistent");
         assert_eq!(hash1.len(), 64, "SHA-256 hash should be 64 hex chars");
@@ -611,16 +608,16 @@ mod tests {
 
     #[test]
     fn test_hash_changes_with_content() {
-        let temp_dir = TempDir::new().unwrap();
+        let temp_dir = TempDir::new().must();
         let file_path = temp_dir.path().join("test.txt");
 
         // First content
-        std::fs::write(&file_path, "content1").unwrap();
-        let hash1 = compute_file_hash(&file_path).unwrap();
+        std::fs::write(&file_path, "content1").must();
+        let hash1 = compute_file_hash(&file_path).must();
 
         // Second content
-        std::fs::write(&file_path, "content2").unwrap();
-        let hash2 = compute_file_hash(&file_path).unwrap();
+        std::fs::write(&file_path, "content2").must();
+        let hash2 = compute_file_hash(&file_path).must();
 
         assert_ne!(hash1, hash2, "Hash should change when content changes");
     }
@@ -632,9 +629,9 @@ mod tests {
     /// value that would only appear if the file was NOT re-read.
     #[test]
     fn test_scan_file_reuses_stored_hash_when_mtime_and_size_match() {
-        let temp_dir = TempDir::new().unwrap();
+        let temp_dir = TempDir::new().must();
         let file_path = temp_dir.path().join("keep.txt");
-        std::fs::write(&file_path, b"stable content").unwrap();
+        std::fs::write(&file_path, b"stable content").must();
 
         // Place the mtime far enough in the past that the file is not racily
         // clean, so the mtime+size shortcut is eligible.
@@ -642,18 +639,18 @@ mod tests {
         set_mtime(&file_path, old_mtime);
 
         let scanner = Scanner::new(
-            SyncDirPath::new(temp_dir.path()).unwrap(),
+            SyncDirPath::new(temp_dir.path()).must(),
             IgnoreMatcher::empty(),
         );
 
         // Build the stored state from the file's actual reported metadata so
         // the mtime equality comparison is exact on any filesystem precision.
-        let meta = std::fs::metadata(&file_path).unwrap();
+        let meta = std::fs::metadata(&file_path).must();
         let mut stored = FileState::new(
             "keep.txt".to_string(),
             "a".repeat(64), // marker hash: only present if reused
             meta.len(),
-            meta.modified().unwrap().into(),
+            meta.modified().must().into(),
         );
         // Capture the change fingerprint (Unix ctime) from the current on-disk
         // metadata, so the unchanged file's fingerprint matches on the next
@@ -665,7 +662,7 @@ mod tests {
 
         let state = scanner
             .scan_file_with_stored(&file_path, Some(&stored))
-            .unwrap();
+            .must();
 
         // The marker hash proves the stored hash was reused, not recomputed.
         assert_eq!(state.hash, stored.hash, "stored hash must be reused");
@@ -681,37 +678,37 @@ mod tests {
     /// detected: the mtime differs, so the hash is recomputed.
     #[test]
     fn test_scan_file_recomputes_hash_when_mtime_differs() {
-        let temp_dir = TempDir::new().unwrap();
+        let temp_dir = TempDir::new().must();
         let file_path = temp_dir.path().join("edit.txt");
-        std::fs::write(&file_path, b"AAAA").unwrap();
+        std::fs::write(&file_path, b"AAAA").must();
         let old_mtime = SystemTime::now() - Duration::from_hours(1);
         set_mtime(&file_path, old_mtime);
 
         let scanner = Scanner::new(
-            SyncDirPath::new(temp_dir.path()).unwrap(),
+            SyncDirPath::new(temp_dir.path()).must(),
             IgnoreMatcher::empty(),
         );
 
-        let meta = std::fs::metadata(&file_path).unwrap();
+        let meta = std::fs::metadata(&file_path).must();
         let stored = FileState::new(
             "edit.txt".to_string(),
             "a".repeat(64),
             meta.len(),
-            meta.modified().unwrap().into(),
+            meta.modified().must().into(),
         );
 
         // Change content but keep the size; bump the mtime.
-        std::fs::write(&file_path, b"BBBB").unwrap();
+        std::fs::write(&file_path, b"BBBB").must();
         set_mtime(&file_path, old_mtime + Duration::from_secs(10));
 
         let state = scanner
             .scan_file_with_stored(&file_path, Some(&stored))
-            .unwrap();
+            .must();
 
         assert_eq!(state.size, stored.size);
         assert_ne!(state.modified_at, stored.modified_at);
         assert_ne!(state.hash, stored.hash, "hash must be recomputed");
-        assert_eq!(state.hash, compute_file_hash(&file_path).unwrap());
+        assert_eq!(state.hash, compute_file_hash(&file_path).must());
 
         let changes = scanner.detect_changes(&[state], &[stored], ScanCompleteness::Complete);
         assert_eq!(changes.len(), 1);
@@ -723,37 +720,37 @@ mod tests {
     /// detected: the size differs, so the hash is recomputed.
     #[test]
     fn test_scan_file_recomputes_hash_when_size_differs() {
-        let temp_dir = TempDir::new().unwrap();
+        let temp_dir = TempDir::new().must();
         let file_path = temp_dir.path().join("edit.txt");
-        std::fs::write(&file_path, b"AAAA").unwrap();
+        std::fs::write(&file_path, b"AAAA").must();
         let old_mtime = SystemTime::now() - Duration::from_hours(1);
         set_mtime(&file_path, old_mtime);
 
         let scanner = Scanner::new(
-            SyncDirPath::new(temp_dir.path()).unwrap(),
+            SyncDirPath::new(temp_dir.path()).must(),
             IgnoreMatcher::empty(),
         );
 
-        let meta = std::fs::metadata(&file_path).unwrap();
+        let meta = std::fs::metadata(&file_path).must();
         let stored = FileState::new(
             "edit.txt".to_string(),
             "a".repeat(64),
             meta.len(),
-            meta.modified().unwrap().into(),
+            meta.modified().must().into(),
         );
 
         // Change content and size; restore the exact same mtime.
-        std::fs::write(&file_path, b"AAAAA").unwrap();
+        std::fs::write(&file_path, b"AAAAA").must();
         set_mtime(&file_path, old_mtime);
 
         let state = scanner
             .scan_file_with_stored(&file_path, Some(&stored))
-            .unwrap();
+            .must();
 
         assert_eq!(state.modified_at, stored.modified_at);
         assert_ne!(state.size, stored.size);
         assert_ne!(state.hash, stored.hash, "hash must be recomputed");
-        assert_eq!(state.hash, compute_file_hash(&file_path).unwrap());
+        assert_eq!(state.hash, compute_file_hash(&file_path).must());
 
         let changes = scanner.detect_changes(&[state], &[stored], ScanCompleteness::Complete);
         assert_eq!(changes.len(), 1);
@@ -767,36 +764,36 @@ mod tests {
     /// hashed.
     #[test]
     fn test_scan_file_rehashes_racily_clean_file_with_same_mtime_and_size() {
-        let temp_dir = TempDir::new().unwrap();
+        let temp_dir = TempDir::new().must();
         let file_path = temp_dir.path().join("racy.txt");
 
         // Seed the file and give it an mtime inside the racily-clean window
         // (within TIMESTAMP_GRANULARITY_SECS of "now").
-        std::fs::write(&file_path, b"AAAA").unwrap();
+        std::fs::write(&file_path, b"AAAA").must();
         let racy_mtime = SystemTime::now() - Duration::from_millis(50);
         set_mtime(&file_path, racy_mtime);
 
         let scanner = Scanner::new(
-            SyncDirPath::new(temp_dir.path()).unwrap(),
+            SyncDirPath::new(temp_dir.path()).must(),
             IgnoreMatcher::empty(),
         );
 
-        let meta = std::fs::metadata(&file_path).unwrap();
+        let meta = std::fs::metadata(&file_path).must();
         let stored = FileState::new(
             "racy.txt".to_string(),
             "a".repeat(64),
             meta.len(),
-            meta.modified().unwrap().into(),
+            meta.modified().must().into(),
         );
 
         // Overwrite with different content but the SAME size, then restore the
         // exact same mtime so both mtime and size match the stored state.
-        std::fs::write(&file_path, b"BBBB").unwrap();
+        std::fs::write(&file_path, b"BBBB").must();
         set_mtime(&file_path, racy_mtime);
 
         let state = scanner
             .scan_file_with_stored(&file_path, Some(&stored))
-            .unwrap();
+            .must();
 
         // mtime and size match the stored state...
         assert_eq!(state.modified_at, stored.modified_at);
@@ -807,7 +804,7 @@ mod tests {
             state.hash, stored.hash,
             "racily-clean file with matching mtime+size must still be re-hashed"
         );
-        assert_eq!(state.hash, compute_file_hash(&file_path).unwrap());
+        assert_eq!(state.hash, compute_file_hash(&file_path).must());
 
         let changes = scanner.detect_changes(&[state], &[stored], ScanCompleteness::Complete);
         assert_eq!(changes.len(), 1);
@@ -823,21 +820,21 @@ mod tests {
     /// the new content is hashed.
     #[test]
     fn test_scan_file_rehashes_when_preserved_past_mtime_predates_last_sync() {
-        let temp_dir = TempDir::new().unwrap();
+        let temp_dir = TempDir::new().must();
         let file_path = temp_dir.path().join("preserved.txt");
 
         // Seed the file with an mtime in the past (outside the racily-clean
         // window).
-        std::fs::write(&file_path, b"AAAA").unwrap();
+        std::fs::write(&file_path, b"AAAA").must();
         let past_mtime = SystemTime::now() - Duration::from_hours(1);
         set_mtime(&file_path, past_mtime);
 
         let scanner = Scanner::new(
-            SyncDirPath::new(temp_dir.path()).unwrap(),
+            SyncDirPath::new(temp_dir.path()).must(),
             IgnoreMatcher::empty(),
         );
 
-        let meta = std::fs::metadata(&file_path).unwrap();
+        let meta = std::fs::metadata(&file_path).must();
         // Inject a fixed, older change fingerprint (Unix ctime) for the stored
         // state instead of waiting for a real kernel ctime bump. Coarse-
         // granularity filesystems can leave ctime unchanged within the same
@@ -851,7 +848,7 @@ mod tests {
             "preserved.txt".to_string(),
             "a".repeat(64), // marker hash: only present if reused
             meta.len(),
-            meta.modified().unwrap().into(),
+            meta.modified().must().into(),
         );
         #[cfg(unix)]
         {
@@ -860,12 +857,12 @@ mod tests {
 
         // Overwrite with different content but the SAME size, then restore the
         // exact same past mtime, as a mtime-preserving tool would.
-        std::fs::write(&file_path, b"BBBB").unwrap();
+        std::fs::write(&file_path, b"BBBB").must();
         set_mtime(&file_path, past_mtime);
 
         let state = scanner
             .scan_file_with_stored(&file_path, Some(&stored))
-            .unwrap();
+            .must();
 
         // mtime and size still match the stored state...
         assert_eq!(state.modified_at, stored.modified_at);
@@ -878,7 +875,7 @@ mod tests {
             state.hash, stored.hash,
             "preserved past mtime + same size must still be re-hashed"
         );
-        assert_eq!(state.hash, compute_file_hash(&file_path).unwrap());
+        assert_eq!(state.hash, compute_file_hash(&file_path).must());
 
         let changes = scanner.detect_changes(&[state], &[stored], ScanCompleteness::Complete);
         assert_eq!(changes.len(), 1);
@@ -890,12 +887,12 @@ mod tests {
     /// hash (zero file re-reads) while producing the same states as `full_scan`.
     #[tokio::test]
     async fn test_full_scan_with_stored_reuses_all_hashes_on_unchanged_tree() {
-        let temp_dir = TempDir::new().unwrap();
-        let root = SyncDirPath::new(temp_dir.path()).unwrap();
+        let temp_dir = TempDir::new().must();
+        let root = SyncDirPath::new(temp_dir.path()).must();
         let old_mtime = SystemTime::now() - Duration::from_hours(1);
         for (i, name) in ["a.txt", "b.txt", "c.txt"].iter().enumerate() {
             let file_path = root.as_path().join(name);
-            std::fs::write(&file_path, format!("content {i}")).unwrap();
+            std::fs::write(&file_path, format!("content {i}")).must();
             set_mtime(&file_path, old_mtime);
         }
 
@@ -903,7 +900,7 @@ mod tests {
 
         // Establish the stored states (this first scan hashes everything and
         // records each file's change fingerprint + last_sync_at = scan time).
-        let stored_vec = scanner.full_scan().await.unwrap().states;
+        let stored_vec = scanner.full_scan().await.must().states;
         let hashes_after_first = scanner.hash_computations();
         assert_eq!(hashes_after_first, 3, "first scan must hash all 3 files");
 
@@ -920,7 +917,7 @@ mod tests {
         let current = scanner
             .full_scan_with_stored(stored_states.clone())
             .await
-            .unwrap();
+            .must();
         let hashes_after_second = scanner.hash_computations();
         #[cfg(unix)]
         assert_eq!(
@@ -939,7 +936,7 @@ mod tests {
             let stored = stored_states
                 .iter()
                 .find(|s| s.path == state.path)
-                .expect("stored state exists");
+                .must_with("stored state exists");
             assert_eq!(state.hash, stored.hash);
             assert_eq!(state.size, stored.size);
             assert_eq!(state.modified_at, stored.modified_at);
@@ -959,18 +956,18 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn test_scan_file_reuses_stored_hash_on_real_synced_file() {
-        let temp_dir = TempDir::new().unwrap();
+        let temp_dir = TempDir::new().must();
         let file_path = temp_dir.path().join("synced.txt");
-        std::fs::write(&file_path, b"stable content").unwrap();
+        std::fs::write(&file_path, b"stable content").must();
         let old_mtime = SystemTime::now() - Duration::from_hours(1);
         set_mtime(&file_path, old_mtime);
 
         let scanner = Scanner::new(
-            SyncDirPath::new(temp_dir.path()).unwrap(),
+            SyncDirPath::new(temp_dir.path()).must(),
             IgnoreMatcher::empty(),
         );
 
-        let meta = std::fs::metadata(&file_path).unwrap();
+        let meta = std::fs::metadata(&file_path).must();
         // Stored state exactly as a real sync records it: mtime in the past,
         // but `last_sync_at` left at its default (now — NEWER than the mtime),
         // plus the change fingerprint captured at sync time.
@@ -978,13 +975,13 @@ mod tests {
             "synced.txt".to_string(),
             "a".repeat(64), // marker hash: only present if reused
             meta.len(),
-            meta.modified().unwrap().into(),
+            meta.modified().must().into(),
         );
         stored.change_fingerprint = ChangeFingerprint::from_metadata(&meta);
 
         let state = scanner
             .scan_file_with_stored(&file_path, Some(&stored))
-            .unwrap();
+            .must();
 
         // The marker hash proves the stored hash was reused even though the
         // mtime is older than last_sync_at (the ctime fingerprint matched).
@@ -1003,21 +1000,21 @@ mod tests {
     /// handling for coarse-granularity filesystems and future-mtime skew.
     #[test]
     fn test_scan_file_rehashes_future_or_coarse_mtime() {
-        let temp_dir = TempDir::new().unwrap();
+        let temp_dir = TempDir::new().must();
         let file_path = temp_dir.path().join("future.txt");
-        std::fs::write(&file_path, b"AAAA").unwrap();
+        std::fs::write(&file_path, b"AAAA").must();
 
         let scanner = Scanner::new(
-            SyncDirPath::new(temp_dir.path()).unwrap(),
+            SyncDirPath::new(temp_dir.path()).must(),
             IgnoreMatcher::empty(),
         );
 
-        let meta = std::fs::metadata(&file_path).unwrap();
+        let meta = std::fs::metadata(&file_path).must();
         let mut stored = FileState::new(
             "future.txt".to_string(),
             "a".repeat(64),
             meta.len(),
-            meta.modified().unwrap().into(),
+            meta.modified().must().into(),
         );
         stored.change_fingerprint = ChangeFingerprint::from_metadata(&meta);
         // Place last_sync_at before the (future) mtime so the non-fingerprint
@@ -1030,7 +1027,7 @@ mod tests {
 
         let state = scanner
             .scan_file_with_stored(&file_path, Some(&stored))
-            .unwrap();
+            .must();
 
         // mtime and size match the stored state, but the future mtime is
         // racily clean, so the hash must be recomputed.
@@ -1039,23 +1036,23 @@ mod tests {
             state.hash, stored.hash,
             "future/coarse mtime must still be re-hashed"
         );
-        assert_eq!(state.hash, compute_file_hash(&file_path).unwrap());
+        assert_eq!(state.hash, compute_file_hash(&file_path).must());
     }
 
     // ---- scan_file tests ----
 
     #[test]
     fn test_scan_file_returns_correct_metadata() {
-        let temp_dir = TempDir::new().unwrap();
+        let temp_dir = TempDir::new().must();
         let file_path = temp_dir.path().join("hello.txt");
-        std::fs::write(&file_path, b"Hello, world!").unwrap();
+        std::fs::write(&file_path, b"Hello, world!").must();
 
         let scanner = Scanner::new(
-            SyncDirPath::new(temp_dir.path()).unwrap(),
+            SyncDirPath::new(temp_dir.path()).must(),
             IgnoreMatcher::empty(),
         );
 
-        let state = scanner.scan_file(&file_path).unwrap();
+        let state = scanner.scan_file(&file_path).must();
 
         // Path should be relative to root_dir
         assert_eq!(state.path, "hello.txt");
@@ -1064,7 +1061,7 @@ mod tests {
         // Hash should be SHA-256 (64 hex chars)
         assert_eq!(state.hash.len(), 64);
         // Hash should be deterministic
-        let expected_hash = compute_file_hash(&file_path).unwrap();
+        let expected_hash = compute_file_hash(&file_path).must();
         assert_eq!(state.hash, expected_hash);
         // modified_at should be set
         let now = Utc::now();
@@ -1074,17 +1071,17 @@ mod tests {
 
     #[test]
     fn test_scan_file_with_nested_file() {
-        let temp_dir = TempDir::new().unwrap();
+        let temp_dir = TempDir::new().must();
         let nested_dir = temp_dir.path().join("sub").join("dir");
-        std::fs::create_dir_all(&nested_dir).unwrap();
+        std::fs::create_dir_all(&nested_dir).must();
         let file_path = nested_dir.join("data.txt");
-        std::fs::write(&file_path, b"nested content").unwrap();
+        std::fs::write(&file_path, b"nested content").must();
 
         let scanner = Scanner::new(
-            SyncDirPath::new(temp_dir.path()).unwrap(),
+            SyncDirPath::new(temp_dir.path()).must(),
             IgnoreMatcher::empty(),
         );
-        let state = scanner.scan_file(&file_path).unwrap();
+        let state = scanner.scan_file(&file_path).must();
 
         assert_eq!(state.path, "sub/dir/data.txt");
         assert_eq!(state.size, 14);
@@ -1104,20 +1101,17 @@ mod tests {
     fn test_scan_file_with_symlinked_temp_root() {
         use std::os::unix::fs::symlink;
 
-        let base = TempDir::new().unwrap();
-        let link_parent = TempDir::new().unwrap();
+        let base = TempDir::new().must();
+        let link_parent = TempDir::new().must();
         let link = link_parent.path().join("linked_root");
-        symlink(base.path(), &link).unwrap();
+        symlink(base.path(), &link).must();
 
         let file_path = link.join("hello.txt");
-        std::fs::write(&file_path, b"Hello, world!").unwrap();
+        std::fs::write(&file_path, b"Hello, world!").must();
 
-        let scanner = Scanner::new(
-            SyncDirPath::new(base.path()).unwrap(),
-            IgnoreMatcher::empty(),
-        );
+        let scanner = Scanner::new(SyncDirPath::new(base.path()).must(), IgnoreMatcher::empty());
 
-        let state = scanner.scan_file(&file_path).unwrap();
+        let state = scanner.scan_file(&file_path).must();
 
         // The residual path still derives from the file under the (symlinked)
         // root, and existing FileState.path contents are unchanged.
@@ -1127,9 +1121,9 @@ mod tests {
 
     #[test]
     fn test_scan_file_returns_error_for_missing_file() {
-        let temp_dir = TempDir::new().unwrap();
+        let temp_dir = TempDir::new().must();
         let scanner = Scanner::new(
-            SyncDirPath::new(temp_dir.path()).unwrap(),
+            SyncDirPath::new(temp_dir.path()).must(),
             IgnoreMatcher::empty(),
         );
         let missing = temp_dir.path().join("does-not-exist.txt");
@@ -1142,16 +1136,16 @@ mod tests {
 
     #[tokio::test]
     async fn test_full_scan_returns_all_files() {
-        let temp_dir = TempDir::new().unwrap();
-        std::fs::write(temp_dir.path().join("a.txt"), b"aaa").unwrap();
-        std::fs::write(temp_dir.path().join("b.txt"), b"bbb").unwrap();
-        std::fs::write(temp_dir.path().join("c.txt"), b"ccc").unwrap();
+        let temp_dir = TempDir::new().must();
+        std::fs::write(temp_dir.path().join("a.txt"), b"aaa").must();
+        std::fs::write(temp_dir.path().join("b.txt"), b"bbb").must();
+        std::fs::write(temp_dir.path().join("c.txt"), b"ccc").must();
 
         let scanner = Scanner::new(
-            SyncDirPath::new(temp_dir.path()).unwrap(),
+            SyncDirPath::new(temp_dir.path()).must(),
             IgnoreMatcher::empty(),
         );
-        let states = scanner.full_scan().await.unwrap().states;
+        let states = scanner.full_scan().await.must().states;
 
         assert_eq!(states.len(), 3);
         let paths: Vec<&str> = states.iter().map(|s| s.path.as_str()).collect();
@@ -1162,16 +1156,16 @@ mod tests {
 
     #[tokio::test]
     async fn test_full_scan_with_nested_directories() {
-        let temp_dir = TempDir::new().unwrap();
-        std::fs::create_dir_all(temp_dir.path().join("nested")).unwrap();
-        std::fs::write(temp_dir.path().join("root.txt"), b"root").unwrap();
-        std::fs::write(temp_dir.path().join("nested").join("child.txt"), b"child").unwrap();
+        let temp_dir = TempDir::new().must();
+        std::fs::create_dir_all(temp_dir.path().join("nested")).must();
+        std::fs::write(temp_dir.path().join("root.txt"), b"root").must();
+        std::fs::write(temp_dir.path().join("nested").join("child.txt"), b"child").must();
 
         let scanner = Scanner::new(
-            SyncDirPath::new(temp_dir.path()).unwrap(),
+            SyncDirPath::new(temp_dir.path()).must(),
             IgnoreMatcher::empty(),
         );
-        let states = scanner.full_scan().await.unwrap().states;
+        let states = scanner.full_scan().await.must().states;
 
         assert_eq!(states.len(), 2);
         let paths: Vec<&str> = states.iter().map(|s| s.path.as_str()).collect();
@@ -1181,15 +1175,15 @@ mod tests {
 
     #[tokio::test]
     async fn test_full_scan_skips_directories() {
-        let temp_dir = TempDir::new().unwrap();
-        std::fs::create_dir_all(temp_dir.path().join("empty_dir")).unwrap();
-        std::fs::write(temp_dir.path().join("file.txt"), b"data").unwrap();
+        let temp_dir = TempDir::new().must();
+        std::fs::create_dir_all(temp_dir.path().join("empty_dir")).must();
+        std::fs::write(temp_dir.path().join("file.txt"), b"data").must();
 
         let scanner = Scanner::new(
-            SyncDirPath::new(temp_dir.path()).unwrap(),
+            SyncDirPath::new(temp_dir.path()).must(),
             IgnoreMatcher::empty(),
         );
-        let states = scanner.full_scan().await.unwrap().states;
+        let states = scanner.full_scan().await.must().states;
 
         assert_eq!(states.len(), 1);
         assert_eq!(states[0].path, "file.txt");
@@ -1197,14 +1191,14 @@ mod tests {
 
     #[tokio::test]
     async fn test_full_scan_respects_ignore_patterns() {
-        let temp_dir = TempDir::new().unwrap();
-        std::fs::write(temp_dir.path().join("keep.txt"), b"keep").unwrap();
-        std::fs::write(temp_dir.path().join("ignore.log"), b"log data").unwrap();
-        std::fs::write(temp_dir.path().join("also_keep.rs"), b"rust").unwrap();
+        let temp_dir = TempDir::new().must();
+        std::fs::write(temp_dir.path().join("keep.txt"), b"keep").must();
+        std::fs::write(temp_dir.path().join("ignore.log"), b"log data").must();
+        std::fs::write(temp_dir.path().join("also_keep.rs"), b"rust").must();
 
         let matcher = IgnoreMatcher::from_content("*.log");
-        let scanner = Scanner::new(SyncDirPath::new(temp_dir.path()).unwrap(), matcher);
-        let states = scanner.full_scan().await.unwrap().states;
+        let scanner = Scanner::new(SyncDirPath::new(temp_dir.path()).must(), matcher);
+        let states = scanner.full_scan().await.must().states;
 
         let paths: Vec<&str> = states.iter().map(|s| s.path.as_str()).collect();
         assert!(paths.contains(&"keep.txt"));
@@ -1224,22 +1218,22 @@ mod tests {
         use std::ffi::OsString;
         use std::os::unix::ffi::OsStringExt;
 
-        let temp_dir = TempDir::new().unwrap();
+        let temp_dir = TempDir::new().must();
         // A real file whose name is the U+FFFD replacement character (valid UTF-8).
         let ff_name = "\u{FFFD}.txt";
-        std::fs::write(temp_dir.path().join(ff_name), b"REAL-REPLACEMENT").unwrap();
+        std::fs::write(temp_dir.path().join(ff_name), b"REAL-REPLACEMENT").must();
         // A distinct file whose name contains an invalid UTF-8 byte (0xFF).
         let invalid_name = OsString::from_vec(b"a\xFF.txt".to_vec());
         let invalid_path = temp_dir.path().join(&invalid_name);
-        std::fs::write(&invalid_path, b"INVALID-BYTES").unwrap();
+        std::fs::write(&invalid_path, b"INVALID-BYTES").must();
         // Ordinary Unicode must still round-trip exactly.
-        std::fs::write(temp_dir.path().join("héllo.txt"), b"unicode").unwrap();
+        std::fs::write(temp_dir.path().join("héllo.txt"), b"unicode").must();
 
         let scanner = Scanner::new(
-            SyncDirPath::new(temp_dir.path()).unwrap(),
+            SyncDirPath::new(temp_dir.path()).must(),
             IgnoreMatcher::empty(),
         );
-        let outcome = scanner.full_scan().await.unwrap();
+        let outcome = scanner.full_scan().await.must();
 
         // The invalid-UTF-8 file must not be present, so it must not be aliased
         // to the replacement-character path (which would upload wrong bytes).
@@ -1287,15 +1281,15 @@ mod tests {
 
     #[tokio::test]
     async fn test_full_scan_skips_dotfiles() {
-        let temp_dir = TempDir::new().unwrap();
-        std::fs::write(temp_dir.path().join("visible.txt"), b"seen").unwrap();
-        std::fs::write(temp_dir.path().join(".hidden"), b"hidden").unwrap();
+        let temp_dir = TempDir::new().must();
+        std::fs::write(temp_dir.path().join("visible.txt"), b"seen").must();
+        std::fs::write(temp_dir.path().join(".hidden"), b"hidden").must();
 
         let scanner = Scanner::new(
-            SyncDirPath::new(temp_dir.path()).unwrap(),
+            SyncDirPath::new(temp_dir.path()).must(),
             IgnoreMatcher::empty(),
         );
-        let states = scanner.full_scan().await.unwrap().states;
+        let states = scanner.full_scan().await.must().states;
 
         let paths: Vec<&str> = states.iter().map(|s| s.path.as_str()).collect();
         assert!(paths.contains(&"visible.txt"));
@@ -1304,12 +1298,12 @@ mod tests {
 
     #[tokio::test]
     async fn test_full_scan_empty_directory() {
-        let temp_dir = TempDir::new().unwrap();
+        let temp_dir = TempDir::new().must();
         let scanner = Scanner::new(
-            SyncDirPath::new(temp_dir.path()).unwrap(),
+            SyncDirPath::new(temp_dir.path()).must(),
             IgnoreMatcher::empty(),
         );
-        let states = scanner.full_scan().await.unwrap().states;
+        let states = scanner.full_scan().await.must().states;
 
         assert!(
             states.is_empty(),
@@ -1321,30 +1315,30 @@ mod tests {
 
     #[test]
     fn test_scan_single_returns_some_for_existing_file() {
-        let temp_dir = TempDir::new().unwrap();
+        let temp_dir = TempDir::new().must();
         let file_path = temp_dir.path().join("target.txt");
-        std::fs::write(&file_path, b"scan me").unwrap();
+        std::fs::write(&file_path, b"scan me").must();
 
         let scanner = Scanner::new(
-            SyncDirPath::new(temp_dir.path()).unwrap(),
+            SyncDirPath::new(temp_dir.path()).must(),
             IgnoreMatcher::empty(),
         );
-        let result = scanner.scan_single(Path::new("target.txt")).unwrap();
+        let result = scanner.scan_single(Path::new("target.txt")).must();
 
         assert!(result.is_some());
-        let state = result.unwrap();
+        let state = result.must();
         assert_eq!(state.path, "target.txt");
         assert_eq!(state.size, 7);
     }
 
     #[test]
     fn test_scan_single_returns_none_for_missing_file() {
-        let temp_dir = TempDir::new().unwrap();
+        let temp_dir = TempDir::new().must();
         let scanner = Scanner::new(
-            SyncDirPath::new(temp_dir.path()).unwrap(),
+            SyncDirPath::new(temp_dir.path()).must(),
             IgnoreMatcher::empty(),
         );
-        let result = scanner.scan_single(Path::new("nonexistent.txt")).unwrap();
+        let result = scanner.scan_single(Path::new("nonexistent.txt")).must();
 
         assert!(
             result.is_none(),
@@ -1354,12 +1348,12 @@ mod tests {
 
     #[test]
     fn test_scan_single_returns_none_for_ignored_file() {
-        let temp_dir = TempDir::new().unwrap();
-        std::fs::write(temp_dir.path().join("secret.log"), b"logs").unwrap();
+        let temp_dir = TempDir::new().must();
+        std::fs::write(temp_dir.path().join("secret.log"), b"logs").must();
 
         let matcher = IgnoreMatcher::from_content("*.log");
-        let scanner = Scanner::new(SyncDirPath::new(temp_dir.path()).unwrap(), matcher);
-        let result = scanner.scan_single(Path::new("secret.log")).unwrap();
+        let scanner = Scanner::new(SyncDirPath::new(temp_dir.path()).must(), matcher);
+        let result = scanner.scan_single(Path::new("secret.log")).must();
 
         assert!(
             result.is_none(),
@@ -1369,14 +1363,14 @@ mod tests {
 
     #[test]
     fn test_scan_single_returns_none_for_dotfile() {
-        let temp_dir = TempDir::new().unwrap();
-        std::fs::write(temp_dir.path().join(".hidden"), b"secret").unwrap();
+        let temp_dir = TempDir::new().must();
+        std::fs::write(temp_dir.path().join(".hidden"), b"secret").must();
 
         let scanner = Scanner::new(
-            SyncDirPath::new(temp_dir.path()).unwrap(),
+            SyncDirPath::new(temp_dir.path()).must(),
             IgnoreMatcher::empty(),
         );
-        let result = scanner.scan_single(Path::new(".hidden")).unwrap();
+        let result = scanner.scan_single(Path::new(".hidden")).must();
 
         assert!(
             result.is_none(),
@@ -1386,14 +1380,14 @@ mod tests {
 
     #[test]
     fn test_scan_single_returns_none_for_directory() {
-        let temp_dir = TempDir::new().unwrap();
-        std::fs::create_dir_all(temp_dir.path().join("adir")).unwrap();
+        let temp_dir = TempDir::new().must();
+        std::fs::create_dir_all(temp_dir.path().join("adir")).must();
 
         let scanner = Scanner::new(
-            SyncDirPath::new(temp_dir.path()).unwrap(),
+            SyncDirPath::new(temp_dir.path()).must(),
             IgnoreMatcher::empty(),
         );
-        let result = scanner.scan_single(Path::new("adir")).unwrap();
+        let result = scanner.scan_single(Path::new("adir")).must();
 
         assert!(
             result.is_none(),
@@ -1405,9 +1399,9 @@ mod tests {
 
     #[test]
     fn test_detect_changes_no_changes() {
-        let temp_dir = TempDir::new().unwrap();
+        let temp_dir = TempDir::new().must();
         let scanner = Scanner::new(
-            SyncDirPath::new(temp_dir.path()).unwrap(),
+            SyncDirPath::new(temp_dir.path()).must(),
             IgnoreMatcher::empty(),
         );
 
@@ -1422,9 +1416,9 @@ mod tests {
 
     #[test]
     fn test_detect_changes_new_file_created() {
-        let temp_dir = TempDir::new().unwrap();
+        let temp_dir = TempDir::new().must();
         let scanner = Scanner::new(
-            SyncDirPath::new(temp_dir.path()).unwrap(),
+            SyncDirPath::new(temp_dir.path()).must(),
             IgnoreMatcher::empty(),
         );
 
@@ -1447,9 +1441,9 @@ mod tests {
 
     #[test]
     fn test_detect_changes_modified_file() {
-        let temp_dir = TempDir::new().unwrap();
+        let temp_dir = TempDir::new().must();
         let scanner = Scanner::new(
-            SyncDirPath::new(temp_dir.path()).unwrap(),
+            SyncDirPath::new(temp_dir.path()).must(),
             IgnoreMatcher::empty(),
         );
 
@@ -1477,9 +1471,9 @@ mod tests {
 
     #[test]
     fn test_detect_changes_deleted_file() {
-        let temp_dir = TempDir::new().unwrap();
+        let temp_dir = TempDir::new().must();
         let scanner = Scanner::new(
-            SyncDirPath::new(temp_dir.path()).unwrap(),
+            SyncDirPath::new(temp_dir.path()).must(),
             IgnoreMatcher::empty(),
         );
 
@@ -1503,10 +1497,10 @@ mod tests {
         // A stored file absent from the current scan could mean it exists on
         // disk but failed to scan (permission/I-O error). It must not be
         // reported as a delete, or its remote copy would be destroyed.
-        let temp_dir = TempDir::new().unwrap();
-        std::fs::write(temp_dir.path().join("unreadable.txt"), b"data").unwrap();
+        let temp_dir = TempDir::new().must();
+        std::fs::write(temp_dir.path().join("unreadable.txt"), b"data").must();
         let scanner = Scanner::new(
-            SyncDirPath::new(temp_dir.path()).unwrap(),
+            SyncDirPath::new(temp_dir.path()).must(),
             IgnoreMatcher::empty(),
         );
 
@@ -1528,9 +1522,9 @@ mod tests {
 
     #[test]
     fn test_detect_changes_mixed_changes() {
-        let temp_dir = TempDir::new().unwrap();
+        let temp_dir = TempDir::new().must();
         let scanner = Scanner::new(
-            SyncDirPath::new(temp_dir.path()).unwrap(),
+            SyncDirPath::new(temp_dir.path()).must(),
             IgnoreMatcher::empty(),
         );
 
@@ -1567,9 +1561,9 @@ mod tests {
     /// Otherwise an unreadable ancestor would tombstone tracked remote files.
     #[test]
     fn test_detect_changes_incomplete_scan_never_infers_deletion() {
-        let temp_dir = TempDir::new().unwrap();
+        let temp_dir = TempDir::new().must();
         let scanner = Scanner::new(
-            SyncDirPath::new(temp_dir.path()).unwrap(),
+            SyncDirPath::new(temp_dir.path()).must(),
             IgnoreMatcher::empty(),
         );
 
@@ -1598,16 +1592,16 @@ mod tests {
             // Root bypasses permission checks; chmod-based tests are void.
             return;
         }
-        let temp_dir = TempDir::new().unwrap();
+        let temp_dir = TempDir::new().must();
         let secret_dir = temp_dir.path().join("secret");
-        std::fs::create_dir_all(&secret_dir).unwrap();
-        std::fs::write(secret_dir.join("data.txt"), b"data").unwrap();
-        let mut perms = std::fs::metadata(&secret_dir).unwrap().permissions();
+        std::fs::create_dir_all(&secret_dir).must();
+        std::fs::write(secret_dir.join("data.txt"), b"data").must();
+        let mut perms = std::fs::metadata(&secret_dir).must().permissions();
         perms.set_mode(0o000);
-        std::fs::set_permissions(&secret_dir, perms).unwrap();
+        std::fs::set_permissions(&secret_dir, perms).must();
 
         let scanner = Scanner::new(
-            SyncDirPath::new(temp_dir.path()).unwrap(),
+            SyncDirPath::new(temp_dir.path()).must(),
             IgnoreMatcher::empty(),
         );
         let stored = vec![FileState::new(
@@ -1634,11 +1628,11 @@ mod tests {
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
+                .must()
                 .as_nanos()
         ));
-        let scanner = Scanner::new(SyncDirPath::new(&missing).unwrap(), IgnoreMatcher::empty());
-        let outcome = scanner.full_scan().await.unwrap();
+        let scanner = Scanner::new(SyncDirPath::new(&missing).must(), IgnoreMatcher::empty());
+        let outcome = scanner.full_scan().await.must();
         assert!(
             !outcome.complete,
             "a missing sync root must produce an incomplete scan"
@@ -1655,20 +1649,20 @@ mod tests {
             // Root bypasses permission checks; chmod-based tests are void.
             return;
         }
-        let temp_dir = TempDir::new().unwrap();
-        std::fs::write(temp_dir.path().join("visible.txt"), b"keep").unwrap();
+        let temp_dir = TempDir::new().must();
+        std::fs::write(temp_dir.path().join("visible.txt"), b"keep").must();
         let locked_dir = temp_dir.path().join("locked");
-        std::fs::create_dir_all(&locked_dir).unwrap();
-        std::fs::write(locked_dir.join("hidden.txt"), b"secret").unwrap();
-        let mut perms = std::fs::metadata(&locked_dir).unwrap().permissions();
+        std::fs::create_dir_all(&locked_dir).must();
+        std::fs::write(locked_dir.join("hidden.txt"), b"secret").must();
+        let mut perms = std::fs::metadata(&locked_dir).must().permissions();
         perms.set_mode(0o000);
-        std::fs::set_permissions(&locked_dir, perms).unwrap();
+        std::fs::set_permissions(&locked_dir, perms).must();
 
         let scanner = Scanner::new(
-            SyncDirPath::new(temp_dir.path()).unwrap(),
+            SyncDirPath::new(temp_dir.path()).must(),
             IgnoreMatcher::empty(),
         );
-        let outcome = scanner.full_scan().await.unwrap();
+        let outcome = scanner.full_scan().await.must();
         assert!(
             !outcome.complete,
             "unreadable subtree must mark the scan incomplete"

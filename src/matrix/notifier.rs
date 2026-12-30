@@ -262,6 +262,7 @@ mod tests {
     use super::*;
     use crate::notify::HttpResponse;
     use crate::notify::tests::{FakeSender, make_conflict};
+    use crate::test_support::Must;
 
     fn ok_response() -> HttpResponse {
         HttpResponse {
@@ -289,7 +290,7 @@ mod tests {
         notifier
             .notify_new_conflicts(&[&conflict], "/tmp/root")
             .await
-            .expect("fake sender accepts the notification");
+            .must_with("fake sender accepts the notification");
 
         let urls = sender.urls();
         assert_eq!(urls.len(), 1);
@@ -314,7 +315,7 @@ mod tests {
             notifier
                 .test()
                 .await
-                .expect("fake sender accepts the probe")
+                .must_with("fake sender accepts the probe")
         );
 
         let urls = sender.urls();

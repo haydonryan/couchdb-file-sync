@@ -14,6 +14,9 @@
 //! fails (no conflict is reported and the remote edit is clobbered).
 
 use anyhow::{Context, Result};
+
+use couchdb_file_sync::test_support::Must;
+
 use couchdb_file_sync::models::{IgnoreMatcher, SyncDirPath};
 use couchdb_file_sync::{CouchDb, LocalDb, SyncEngine, SyncReport};
 use std::env;
@@ -60,20 +63,16 @@ impl TestDir {
 
     /// The per-client local state DB lives under the (scanner-ignored)
     /// `.couchdb-file-sync/` subdirectory.
-    #[allow(
-        clippy::expect_used,
-        reason = "test helper must abort if creating the state dir fails"
-    )]
     fn db_path(&self) -> PathBuf {
         let dir = self.join(".couchdb-file-sync");
-        fs::create_dir_all(&dir).expect("create state dir");
+        fs::create_dir_all(&dir).must_with("create state dir");
         dir.join("state.db")
     }
 }
 
 impl Drop for TestDir {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
+        let _ignored = fs::remove_dir_all(&self.path);
     }
 }
 
@@ -107,10 +106,10 @@ async fn cleanup_remote(url: &str, db: &str, user: Option<&str>, pass: Option<&s
     let docs = couch.get_all_files().await.unwrap_or_default();
     let chunks: Vec<String> = docs.iter().flat_map(|d| d.children.clone()).collect();
     if !chunks.is_empty() {
-        let _ = couch.delete_chunks(&chunks).await;
+        let _ignored = couch.delete_chunks(&chunks).await;
     }
     for doc in docs {
-        let _ = couch.delete_file(&doc.id).await;
+        let _ignored = couch.delete_file(&doc.id).await;
     }
 }
 

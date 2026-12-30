@@ -7,23 +7,25 @@
 
 use std::process::Command;
 
+use couchdb_file_sync::test_support::Must;
+
 const fn binary() -> &'static str {
     env!("CARGO_BIN_EXE_couchdb-file-sync")
 }
 
 #[test]
 fn short_lived_process_flushes_log_and_expands_tilde_path() {
-    let home = tempfile::tempdir().expect("temp home");
-    let dir = tempfile::tempdir().expect("temp dir");
+    let home = tempfile::tempdir().must_with("temp home");
+    let dir = tempfile::tempdir().must_with("temp dir");
     let sync_root = dir.path().join("root");
-    std::fs::create_dir_all(&sync_root).expect("create sync root");
+    std::fs::create_dir_all(&sync_root).must_with("create sync root");
 
     let config_path = dir.path().join("config.yaml");
     std::fs::write(
         &config_path,
         "couchdb:\n  url: \"http://127.0.0.1:1\"\n  database: test_db\n  remote_path: \"\"\n  timeout_seconds: 1\n  retry_attempts: 1\nlogging:\n  file: \"~/My Logs/sync.log\"\n  format: compact\n",
     )
-    .expect("write config");
+    .must_with("write config");
 
     // The sync cannot reach CouchDB, but "Running sync in" is logged before
     // any connection attempt. The process exits (successfully or not) and the
@@ -32,12 +34,12 @@ fn short_lived_process_flushes_log_and_expands_tilde_path() {
         .env("HOME", home.path())
         .args([
             "-c",
-            config_path.to_str().expect("config path"),
+            config_path.to_str().must_with("config path"),
             "sync",
-            sync_root.to_str().expect("sync root"),
+            sync_root.to_str().must_with("sync root"),
         ])
         .status()
-        .expect("spawn couchdb-file-sync binary");
+        .must_with("spawn couchdb-file-sync binary");
 
     // A closed port refuses immediately; the run must terminate on its own.
     let _ = status;
@@ -57,28 +59,28 @@ fn short_lived_process_flushes_log_and_expands_tilde_path() {
 
 #[test]
 fn json_format_writes_parseable_log_lines() {
-    let home = tempfile::tempdir().expect("temp home");
-    let dir = tempfile::tempdir().expect("temp dir");
+    let home = tempfile::tempdir().must_with("temp home");
+    let dir = tempfile::tempdir().must_with("temp dir");
     let sync_root = dir.path().join("root");
-    std::fs::create_dir_all(&sync_root).expect("create sync root");
+    std::fs::create_dir_all(&sync_root).must_with("create sync root");
 
     let config_path = dir.path().join("config.yaml");
     std::fs::write(
         &config_path,
         "couchdb:\n  url: \"http://127.0.0.1:1\"\n  database: test_db\n  remote_path: \"\"\n  timeout_seconds: 1\n  retry_attempts: 1\nlogging:\n  file: \"sync.log\"\n  format: json\n",
     )
-    .expect("write config");
+    .must_with("write config");
 
     let status = Command::new(binary())
         .env("HOME", home.path())
         .args([
             "-c",
-            config_path.to_str().expect("config path"),
+            config_path.to_str().must_with("config path"),
             "sync",
-            sync_root.to_str().expect("sync root"),
+            sync_root.to_str().must_with("sync root"),
         ])
         .status()
-        .expect("spawn couchdb-file-sync binary");
+        .must_with("spawn couchdb-file-sync binary");
     let _ = status;
 
     // Relative `file` path resolves against the working directory of the test
@@ -104,5 +106,5 @@ fn json_format_writes_parseable_log_lines() {
         parsed > 0,
         "json log must contain at least one record, got: {log:?}"
     );
-    std::fs::remove_file(log_path).ok();
+    drop(std::fs::remove_file(log_path));
 }

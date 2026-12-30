@@ -100,6 +100,7 @@ pub struct ConflictStats {
 mod tests {
     use super::*;
     use crate::models::file::CouchRev;
+    use crate::test_support::{Must, MustErr};
     use chrono::Utc;
 
     #[test]
@@ -110,7 +111,7 @@ mod tests {
             hash: "hash2".into(),
             size: 200,
             modified_at: Utc::now(),
-            couch_rev: CouchRev::new("1-abc").unwrap(),
+            couch_rev: CouchRev::new("1-abc").must(),
             deleted: false,
         };
         let conflict = Conflict::new(
@@ -133,7 +134,7 @@ mod tests {
             hash: "hash2".into(),
             size: 200,
             modified_at: Utc::now(),
-            couch_rev: CouchRev::new("1-abc").unwrap(),
+            couch_rev: CouchRev::new("1-abc").must(),
             deleted: false,
         };
         let mut conflict = Conflict::new("/path/to/file.txt".into(), local_state, remote_state);
@@ -150,7 +151,7 @@ mod tests {
             hash: "hash2".into(),
             size: 200,
             modified_at: Utc::now(),
-            couch_rev: CouchRev::new("1-abc").unwrap(),
+            couch_rev: CouchRev::new("1-abc").must(),
             deleted: false,
         };
         let conflict = Conflict::new("/path/to/file.txt".into(), local_state, remote_state);
@@ -164,7 +165,7 @@ mod tests {
     fn test_resolution_strategy_from_str_invalid() {
         let result = "unknown".parse::<ResolutionStrategy>();
         assert!(result.is_err());
-        assert!(result.unwrap_err().contains("Unknown resolution strategy"));
+        assert!(result.must_err().contains("Unknown resolution strategy"));
     }
 
     #[test]
@@ -185,7 +186,7 @@ mod tests {
         ];
         for variant in &variants {
             let display = format!("{variant}");
-            let parsed: ResolutionStrategy = display.parse().unwrap();
+            let parsed: ResolutionStrategy = display.parse().must();
             assert_eq!(*variant, parsed, "round-trip failed for {variant:?}");
         }
     }

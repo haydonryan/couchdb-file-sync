@@ -118,8 +118,10 @@ fn interpolate_env(input: &str) -> Result<String> {
                 "Empty environment reference '${{}}' in configuration"
             ));
         }
-        let value = std::env::var(name).map_err(|_| {
-            anyhow::anyhow!("Environment variable '{name}' referenced in configuration is not set")
+        let value = std::env::var(name).map_err(|err| {
+            anyhow::anyhow!(
+                "Environment variable '{name}' referenced in configuration is not set: {err}"
+            )
         })?;
         out.push_str(&value);
         rest = &after[end + 1..];
@@ -536,6 +538,7 @@ const fn default_orphan_chunk_grace_secs() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{Must, MustErr, remove_env, set_env};
     use std::path::Path;
     use tempfile::TempDir;
 
@@ -549,14 +552,14 @@ mod tests {
             Some(Path::new("/home/tester")),
             Some(Path::new("/tmp/xdg-config")),
         )
-        .unwrap();
+        .must();
 
         assert_eq!(dir, PathBuf::from("/tmp/xdg-config/couchdb-file-sync"));
     }
 
     #[test]
     fn default_user_config_dir_falls_back_to_home_config() {
-        let dir = resolve_user_config_dir(Some(Path::new("/home/tester")), None).unwrap();
+        let dir = resolve_user_config_dir(Some(Path::new("/home/tester")), None).must();
 
         assert_eq!(dir, PathBuf::from("/home/tester/.config/couchdb-file-sync"));
     }
@@ -637,8 +640,8 @@ mod tests {
             RotationConfig::DailyDelete,
         ];
         for variant in &variants {
-            let yaml = serde_norway::to_string(variant).unwrap();
-            let deserialized: RotationConfig = serde_norway::from_str(&yaml).unwrap();
+            let yaml = serde_norway::to_string(variant).must();
+            let deserialized: RotationConfig = serde_norway::from_str(&yaml).must();
             assert_eq!(*variant, deserialized);
         }
     }
@@ -646,21 +649,21 @@ mod tests {
     #[test]
     fn test_log_level_serde_lowercase() {
         let yaml = "debug\n";
-        let level: LogLevel = serde_norway::from_str(yaml).unwrap();
+        let level: LogLevel = serde_norway::from_str(yaml).must();
         assert_eq!(level, LogLevel::Debug);
     }
 
     #[test]
     fn test_conflict_strategy_serde_kebab() {
         let yaml = "keep-local\n";
-        let strategy: ConflictStrategy = serde_norway::from_str(yaml).unwrap();
+        let strategy: ConflictStrategy = serde_norway::from_str(yaml).must();
         assert_eq!(strategy, ConflictStrategy::KeepLocal);
     }
 
     #[test]
     fn test_matrix_message_type_serde() {
         let yaml = "m.text\n";
-        let msg_type: MatrixMessageType = serde_norway::from_str(yaml).unwrap();
+        let msg_type: MatrixMessageType = serde_norway::from_str(yaml).must();
         assert_eq!(msg_type, MatrixMessageType::Text);
     }
 
@@ -672,8 +675,8 @@ mod tests {
             bot_token: "123:abc".into(),
             chat_id: "-456".into(),
         };
-        let yaml = serde_norway::to_string(&creds).unwrap();
-        let deserialized: TelegramCredentials = serde_norway::from_str(&yaml).unwrap();
+        let yaml = serde_norway::to_string(&creds).must();
+        let deserialized: TelegramCredentials = serde_norway::from_str(&yaml).must();
         assert_eq!(deserialized.bot_token, "123:abc");
         assert_eq!(deserialized.chat_id, "-456");
     }
@@ -685,8 +688,8 @@ mod tests {
             access_token: "test-token".into(),
             room_id: "!room:example.com".into(),
         };
-        let yaml = serde_norway::to_string(&creds).unwrap();
-        let deserialized: MatrixCredentials = serde_norway::from_str(&yaml).unwrap();
+        let yaml = serde_norway::to_string(&creds).must();
+        let deserialized: MatrixCredentials = serde_norway::from_str(&yaml).must();
         assert_eq!(deserialized.homeserver_url, "https://matrix.example.com");
         assert_eq!(deserialized.access_token, "test-token");
         assert_eq!(deserialized.room_id, "!room:example.com");
@@ -698,8 +701,8 @@ mod tests {
             username: "admin".into(),
             password: "secret".into(),
         };
-        let yaml = serde_norway::to_string(&auth).unwrap();
-        let deserialized: CouchDbAuth = serde_norway::from_str(&yaml).unwrap();
+        let yaml = serde_norway::to_string(&auth).must();
+        let deserialized: CouchDbAuth = serde_norway::from_str(&yaml).must();
         assert_eq!(deserialized.username, "admin");
         assert_eq!(deserialized.password, "secret");
     }
@@ -814,7 +817,7 @@ mod tests {
             auto_resolve: true,
             conflict_dir: None,
         };
-        let err = config.validate_supported().unwrap_err();
+        let err = config.validate_supported().must_err();
         assert!(
             err.to_string().contains("auto_resolve is not supported"),
             "error should name the unsupported setting: {err}"
@@ -859,7 +862,7 @@ mod tests {
         let yaml = r"
 local: /home/user/docs
 ";
-        let sync_path: SyncPath = serde_norway::from_str(yaml).unwrap();
+        let sync_path: SyncPath = serde_norway::from_str(yaml).must();
         assert_eq!(sync_path.local, PathBuf::from("/home/user/docs"));
         assert_eq!(
             sync_path.remote, "",
@@ -873,8 +876,8 @@ local: /home/user/docs
             local: PathBuf::from("/data/photos"),
             remote: "photos/".to_string(),
         };
-        let yaml = serde_norway::to_string(&original).unwrap();
-        let deserialized: SyncPath = serde_norway::from_str(&yaml).unwrap();
+        let yaml = serde_norway::to_string(&original).must();
+        let deserialized: SyncPath = serde_norway::from_str(&yaml).must();
         assert_eq!(original.local, deserialized.local);
         assert_eq!(original.remote, deserialized.remote);
     }
@@ -913,10 +916,6 @@ local: /home/user/docs
     }
 
     #[test]
-    #[allow(
-        unsafe_code,
-        reason = "test mutates process env vars under ENV_LOCK; std::env::set_var is unsafe in edition 2024"
-    )]
     fn test_app_config_env_overrides() {
         // Serialize environment mutation against all other environment access.
         let _guard = ENV_LOCK.lock();
@@ -928,42 +927,30 @@ local: /home/user/docs
 
         // Clear interfering env vars
         // SAFETY: environment mutation is serialized by ENV_LOCK, so no test reads or writes the environment concurrently.
-        unsafe {
-            std::env::remove_var("COUCHDB_FILE_SYNC__COUCHDB__URL");
-        }
+        remove_env("COUCHDB_FILE_SYNC__COUCHDB__URL");
         // SAFETY: serialized by ENV_LOCK; no concurrent environment access.
-        unsafe {
-            std::env::remove_var("COUCHDB_FILE_SYNC__SYNC__POLL_INTERVAL");
-        }
+        remove_env("COUCHDB_FILE_SYNC__SYNC__POLL_INTERVAL");
         // SAFETY: serialized by ENV_LOCK; no concurrent environment access.
-        unsafe {
-            std::env::remove_var("COUCHDB_FILE_SYNC__LOGGING__LEVEL");
-        }
+        remove_env("COUCHDB_FILE_SYNC__LOGGING__LEVEL");
 
         // --- Test 1: Env vars override defaults ---
         // SAFETY: serialized by ENV_LOCK; no concurrent environment access.
-        unsafe {
-            std::env::set_var(
-                "COUCHDB_FILE_SYNC__COUCHDB__URL",
-                "https://couch.example.com:6984",
-            );
-        }
+        set_env(
+            "COUCHDB_FILE_SYNC__COUCHDB__URL",
+            "https://couch.example.com:6984",
+        );
         // SAFETY: serialized by ENV_LOCK; no concurrent environment access.
-        unsafe {
-            std::env::set_var("COUCHDB_FILE_SYNC__SYNC__POLL_INTERVAL", "120");
-        }
+        set_env("COUCHDB_FILE_SYNC__SYNC__POLL_INTERVAL", "120");
         // SAFETY: serialized by ENV_LOCK; no concurrent environment access.
-        unsafe {
-            std::env::set_var("COUCHDB_FILE_SYNC__LOGGING__LEVEL", "debug");
-        }
+        set_env("COUCHDB_FILE_SYNC__LOGGING__LEVEL", "debug");
 
-        let config = AppConfig::load(None).unwrap();
+        let config = AppConfig::load(None).must();
         assert_eq!(config.couchdb.url, "https://couch.example.com:6984");
         assert_eq!(config.sync.poll_interval, 120);
         assert_eq!(config.logging.level, LogLevel::Debug);
 
         // --- Test 2: Env var overrides config file ---
-        let temp_dir = TempDir::new().unwrap();
+        let temp_dir = TempDir::new().must();
         let config_path = temp_dir.path().join("test-config.yaml");
         std::fs::write(
             &config_path,
@@ -977,15 +964,13 @@ logging:
   level: "warn"
 "#,
         )
-        .unwrap();
+        .must();
 
         // Env var overrides file value
         // SAFETY: serialized by ENV_LOCK; no concurrent environment access.
-        unsafe {
-            std::env::set_var("COUCHDB_FILE_SYNC__SYNC__POLL_INTERVAL", "200");
-        }
+        set_env("COUCHDB_FILE_SYNC__SYNC__POLL_INTERVAL", "200");
 
-        let config = AppConfig::load(Some(config_path)).unwrap();
+        let config = AppConfig::load(Some(config_path)).must();
 
         // File value should be present for non-overridden keys
         assert_eq!(config.couchdb.url, "https://couch.example.com:6984");
@@ -998,36 +983,24 @@ logging:
         // --- Restore original env vars ---
         if let Some(v) = old_url {
             // SAFETY: serialized by ENV_LOCK; no concurrent environment access.
-            unsafe {
-                std::env::set_var("COUCHDB_FILE_SYNC__COUCHDB__URL", v);
-            }
+            set_env("COUCHDB_FILE_SYNC__COUCHDB__URL", v);
         } else {
             // SAFETY: serialized by ENV_LOCK; no concurrent environment access.
-            unsafe {
-                std::env::remove_var("COUCHDB_FILE_SYNC__COUCHDB__URL");
-            }
+            remove_env("COUCHDB_FILE_SYNC__COUCHDB__URL");
         }
         if let Some(v) = old_interval {
             // SAFETY: serialized by ENV_LOCK; no concurrent environment access.
-            unsafe {
-                std::env::set_var("COUCHDB_FILE_SYNC__SYNC__POLL_INTERVAL", v);
-            }
+            set_env("COUCHDB_FILE_SYNC__SYNC__POLL_INTERVAL", v);
         } else {
             // SAFETY: serialized by ENV_LOCK; no concurrent environment access.
-            unsafe {
-                std::env::remove_var("COUCHDB_FILE_SYNC__SYNC__POLL_INTERVAL");
-            }
+            remove_env("COUCHDB_FILE_SYNC__SYNC__POLL_INTERVAL");
         }
         if let Some(v) = old_log {
             // SAFETY: serialized by ENV_LOCK; no concurrent environment access.
-            unsafe {
-                std::env::set_var("COUCHDB_FILE_SYNC__LOGGING__LEVEL", v);
-            }
+            set_env("COUCHDB_FILE_SYNC__LOGGING__LEVEL", v);
         } else {
             // SAFETY: serialized by ENV_LOCK; no concurrent environment access.
-            unsafe {
-                std::env::remove_var("COUCHDB_FILE_SYNC__LOGGING__LEVEL");
-            }
+            remove_env("COUCHDB_FILE_SYNC__LOGGING__LEVEL");
         }
     }
 
@@ -1042,10 +1015,10 @@ auth:
   password: secret
 database: my_db
 "#;
-        let config: CouchDbConfig = serde_norway::from_str(yaml).unwrap();
+        let config: CouchDbConfig = serde_norway::from_str(yaml).must();
         assert_eq!(config.url, "https://couch.example.com:6984");
         assert!(config.auth.is_some());
-        let auth = config.auth.unwrap();
+        let auth = config.auth.must();
         assert_eq!(auth.username, "admin");
         assert_eq!(auth.password, "secret");
         assert_eq!(config.database, "my_db");
@@ -1057,7 +1030,7 @@ database: my_db
 url: "https://couch.example.com:6984"
 database: my_db
 "#;
-        let config: CouchDbConfig = serde_norway::from_str(yaml).unwrap();
+        let config: CouchDbConfig = serde_norway::from_str(yaml).must();
         assert_eq!(config.url, "https://couch.example.com:6984");
         assert!(config.auth.is_none());
         assert_eq!(config.database, "my_db");
@@ -1072,9 +1045,9 @@ credentials:
   bot_token: "123:abc"
   chat_id: "-456"
 "#;
-        let config: TelegramConfig = serde_norway::from_str(yaml).unwrap();
+        let config: TelegramConfig = serde_norway::from_str(yaml).must();
         assert!(config.credentials.is_some());
-        let creds = config.credentials.unwrap();
+        let creds = config.credentials.must();
         assert_eq!(creds.bot_token, "123:abc");
         assert_eq!(creds.chat_id, "-456");
     }
@@ -1096,9 +1069,9 @@ credentials:
   room_id: "!room:example.com"
 message_type: "m.text"
 "#;
-        let config: MatrixConfig = serde_norway::from_str(yaml).unwrap();
+        let config: MatrixConfig = serde_norway::from_str(yaml).must();
         assert!(config.credentials.is_some());
-        let creds = config.credentials.unwrap();
+        let creds = config.credentials.must();
         assert_eq!(creds.homeserver_url, "https://matrix.example.com");
         assert_eq!(creds.access_token, "test-token");
         assert_eq!(creds.room_id, "!room:example.com");
@@ -1113,27 +1086,21 @@ credentials:
   access_token: "test-token"
   room_id: "!room:example.com"
 "#;
-        let config: MatrixConfig = serde_norway::from_str(yaml).unwrap();
+        let config: MatrixConfig = serde_norway::from_str(yaml).must();
         assert_eq!(config.message_type, MatrixMessageType::Notice);
     }
 
     // ---- Environment reference interpolation ----
 
     #[test]
-    #[allow(
-        unsafe_code,
-        reason = "test mutates process env vars under ENV_LOCK; std::env::set_var is unsafe in edition 2024"
-    )]
     fn test_load_interpolates_env_references() {
         // Serialize environment mutation against all other environment access.
         let _guard = ENV_LOCK.lock();
         let old = std::env::var_os("CFS_TEST_PASSWORD");
         // SAFETY: environment mutation is serialized by ENV_LOCK, so no test reads or writes the environment concurrently.
-        unsafe {
-            std::env::set_var("CFS_TEST_PASSWORD", "s3cret-value");
-        }
+        set_env("CFS_TEST_PASSWORD", "s3cret-value");
 
-        let temp_dir = TempDir::new().unwrap();
+        let temp_dir = TempDir::new().must();
         let config_path = temp_dir.path().join("test-config.yaml");
         std::fs::write(
             &config_path,
@@ -1146,10 +1113,10 @@ couchdb:
   database: "couchdb_file_sync_files"
 "#,
         )
-        .unwrap();
+        .must();
 
-        let config = AppConfig::load(Some(config_path)).unwrap();
-        let auth = config.couchdb.auth.expect("auth present");
+        let config = AppConfig::load(Some(config_path)).must();
+        let auth = config.couchdb.auth.must_with("auth present");
         assert_eq!(auth.username, "admin");
         assert_eq!(
             auth.password, "s3cret-value",
@@ -1158,27 +1125,21 @@ couchdb:
 
         match old {
             // SAFETY: serialized by ENV_LOCK; no concurrent environment access.
-            Some(v) => unsafe { std::env::set_var("CFS_TEST_PASSWORD", v) },
+            Some(v) => set_env("CFS_TEST_PASSWORD", v),
             // SAFETY: serialized by ENV_LOCK; no concurrent environment access.
-            None => unsafe { std::env::remove_var("CFS_TEST_PASSWORD") },
+            None => remove_env("CFS_TEST_PASSWORD"),
         }
     }
 
     #[test]
-    #[allow(
-        unsafe_code,
-        reason = "test mutates process env vars under ENV_LOCK; std::env::set_var is unsafe in edition 2024"
-    )]
     fn test_load_fails_explicitly_on_missing_env_reference() {
         // Serialize environment mutation against all other environment access.
         let _guard = ENV_LOCK.lock();
         // Ensure the referenced variable is unset so the failure is deterministic.
         // SAFETY: environment mutation is serialized by ENV_LOCK, so no test reads or writes the environment concurrently.
-        unsafe {
-            std::env::remove_var("CFS_TEST_MISSING");
-        }
+        remove_env("CFS_TEST_MISSING");
 
-        let temp_dir = TempDir::new().unwrap();
+        let temp_dir = TempDir::new().must();
         let config_path = temp_dir.path().join("test-config.yaml");
         std::fs::write(
             &config_path,
@@ -1189,9 +1150,10 @@ couchdb:
     password: "${CFS_TEST_MISSING}"
 "#,
         )
-        .unwrap();
+        .must();
 
-        let err = AppConfig::load(Some(config_path)).expect_err("missing env reference must fail");
+        let err =
+            AppConfig::load(Some(config_path)).must_err_with("missing env reference must fail");
         let msg = format!("{err:#}");
         assert!(
             msg.contains("CFS_TEST_MISSING"),
@@ -1200,25 +1162,17 @@ couchdb:
     }
 
     #[test]
-    #[allow(
-        unsafe_code,
-        reason = "test mutates process env vars under ENV_LOCK; std::env::set_var is unsafe in edition 2024"
-    )]
     fn test_load_diagnostics_never_leak_secret_values() {
         // Serialize environment mutation against all other environment access.
         let _guard = ENV_LOCK.lock();
         // A present secret in the environment must never surface in an error
         // diagnostic produced while resolving a *different* reference.
         // SAFETY: environment mutation is serialized by ENV_LOCK, so no test reads or writes the environment concurrently.
-        unsafe {
-            std::env::set_var("CFS_TEST_SECRET", "super-secret-token");
-        }
+        set_env("CFS_TEST_SECRET", "super-secret-token");
         // SAFETY: serialized by ENV_LOCK; no concurrent environment access.
-        unsafe {
-            std::env::remove_var("CFS_TEST_MISSING_OTHER");
-        }
+        remove_env("CFS_TEST_MISSING_OTHER");
 
-        let temp_dir = TempDir::new().unwrap();
+        let temp_dir = TempDir::new().must();
         let config_path = temp_dir.path().join("test-config.yaml");
         std::fs::write(
             &config_path,
@@ -1229,9 +1183,9 @@ couchdb:
     password: "${CFS_TEST_MISSING_OTHER}"
 "#,
         )
-        .unwrap();
+        .must();
 
-        let err = AppConfig::load(Some(config_path)).expect_err("missing reference must fail");
+        let err = AppConfig::load(Some(config_path)).must_err_with("missing reference must fail");
         let msg = format!("{err:#}");
         assert!(
             msg.contains("CFS_TEST_MISSING_OTHER"),
@@ -1243,8 +1197,6 @@ couchdb:
         );
 
         // SAFETY: serialized by ENV_LOCK; no concurrent environment access.
-        unsafe {
-            std::env::remove_var("CFS_TEST_SECRET");
-        }
+        remove_env("CFS_TEST_SECRET");
     }
 }

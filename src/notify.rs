@@ -35,10 +35,6 @@ pub struct HttpResponse {
 /// calls and script success, failure or slowness so delivery behaviour can be
 /// verified without network access. The boxed-future shape keeps the trait
 /// object-safe so a notifier can hold an `Arc<dyn HttpSender>`.
-#[allow(
-    clippy::manual_async_fn,
-    reason = "dyn-compatible trait requires boxing the future"
-)]
 pub trait HttpSender: Send + Sync {
     /// POST a JSON body to `url`, applying `headers`.
     fn post_json<'a>(
@@ -163,10 +159,6 @@ impl HttpSender for ReqwestSender {
 /// Implemented by [`crate::telegram::TelegramNotifier`] and
 /// [`crate::matrix::MatrixNotifier`] so the delivery-tracking orchestration in
 /// `cli::commands` is channel-agnostic and testable with fakes.
-#[allow(
-    clippy::manual_async_fn,
-    reason = "dyn-compatible trait requires boxing the future"
-)]
 pub trait ConflictNotifier: Send + Sync {
     /// Notify about a batch of new conflicts, returning an error (or timing
     /// out) when delivery fails so the caller can keep it retryable.
@@ -194,6 +186,7 @@ pub fn conflict_generation(conflict: &Conflict) -> String {
 pub(crate) mod tests {
     use super::*;
     use crate::models::file::{CouchRev, FileState, RemoteState};
+    use crate::test_support::Must;
 
     /// Build a [`Conflict`] for delivery tests.
     #[must_use]
@@ -203,7 +196,7 @@ pub(crate) mod tests {
             hash: "rhash".into(),
             size: 10,
             modified_at: chrono::Utc::now(),
-            couch_rev: CouchRev::new(rev).expect("test conflict revision must be non-empty"),
+            couch_rev: CouchRev::new(rev).must_with("test conflict revision must be non-empty"),
             deleted: false,
         };
         Conflict::new(path.into(), local_state, remote_state)

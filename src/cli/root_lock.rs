@@ -60,9 +60,9 @@ impl RootLock {
             match FileExt::try_lock(&file) {
                 Ok(()) => {
                     // Best-effort owner marker for diagnostics; never fatal.
-                    let _ = file.set_len(0);
-                    let _ = writeln!(file, "{}", owner.display());
-                    let _ = file.sync_data();
+                    let _ignored = file.set_len(0);
+                    let _ignored = writeln!(file, "{}", owner.display());
+                    let _ignored = file.sync_data();
                     return Ok(Self { file });
                 }
                 Err(TryLockError::WouldBlock) => {
@@ -88,12 +88,13 @@ impl Drop for RootLock {
     fn drop(&mut self) {
         // The OS also releases the lock when the process dies; this early
         // unlock only shortens the window on the normal (clean) exit path.
-        let _ = FileExt::unlock(&self.file);
+        let _ignored = FileExt::unlock(&self.file);
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use crate::test_support::{Must, MustErr};
     use std::time::Duration;
 
     use tempfile::tempdir;
@@ -102,12 +103,12 @@ mod tests {
 
     #[test]
     fn lock_is_exclusive_and_released_on_drop() {
-        let dir = tempdir().unwrap();
+        let dir = tempdir().must();
         let lock_path = dir.path().join("sync.lock");
         let owner = dir.path().join("root");
 
-        let first = RootLock::acquire(&lock_path, &owner, Duration::from_millis(200)).unwrap();
-        let err = RootLock::acquire(&lock_path, &owner, Duration::from_millis(200)).unwrap_err();
+        let first = RootLock::acquire(&lock_path, &owner, Duration::from_millis(200)).must();
+        let err = RootLock::acquire(&lock_path, &owner, Duration::from_millis(200)).must_err();
         assert!(
             err.to_string().contains("holds the root lock"),
             "second acquisition while held must fail with a clear message: {err}"
@@ -115,6 +116,6 @@ mod tests {
 
         drop(first);
         // Once released, the same lock file is immediately acquirable.
-        let _second = RootLock::acquire(&lock_path, &owner, Duration::from_millis(200)).unwrap();
+        let _second = RootLock::acquire(&lock_path, &owner, Duration::from_millis(200)).must();
     }
 }

@@ -181,6 +181,7 @@ impl std::fmt::Display for SyncDirPath {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{Must, MustErr};
 
     // Regression test for story #2842: an unresolvable sync path must
     // produce a typed Err instead of panicking. canonicalize() fails for a
@@ -190,7 +191,7 @@ mod tests {
     #[test]
     fn sync_dir_path_new_rejects_unresolvable_path() {
         let err = SyncDirPath::new(Path::new(""))
-            .expect_err("SyncDirPath::new should reject an unresolvable path");
+            .must_err_with("SyncDirPath::new should reject an unresolvable path");
         // The error is contextual, not a panic.
         assert!(
             !err.to_string().is_empty(),
@@ -201,30 +202,30 @@ mod tests {
     #[test]
     fn sync_dir_path_new_accepts_valid_directory() {
         let dir = std::env::temp_dir().join(format!("sync-dir-path-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&dir).must();
 
-        let sync_dir = SyncDirPath::new(&dir).expect("valid directory should resolve");
-        assert_eq!(sync_dir.as_path(), dir.canonicalize().unwrap());
+        let sync_dir = SyncDirPath::new(&dir).must_with("valid directory should resolve");
+        assert_eq!(sync_dir.as_path(), dir.canonicalize().must());
 
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ignored = std::fs::remove_dir_all(&dir);
     }
 
     // ─── join_contained containment boundary (story #6334) ────────────────
 
     fn make_root() -> (tempfile::TempDir, SyncDirPath) {
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
         (dir, root)
     }
 
     #[test]
     fn join_contained_accepts_legitimate_nested_path() {
         let (dir, root) = make_root();
-        std::fs::create_dir_all(dir.path().join("a/b")).unwrap();
+        std::fs::create_dir_all(dir.path().join("a/b")).must();
 
         let joined = root
             .join_contained("a/b/file.txt")
-            .expect("legitimate nested path should be accepted");
+            .must_with("legitimate nested path should be accepted");
         // Compare against the canonicalized root (SyncDirPath canonicalizes on
         // construction). On macOS the temp dir lives under /var which is a
         // symlink to /private/var, so the raw dir.path() differs from the
@@ -236,11 +237,11 @@ mod tests {
     #[test]
     fn join_contained_rejects_parent_traversal_and_preserves_sentinel() {
         let (dir, root) = make_root();
-        std::fs::create_dir_all(dir.path().join("sub")).unwrap();
+        std::fs::create_dir_all(dir.path().join("sub")).must();
 
         // Outside sentinel file that must never be touched by an escaping path.
-        let sentinel = dir.path().parent().unwrap().join("sentinel-outside.txt");
-        std::fs::write(&sentinel, "original").unwrap();
+        let sentinel = dir.path().parent().must().join("sentinel-outside.txt");
+        std::fs::write(&sentinel, "original").must();
 
         for attack in [
             "../sentinel-outside.txt",
@@ -249,7 +250,7 @@ mod tests {
         ] {
             let err = root
                 .join_contained(attack)
-                .expect_err(&format!("parent traversal {attack:?} must be rejected"));
+                .must_err_with(&format!("parent traversal {attack:?} must be rejected"));
             assert!(
                 err.to_string().contains("parent traversal"),
                 "unexpected error for {attack:?}: {err}"
@@ -258,13 +259,13 @@ mod tests {
 
         // The sentinel is untouched: no write/delete could have escaped.
         assert_eq!(
-            std::fs::read_to_string(&sentinel).unwrap(),
+            std::fs::read_to_string(&sentinel).must(),
             "original",
             "outside sentinel must be preserved"
         );
 
         // A legitimate nested file is still reachable afterwards.
-        let joined = root.join_contained("sub/ok.txt").unwrap();
+        let joined = root.join_contained("sub/ok.txt").must();
         assert!(joined.starts_with(root.as_path()));
     }
 
@@ -274,7 +275,7 @@ mod tests {
         for attack in ["/etc/passwd", "//abs", "/"] {
             let err = root
                 .join_contained(attack)
-                .expect_err(&format!("absolute path {attack:?} must be rejected"));
+                .must_err_with(&format!("absolute path {attack:?} must be rejected"));
             assert!(
                 err.to_string().contains("absolute path"),
                 "unexpected error for {attack:?}: {err}"
@@ -291,7 +292,7 @@ mod tests {
         for attack in ["C:\\windows\\system32", "C:/windows"] {
             let err = root
                 .join_contained(attack)
-                .expect_err(&format!("drive path {attack:?} must be rejected"));
+                .must_err_with(&format!("drive path {attack:?} must be rejected"));
             assert!(
                 err.to_string().contains("absolute path"),
                 "unexpected error for {attack:?}: {err}"
@@ -304,18 +305,18 @@ mod tests {
         use std::os::unix::fs::symlink;
 
         let (dir, root) = make_root();
-        let outside = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().must();
         // A symlink inside the root whose target resolves outside it.
         let link = dir.path().join("escape-link");
-        symlink(outside.path(), &link).unwrap();
+        symlink(outside.path(), &link).must();
 
         let sentinel = outside.path().join("sentinel-outside.txt");
-        std::fs::write(&sentinel, "original").unwrap();
+        std::fs::write(&sentinel, "original").must();
 
         // Writing through the symlinked file would land outside the root.
         let err = root
             .join_contained("escape-link/sentinel-outside.txt")
-            .expect_err("symlink escape must be rejected");
+            .must_err_with("symlink escape must be rejected");
         assert!(
             err.to_string().contains("escapes sync root"),
             "unexpected error: {err}"
@@ -328,7 +329,7 @@ mod tests {
         );
 
         assert_eq!(
-            std::fs::read_to_string(&sentinel).unwrap(),
+            std::fs::read_to_string(&sentinel).must(),
             "original",
             "outside sentinel must be preserved"
         );
@@ -339,14 +340,14 @@ mod tests {
         use std::os::unix::fs::symlink;
 
         let (dir, root) = make_root();
-        let outside = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(dir.path().join("sub")).unwrap();
+        let outside = tempfile::tempdir().must();
+        std::fs::create_dir_all(dir.path().join("sub")).must();
         // An ancestor directory that is a symlink to an outside directory.
-        symlink(outside.path(), dir.path().join("sub/link")).unwrap();
+        symlink(outside.path(), dir.path().join("sub/link")).must();
 
         let err = root
             .join_contained("sub/link/deep/file.txt")
-            .expect_err("symlinked parent escape must be rejected");
+            .must_err_with("symlinked parent escape must be rejected");
         assert!(
             err.to_string().contains("escapes sync root"),
             "unexpected error: {err}"
@@ -360,7 +361,7 @@ mod tests {
         let (dir, root) = make_root();
         // A dangling symlink that would otherwise redirect a create outside.
         let link = dir.path().join("dangling");
-        symlink(dir.path().join("does-not-exist-outside"), &link).unwrap();
+        symlink(dir.path().join("does-not-exist-outside"), &link).must();
 
         assert!(
             root.join_contained("dangling/new.txt").is_err(),

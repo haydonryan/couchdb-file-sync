@@ -32,7 +32,7 @@ impl CouchRev {
     ///
     /// This literal is non-empty, so it is always a valid `CouchRev`.
     /// Construct it via [`CouchRev::default`] so call sites never need the
-    /// panic-prone `CouchRev::new(Self::DEFAULT_REV).unwrap()` pattern.
+    /// panic-prone `CouchRev::new(Self::DEFAULT_REV).must()` pattern.
     pub const DEFAULT_REV: &str = "1-";
 
     /// Create a new `CouchRev`. Returns None if the revision string is empty.
@@ -501,6 +501,7 @@ impl From<FileDoc> for RemoteState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{Must, MustErr};
     use chrono::Utc;
 
     #[test]
@@ -759,7 +760,7 @@ mod tests {
         assert_eq!(chunk.data, "ZmlsZSBjb250ZW50IGhlcmU=");
         assert_eq!(chunk.doc_type, DocType::Leaf);
         assert_eq!(
-            chunk.content_bytes(LegacyChunkData::Base64).unwrap(),
+            chunk.content_bytes(LegacyChunkData::Base64).must(),
             b"file content here"
         );
     }
@@ -771,11 +772,11 @@ mod tests {
         // The wire form is base64 and decodes back byte-identically regardless
         // of the legacy policy, because the explicit codec is authoritative.
         assert_eq!(
-            chunk.content_bytes(LegacyChunkData::PlainText).unwrap(),
+            chunk.content_bytes(LegacyChunkData::PlainText).must(),
             b"arbitrary \xFF\x00 bytes"
         );
         assert_eq!(
-            chunk.content_bytes(LegacyChunkData::Base64).unwrap(),
+            chunk.content_bytes(LegacyChunkData::Base64).must(),
             b"arbitrary \xFF\x00 bytes"
         );
     }
@@ -793,7 +794,7 @@ mod tests {
             codec: Some(ChunkCodec::Plain),
         };
         assert_eq!(
-            chunk.content_bytes(LegacyChunkData::Base64).unwrap(),
+            chunk.content_bytes(LegacyChunkData::Base64).must(),
             b"YWJj",
             "explicit Plain codec must win over the base64 legacy policy"
         );
@@ -812,12 +813,12 @@ mod tests {
             codec: None,
         };
         assert_eq!(
-            chunk.content_bytes(LegacyChunkData::Base64).unwrap(),
+            chunk.content_bytes(LegacyChunkData::Base64).must(),
             b"abc",
             "v0.5 migration mode decodes untagged data as base64"
         );
         assert_eq!(
-            chunk.content_bytes(LegacyChunkData::PlainText).unwrap(),
+            chunk.content_bytes(LegacyChunkData::PlainText).must(),
             b"YWJj",
             "plain-text import mode reads untagged data as raw text"
         );
@@ -835,7 +836,7 @@ mod tests {
         };
         let err = chunk
             .content_bytes(LegacyChunkData::Base64)
-            .expect_err("invalid base64 must error, not corrupt");
+            .must_err_with("invalid base64 must error, not corrupt");
         assert!(err.to_string().contains("invalid base64"), "{err}");
     }
 
@@ -845,7 +846,7 @@ mod tests {
         // fail per-record rather than being silently reinterpreted.
         let raw = r#"{"_id":"h:x","type":"leaf","data":"abc","codec":"encrypted"}"#;
         let err = serde_json::from_str::<ChunkDoc>(raw)
-            .expect_err("unknown codec must fail deserialization");
+            .must_err_with("unknown codec must fail deserialization");
         assert!(err.to_string().contains("unknown variant"), "{err}");
     }
 
@@ -855,7 +856,7 @@ mod tests {
         // than be treated as plain/leaf content.
         let raw = r#"{"_id":"h:x","type":"encrypted","data":"abc"}"#;
         let err = serde_json::from_str::<ChunkDoc>(raw)
-            .expect_err("unknown doc_type must fail deserialization");
+            .must_err_with("unknown doc_type must fail deserialization");
         assert!(err.to_string().contains("unknown variant"), "{err}");
     }
 
@@ -875,7 +876,7 @@ mod tests {
         for legacy in [LegacyChunkData::Base64, LegacyChunkData::PlainText] {
             let err = chunk
                 .content_bytes(legacy)
-                .expect_err("compressed chunk must be rejected");
+                .must_err_with("compressed chunk must be rejected");
             assert!(
                 err.to_string().contains("unsupported LiveSync compressed"),
                 "{err}"

@@ -1,10 +1,13 @@
 use anyhow::Result;
+
+use couchdb_file_sync::test_support::Must;
+
 use couchdb_file_sync::models::SyncDirPath;
 use couchdb_file_sync::{CouchDb, LocalDb, SyncEngine};
 use std::collections::HashSet;
 use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 struct TestDir {
@@ -28,7 +31,71 @@ impl TestDir {
 
 impl Drop for TestDir {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
+        let _ignored = fs::remove_dir_all(&self.path);
+    }
+}
+
+struct SyncTestEnv<'a> {
+    url: &'a str,
+    db_name: &'a str,
+    user: Option<&'a str>,
+    pass: Option<&'a str>,
+    remote_path: &'a str,
+    test_dir: &'a TestDir,
+    state_db: &'a Path,
+}
+
+impl SyncTestEnv<'_> {
+    async fn couch(&self) -> Result<CouchDb> {
+        make_couch(
+            self.url,
+            self.user,
+            self.pass,
+            self.db_name,
+            self.remote_path,
+        )
+        .await
+    }
+
+    async fn fresh_engine(&self) -> Result<SyncEngine> {
+        Ok(SyncEngine::new(
+            self.couch().await?,
+            LocalDb::open(self.state_db)?,
+            SyncDirPath::new(&self.test_dir.path).must(),
+        ))
+    }
+
+    async fn seed_remote_file(
+        &self,
+        couchdb: &CouchDb,
+        path: &str,
+        content: &[u8],
+    ) -> Result<Vec<String>> {
+        let size = u64::try_from(content.len()).must();
+        let mut doc =
+            couchdb_file_sync::models::FileDoc::new(path.to_string(), String::new(), size);
+        doc.path = path.to_string();
+        let chunk_ids = couchdb.upload_file_content(content.to_vec()).await?;
+        doc.children = chunk_ids.clone();
+        doc.size = size;
+        couchdb.save_file(&mut doc).await?;
+        Ok(chunk_ids)
+    }
+}
+
+async fn cleanup_best_effort(env: &SyncTestEnv<'_>, docs: &[String], chunks: &[String]) {
+    if let Err(err) = cleanup_remote(
+        env.url,
+        env.db_name,
+        env.user,
+        env.pass,
+        env.remote_path,
+        docs,
+        chunks,
+    )
+    .await
+    {
+        eprintln!("cleanup failed: {err}");
     }
 }
 
@@ -43,10 +110,6 @@ impl Drop for TestDir {
 /// nonempty untracked local directory is preserved rather than removed.
 #[tokio::test]
 #[ignore = "requires a running CouchDB server (see COUCHDB_FILE_SYNC_TEST_DB_* env vars)"]
-#[allow(
-    clippy::too_many_lines,
-    reason = "end-to-end directory move scenario mirrors remote_move.rs and stays cohesive"
-)]
 async fn directory_move_and_type_transitions_converge() -> Result<()> {
     let test_dir = TestDir::new("dir-moves")?;
     let state_dir = test_dir.join(".couchdb-file-sync");
@@ -54,6 +117,15 @@ async fn directory_move_and_type_transitions_converge() -> Result<()> {
     let state_db = state_dir.join("state.db");
 
     let (url, db_name, user, pass, remote_path) = test_db_config();
+    let env = SyncTestEnv {
+        url: &url,
+        db_name: &db_name,
+        user: user.as_deref(),
+        pass: pass.as_deref(),
+        remote_path: &remote_path,
+        test_dir: &test_dir,
+        state_db: &state_db,
+    };
     let old_child = format!("{remote_path}olddir/a.txt");
     let new_child = format!("{remote_path}newdir/a.txt");
     let empty_dir_file = format!("{remote_path}converge.txt");
@@ -66,16 +138,7 @@ async fn directory_move_and_type_transitions_converge() -> Result<()> {
     ];
     let mut cleanup_chunks: Vec<String> = Vec::new();
 
-    let couchdb = CouchDb::new(
-        &url,
-        user.as_deref(),
-        pass.as_deref(),
-        &db_name,
-        &remote_path,
-        30,
-        3,
-    )
-    .await?;
+    let couchdb = env.couch().await?;
     assert!(couchdb.ping().await?, "CouchDB ping failed");
 
     let test_result: Result<()> = async {
@@ -83,36 +146,14 @@ async fn directory_move_and_type_transitions_converge() -> Result<()> {
         fs::create_dir_all(test_dir.join("olddir"))?;
         fs::write(test_dir.join("olddir/a.txt"), "hello\n")?;
 
-        let mut engine = SyncEngine::new(
-            make_couch(
-                &url,
-                user.as_deref(),
-                pass.as_deref(),
-                &db_name,
-                &remote_path,
-            )
-            .await?,
-            LocalDb::open(&state_db)?,
-            SyncDirPath::new(&test_dir.path).unwrap(),
-        );
+        let mut engine = env.fresh_engine().await?;
         engine.sync().await?;
 
         // 2. Rename the directory and rescan (the reconciliation a live
         //    directory event triggers): the old remote child must be removed
         //    and the new one uploaded.
         fs::rename(test_dir.join("olddir"), test_dir.join("newdir"))?;
-        let mut engine = SyncEngine::new(
-            make_couch(
-                &url,
-                user.as_deref(),
-                pass.as_deref(),
-                &db_name,
-                &remote_path,
-            )
-            .await?,
-            LocalDb::open(&state_db)?,
-            SyncDirPath::new(&test_dir.path).unwrap(),
-        );
+        let mut engine = env.fresh_engine().await?;
         engine.sync().await?;
 
         assert!(
@@ -126,14 +167,7 @@ async fn directory_move_and_type_transitions_converge() -> Result<()> {
 
         // The remote docs must reflect the move: the old child is deleted and
         // the new child exists with the content.
-        let couchdb = make_couch(
-            &url,
-            user.as_deref(),
-            pass.as_deref(),
-            &db_name,
-            &remote_path,
-        )
-        .await?;
+        let couchdb = env.couch().await?;
         let old_doc = couchdb.get_file(&old_child).await?;
         assert!(
             old_doc.is_some_and(|d| d.deleted),
@@ -152,28 +186,12 @@ async fn directory_move_and_type_transitions_converge() -> Result<()> {
         //    leftover local directory must converge to a local file (not be
         //    silently skipped and checkpointed).
         fs::create_dir_all(test_dir.join("converge.txt"))?;
-        let mut remote_doc =
-            couchdb_file_sync::models::FileDoc::new(empty_dir_file.clone(), String::new(), 3);
-        remote_doc.path = empty_dir_file.clone();
-        let content = b"abc".to_vec();
-        let chunk_ids = couchdb.upload_file_content(content.clone()).await?;
-        remote_doc.children = chunk_ids.clone();
-        remote_doc.size = content.len() as u64;
-        couchdb.save_file(&mut remote_doc).await?;
-        cleanup_chunks.extend(chunk_ids);
-
-        let mut engine = SyncEngine::new(
-            make_couch(
-                &url,
-                user.as_deref(),
-                pass.as_deref(),
-                &db_name,
-                &remote_path,
-            )
-            .await?,
-            LocalDb::open(&state_db)?,
-            SyncDirPath::new(&test_dir.path).unwrap(),
+        cleanup_chunks.extend(
+            env.seed_remote_file(&couchdb, &empty_dir_file, b"abc")
+                .await?,
         );
+
+        let mut engine = env.fresh_engine().await?;
         engine.sync().await?;
 
         assert!(
@@ -191,27 +209,12 @@ async fn directory_move_and_type_transitions_converge() -> Result<()> {
         //    directory and its untracked children intact.
         fs::create_dir_all(test_dir.join("preserve.txt"))?;
         fs::write(test_dir.join("preserve.txt/child.txt"), b"untracked")?;
-        let mut remote_doc =
-            couchdb_file_sync::models::FileDoc::new(preserved_dir_file.clone(), String::new(), 3);
-        remote_doc.path = preserved_dir_file.clone();
-        let chunk_ids = couchdb.upload_file_content(b"xyz".to_vec()).await?;
-        remote_doc.children = chunk_ids.clone();
-        remote_doc.size = 3;
-        couchdb.save_file(&mut remote_doc).await?;
-        cleanup_chunks.extend(chunk_ids);
-
-        let mut engine = SyncEngine::new(
-            make_couch(
-                &url,
-                user.as_deref(),
-                pass.as_deref(),
-                &db_name,
-                &remote_path,
-            )
-            .await?,
-            LocalDb::open(&state_db)?,
-            SyncDirPath::new(&test_dir.path).unwrap(),
+        cleanup_chunks.extend(
+            env.seed_remote_file(&couchdb, &preserved_dir_file, b"xyz")
+                .await?,
         );
+
+        let mut engine = env.fresh_engine().await?;
         engine.sync().await?;
 
         assert!(
@@ -230,19 +233,7 @@ async fn directory_move_and_type_transitions_converge() -> Result<()> {
 
     let cleanup_docs = dedup_strings(cleanup_docs);
     let cleanup_chunks = dedup_strings(cleanup_chunks);
-    if let Err(err) = cleanup_remote(
-        &url,
-        &db_name,
-        user.as_deref(),
-        pass.as_deref(),
-        &remote_path,
-        &cleanup_docs,
-        &cleanup_chunks,
-    )
-    .await
-    {
-        eprintln!("cleanup failed: {err}");
-    }
+    cleanup_best_effort(&env, &cleanup_docs, &cleanup_chunks).await;
 
     test_result
 }
@@ -338,7 +329,7 @@ async fn cleanup_remote(
         couchdb.delete_chunks(chunk_ids).await?;
     }
     for doc_id in doc_ids {
-        let _ = couchdb.delete_file(doc_id).await;
+        let _ignored = couchdb.delete_file(doc_id).await;
     }
     Ok(())
 }

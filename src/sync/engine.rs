@@ -9,6 +9,8 @@ use crate::models::{
     SyncDirPath, UploadCount,
 };
 use crate::sync::triage;
+#[cfg(test)]
+use crate::test_support::Must;
 use anyhow::Result;
 use chrono::{TimeZone, Utc};
 use std::collections::{HashMap, HashSet};
@@ -274,7 +276,7 @@ impl AsyncLocalDb {
         tokio::task::spawn_blocking(move || {
             let db = inner
                 .lock()
-                .map_err(|_| anyhow::anyhow!("LocalDb mutex poisoned"))?;
+                .map_err(|err| anyhow::anyhow!("LocalDb mutex poisoned: {err}"))?;
             op(&db)
         })
         .await
@@ -312,7 +314,7 @@ impl AsyncLocalDb {
     async fn save_file_state_calls(&self) -> u64 {
         self.run(|db| Ok(db.save_file_state_calls()))
             .await
-            .expect("LocalDb save_file_state_calls must not fail")
+            .must_with("LocalDb save_file_state_calls must not fail")
     }
 
     async fn delete_file_state(&self, path: &str) -> Result<()> {
@@ -575,10 +577,6 @@ impl ApplyWorker {
         Ok((content_len, doc.rev))
     }
 
-    #[allow(
-        clippy::too_many_lines,
-        reason = "staged-download pipeline spans many sequential steps"
-    )]
     async fn download_remote_file(
         &self,
         remote_path: &str,
@@ -685,26 +683,7 @@ impl ApplyWorker {
         // mid-transfer can therefore only corrupt the temp file — never the
         // live local file. The unique name lets a leftover staging file be
         // identified and cleaned up.
-        let parent = file_path
-            .parent()
-            .ok_or_else(|| anyhow::anyhow!("cannot determine parent directory for {local_path}"))?;
-        let staging = parent.join(format!(
-            ".{}.{}.{}.download",
-            file_path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("file"),
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos()),
-        ));
-        {
-            let mut f = tokio::fs::File::create(&staging).await?;
-            f.write_all(&content).await?;
-            f.flush().await?;
-            f.sync_all().await?;
-        }
+        let staging = Self::stage_download_content(&file_path, &content, local_path).await?;
 
         // Revalidate the expected local state immediately before the atomic
         // replacement: if a user edited the file during the (possibly long)
@@ -746,6 +725,32 @@ impl ApplyWorker {
         self.local_db.save_file_state(&state).await?;
 
         Ok(Some(content.len()))
+    }
+
+    async fn stage_download_content(
+        file_path: &std::path::Path,
+        content: &[u8],
+        local_path: &str,
+    ) -> Result<std::path::PathBuf> {
+        let parent = file_path
+            .parent()
+            .ok_or_else(|| anyhow::anyhow!("cannot determine parent directory for {local_path}"))?;
+        let staging = parent.join(format!(
+            ".{}.{}.{}.download",
+            file_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("file"),
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos()),
+        ));
+        let mut file = tokio::fs::File::create(&staging).await?;
+        file.write_all(content).await?;
+        file.flush().await?;
+        file.sync_all().await?;
+        Ok(staging)
     }
 
     /// Apply a change to `CouchDB`
@@ -1337,27 +1342,7 @@ impl SyncEngine {
         self.run_cycle(DryRun::Dry).await
     }
 
-    /// Shared sync-cycle implementation.
-    ///
-    /// When `dry_run` is [`DryRun::Dry`] every write operation (`CouchDB`
-    /// writes, local filesystem writes, and state-DB saves) is skipped while
-    /// the read-only triage, conflict detection, and report generation still
-    /// run.
-    #[allow(
-        clippy::too_many_lines,
-        reason = "full sync pipeline spans many sequential steps"
-    )]
-    async fn run_cycle(&self, dry_run: DryRun) -> Result<SyncReport> {
-        // Fail fast on invalid apply/batch bounds before any work runs.
-        self.validate_apply_settings()?;
-
-        // Refuse a real sync while an authoritative remote rebuild is
-        // incomplete. Publication may have failed partway, leaving the remote
-        // partially rebuilt while the previous local baseline is still
-        // authoritative; ordinary triage against that state would misclassify
-        // surviving remote data as new edits or conflicts. The user must
-        // resume (and the rebuild will reconcile) the declared plan via
-        // `rebuild-remote`. A dry-run is read-only and safe to inspect.
+    async fn ensure_no_pending_rebuild(&self, dry_run: DryRun) -> Result<()> {
         if dry_run.is_apply()
             && let Some(journal) = self.local_db.get_remote_rebuild_journal().await?
         {
@@ -1372,6 +1357,60 @@ impl SyncEngine {
                 journal.deletes.len()
             );
         }
+        Ok(())
+    }
+
+    async fn prune_obsolete_tombstones(&self, dry_run: DryRun) {
+        if dry_run.is_apply()
+            && let Some(retention) = self.tombstone_retention
+        {
+            match self.couchdb.prune_tombstones(retention).await {
+                Ok(pruned) if pruned > 0 => {
+                    info!("Pruned {pruned} obsolete delete tombstone(s)");
+                }
+                Ok(_) => {}
+                Err(e) => warn!("Tombstone pruning failed: {e}"),
+            }
+        }
+    }
+
+    fn log_cycle_complete(report: &SyncReport, dry_run: DryRun) {
+        if dry_run.is_dry() {
+            info!(
+                "========== DRY-RUN COMPLETE: {} would upload, {} would download, {} conflicts ==========",
+                report.uploaded, report.downloaded, report.conflicts
+            );
+        } else {
+            info!(
+                "========== SYNC COMPLETE: {} uploaded, {} downloaded, {} conflicts ==========",
+                report.uploaded, report.downloaded, report.conflicts
+            );
+        }
+    }
+
+    async fn store_cycle_conflicts(&self, conflicts: &[Conflict], dry_run: DryRun) -> Result<()> {
+        for conflict in conflicts {
+            info!("CONFLICT: {}", conflict.path);
+            if dry_run.is_apply() {
+                self.local_db.store_conflict(conflict).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Shared sync-cycle implementation.
+    ///
+    /// When `dry_run` is [`DryRun::Dry`] every write operation (`CouchDB`
+    /// writes, local filesystem writes, and state-DB saves) is skipped while
+    /// the read-only triage, conflict detection, and report generation still
+    /// run.
+    async fn run_cycle(&self, dry_run: DryRun) -> Result<SyncReport> {
+        // Fail fast on invalid apply/batch bounds before any work runs.
+        self.validate_apply_settings()?;
+
+        // Refuse a real sync while an authoritative remote rebuild is
+        // incomplete; a dry-run is read-only and safe to inspect.
+        self.ensure_no_pending_rebuild(dry_run).await?;
 
         if dry_run.is_dry() {
             info!("========== DRY-RUN SYNC CYCLE STARTING ==========");
@@ -1437,18 +1476,15 @@ impl SyncEngine {
             .filter_oversized(local_to_upload, remote_to_apply, dry_run, &mut report)
             .await?;
 
-        info!("After analysis:");
-        info!("  - Files to upload: {}", local_to_upload.len());
-        info!("  - Files to download: {}", remote_to_apply.len());
-        info!("  - Conflicts: {}", conflicts.len());
+        info!(
+            "After analysis: {} uploads, {} downloads, {} conflicts",
+            local_to_upload.len(),
+            remote_to_apply.len(),
+            conflicts.len()
+        );
 
-        // 4. Store conflicts (skipped in dry-run)
-        for conflict in &conflicts {
-            info!("CONFLICT: {}", conflict.path);
-            if dry_run.is_apply() {
-                self.local_db.store_conflict(conflict).await?;
-            }
-        }
+        // 4. Store conflicts (skipped in dry-run).
+        self.store_cycle_conflicts(&conflicts, dry_run).await?;
 
         // 5. Apply clean local changes to remote (skipped in dry-run).
         //    Runs with bounded concurrency so a large batch of uploads does not
@@ -1501,18 +1537,7 @@ impl SyncEngine {
         }
 
         // 8. Prune obsolete soft-delete tombstones (skipped in dry-run).
-        //    Best-effort: a pruning failure is logged, not fatal to the sync.
-        if dry_run.is_apply()
-            && let Some(retention) = self.tombstone_retention
-        {
-            match self.couchdb.prune_tombstones(retention).await {
-                Ok(pruned) if pruned > 0 => {
-                    info!("Pruned {pruned} obsolete delete tombstone(s)");
-                }
-                Ok(_) => {}
-                Err(e) => warn!("Tombstone pruning failed: {e}"),
-            }
-        }
+        self.prune_obsolete_tombstones(dry_run).await;
 
         // 9. Collect orphan chunks (skipped in dry-run). Pruning a tombstone
         //    hard-deletes only the metadata, orphaning the chunks it referenced,
@@ -1523,17 +1548,7 @@ impl SyncEngine {
             self.collect_orphans().await;
         }
 
-        if dry_run.is_dry() {
-            info!(
-                "========== DRY-RUN COMPLETE: {} would upload, {} would download, {} conflicts ==========",
-                report.uploaded, report.downloaded, report.conflicts
-            );
-        } else {
-            info!(
-                "========== SYNC COMPLETE: {} uploaded, {} downloaded, {} conflicts ==========",
-                report.uploaded, report.downloaded, report.conflicts
-            );
-        }
+        Self::log_cycle_complete(&report, dry_run);
 
         Ok(report)
     }
@@ -3403,6 +3418,7 @@ mod tests {
         Change, ChangeFingerprint, ChunkCodec, ChunkDoc, CouchRev, DocType, FileDoc, IgnoreMatcher,
         TimestampMillis,
     };
+    use crate::test_support::{Must, MustErr};
     use chrono::{Duration, Utc};
     use proptest::prelude::*;
     use std::path::PathBuf;
@@ -3414,12 +3430,12 @@ mod tests {
     }
 
     fn test_local_db() -> LocalDb {
-        LocalDb::open_in_memory().expect("in-memory LocalDb should construct")
+        LocalDb::open_in_memory().must_with("in-memory LocalDb should construct")
     }
 
     fn test_root(path: &str) -> SyncDirPath {
-        std::fs::create_dir_all(path).expect("create test dir");
-        SyncDirPath::new(&PathBuf::from(path)).expect("create SyncDirPath")
+        std::fs::create_dir_all(path).must_with("create test dir");
+        SyncDirPath::new(&PathBuf::from(path)).must_with("create SyncDirPath")
     }
 
     #[tokio::test]
@@ -3431,7 +3447,7 @@ mod tests {
         let engine = SyncEngine::new(couch, local, root.clone());
 
         assert_eq!(engine.root_dir(), &root);
-        assert!(engine.get_conflicts().await.unwrap().is_empty());
+        assert!(engine.get_conflicts().await.must().is_empty());
         // with_ignore uses IgnoreMatcher::empty() internally
         // The default empty matcher should not ignore anything
         assert!(
@@ -3516,21 +3532,21 @@ mod tests {
         );
 
         // Fresh engine should have no conflicts
-        assert!(engine.get_conflicts().await.unwrap().is_empty());
+        assert!(engine.get_conflicts().await.must().is_empty());
 
         // Fresh engine should have no file states
         assert!(
             engine
                 .get_file_state("nonexistent.txt")
                 .await
-                .unwrap()
+                .must()
                 .is_none()
         );
         assert!(
             engine
                 .get_file_state("other/path.md")
                 .await
-                .unwrap()
+                .must()
                 .is_none()
         );
     }
@@ -3544,12 +3560,12 @@ mod tests {
         );
 
         // Save a checkpoint
-        engine.save_checkpoint("123-abc").await.unwrap();
+        engine.save_checkpoint("123-abc").await.must();
 
         // Read it back
-        let cp = engine.get_checkpoint().await.unwrap();
+        let cp = engine.get_checkpoint().await.must();
         assert!(cp.is_some());
-        assert_eq!(cp.unwrap().last_seq, "123-abc");
+        assert_eq!(cp.must().last_seq, "123-abc");
     }
 
     #[test]
@@ -3571,22 +3587,22 @@ mod tests {
 
     #[tokio::test]
     async fn get_local_state_returns_byte_identical_hash_after_blocking_compute() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
-        std::fs::write(root.as_path().join("data.bin"), b"regression content").unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
+        std::fs::write(root.as_path().join("data.bin"), b"regression content").must();
 
         let engine = SyncEngine::new(test_couchdb(), test_local_db(), root.clone());
 
         let state = engine
             .get_local_state("data.bin")
             .await
-            .expect("get_local_state should compute local state");
+            .must_with("get_local_state should compute local state");
 
         // The hash must be byte-identical to a direct blocking hash of the same
         // file: moving the hash computation off the async executor via
         // spawn_blocking must not change the returned FileState.
-        let expected_hash =
-            compute_file_hash(&root.as_path().join("data.bin")).expect("direct compute_file_hash");
+        let expected_hash = compute_file_hash(&root.as_path().join("data.bin"))
+            .must_with("direct compute_file_hash");
         assert_eq!(
             state.hash, expected_hash,
             "local state hash must be byte-identical to a direct file hash"
@@ -3620,15 +3636,15 @@ mod tests {
     async fn rebuild_local_fetch_failure_preserves_tree_and_baseline() {
         // A fetch/validation failure during the stage phase must leave the
         // prior local tree and the sync baseline exactly intact.
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
         // Obsolete local file that a full mirror would delete.
-        std::fs::create_dir_all(root.as_path().join("sub")).unwrap();
-        std::fs::write(root.as_path().join("sub/old.txt"), b"precious local").unwrap();
+        std::fs::create_dir_all(root.as_path().join("sub")).must();
+        std::fs::write(root.as_path().join("sub/old.txt"), b"precious local").must();
 
         let local = test_local_db();
         seed_file_state(&local, "sub/old.txt", "localhash", 14);
-        local.save_checkpoint("99-before").expect("checkpoint");
+        local.save_checkpoint("99-before").must_with("checkpoint");
         let conflict = Conflict::new(
             "sub/old.txt".to_string(),
             FileState::new("sub/old.txt".to_string(), "lh".to_string(), 14, Utc::now()),
@@ -3640,7 +3656,7 @@ mod tests {
                 deleted: false,
             },
         );
-        local.store_conflict(&conflict).expect("conflict");
+        local.store_conflict(&conflict).must_with("conflict");
 
         let remote = remote_doc("prefix/new.txt", b"replacement remote");
         let canned = CannedCouch {
@@ -3665,7 +3681,7 @@ mod tests {
 
         // Prior local tree preserved, including the obsolete file.
         assert_eq!(
-            std::fs::read_to_string(root.as_path().join("sub/old.txt")).unwrap(),
+            std::fs::read_to_string(root.as_path().join("sub/old.txt")).must(),
             "precious local"
         );
         // Baseline preserved: file state, conflict and checkpoint all survive.
@@ -3673,12 +3689,12 @@ mod tests {
             engine
                 .get_file_state("sub/old.txt")
                 .await
-                .unwrap()
+                .must()
                 .map(|s| s.path),
             Some("sub/old.txt".to_string())
         );
-        assert_eq!(engine.get_conflicts().await.unwrap().len(), 1);
-        assert!(engine.get_checkpoint().await.unwrap().is_some());
+        assert_eq!(engine.get_conflicts().await.must().len(), 1);
+        assert!(engine.get_checkpoint().await.must().is_some());
         // No staging residue leaked into the live tree.
         assert!(!root.as_path().join("new.txt").exists());
         // No journal left behind.
@@ -3693,9 +3709,9 @@ mod tests {
 
     #[tokio::test]
     async fn rebuild_local_success_deletes_obsolete_only_after_verified() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
-        std::fs::write(root.as_path().join("old.txt"), b"obsolete local").unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
+        std::fs::write(root.as_path().join("old.txt"), b"obsolete local").must();
 
         let local = test_local_db();
         seed_file_state(&local, "old.txt", "oldhash", 14);
@@ -3720,20 +3736,20 @@ mod tests {
         let report = engine
             .rebuild_local_from_remote()
             .await
-            .expect("rebuild succeeds");
+            .must_with("rebuild succeeds");
         assert_eq!(report.deleted_local, 1);
         assert_eq!(report.downloaded.0, 1);
 
         // Obsolete file removed, replacement installed with verified content.
         assert!(!root.as_path().join("old.txt").exists());
         assert_eq!(
-            std::fs::read_to_string(root.as_path().join("new.txt")).unwrap(),
+            std::fs::read_to_string(root.as_path().join("new.txt")).must(),
             "replacement remote"
         );
         // Baseline replaced: new state present, old gone.
-        let new_state = engine.get_file_state("new.txt").await.unwrap().unwrap();
+        let new_state = engine.get_file_state("new.txt").await.must().must();
         assert_eq!(new_state.hash, compute_bytes_hash(b"replacement remote"));
-        assert!(engine.get_file_state("old.txt").await.unwrap().is_none());
+        assert!(engine.get_file_state("old.txt").await.must().is_none());
         // Journal cleaned up after a successful commit.
         assert!(
             !root
@@ -3748,9 +3764,9 @@ mod tests {
     async fn rebuild_local_content_hash_mismatch_preserves_tree() {
         // A remote doc whose stored hash does not match the downloaded bytes
         // must abort staging and leave the prior tree intact.
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
-        std::fs::write(root.as_path().join("old.txt"), b"keep me").unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
+        std::fs::write(root.as_path().join("old.txt"), b"keep me").must();
         let local = test_local_db();
         seed_file_state(&local, "old.txt", "localhash", 7);
 
@@ -3778,17 +3794,12 @@ mod tests {
         // Nothing mutated: the obsolete file is still present, and the
         // replacement was never installed.
         assert_eq!(
-            std::fs::read_to_string(root.as_path().join("old.txt")).unwrap(),
+            std::fs::read_to_string(root.as_path().join("old.txt")).must(),
             "keep me"
         );
         assert!(!root.as_path().join("new.txt").exists());
         assert_eq!(
-            engine
-                .get_file_state("old.txt")
-                .await
-                .unwrap()
-                .unwrap()
-                .path,
+            engine.get_file_state("old.txt").await.must().must().path,
             "old.txt"
         );
     }
@@ -3798,9 +3809,9 @@ mod tests {
         // Simulate a crash mid-commit: a journal + verified staged file already
         // exist, and the live tree still holds the obsolete file. The next
         // rebuild must resume the commit (no re-download) and finish it.
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
-        std::fs::write(root.as_path().join("old.txt"), b"obsolete local").unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
+        std::fs::write(root.as_path().join("old.txt"), b"obsolete local").must();
 
         let local = test_local_db();
         seed_file_state(&local, "old.txt", "oldhash", 14);
@@ -3808,10 +3819,10 @@ mod tests {
         // Create the state dir and write a journal + staged content exactly as
         // a crashed commit would have left them.
         let state_path = root.as_path().join(".couchdb-file-sync");
-        std::fs::create_dir_all(&state_path).unwrap();
+        std::fs::create_dir_all(&state_path).must();
         let rebuild_stage = state_path.join("rebuild-stage");
-        std::fs::create_dir_all(&rebuild_stage).unwrap();
-        std::fs::write(rebuild_stage.join("new.txt"), b"replacement remote").unwrap();
+        std::fs::create_dir_all(&rebuild_stage).must();
+        std::fs::write(rebuild_stage.join("new.txt"), b"replacement remote").must();
         let journal = serde_json::json!({
             "staged": [{
                 "local_path": "new.txt",
@@ -3824,9 +3835,9 @@ mod tests {
         });
         std::fs::write(
             state_path.join("rebuild-local.journal"),
-            serde_json::to_vec(&journal).unwrap(),
+            serde_json::to_vec(&journal).must(),
         )
-        .unwrap();
+        .must();
 
         let mut engine = SyncEngine::with_ignore(
             test_canned_couch("prefix/", CannedCouch::default()),
@@ -3838,17 +3849,17 @@ mod tests {
         let report = engine
             .rebuild_local_from_remote()
             .await
-            .expect("resumed rebuild succeeds");
+            .must_with("resumed rebuild succeeds");
         assert_eq!(report.downloaded.0, 1, "resume installs the staged content");
         assert_eq!(report.deleted_local, 1, "resume removes obsolete files");
 
         assert_eq!(
-            std::fs::read_to_string(root.as_path().join("new.txt")).unwrap(),
+            std::fs::read_to_string(root.as_path().join("new.txt")).must(),
             "replacement remote"
         );
         assert!(!root.as_path().join("old.txt").exists());
         // Baseline repopulated and the journal is gone.
-        assert!(engine.get_file_state("new.txt").await.unwrap().is_some());
+        assert!(engine.get_file_state("new.txt").await.must().is_some());
         assert!(!state_path.join("rebuild-local.journal").exists());
     }
 
@@ -3856,12 +3867,12 @@ mod tests {
     async fn rebuild_remote_failure_preserves_local_baseline() {
         // A failed remote rebuild (upload error) must not clear the local sync
         // baseline: it is only reset after publication fully succeeds.
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
-        std::fs::write(root.as_path().join("up.txt"), b"local content").unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
+        std::fs::write(root.as_path().join("up.txt"), b"local content").must();
         let local = test_local_db();
         seed_file_state(&local, "up.txt", "localhash", 13);
-        local.save_checkpoint("50-before").expect("checkpoint");
+        local.save_checkpoint("50-before").must_with("checkpoint");
 
         let canned = CannedCouch {
             all_files: Vec::new(),
@@ -3881,8 +3892,8 @@ mod tests {
             "upload failure must fail the remote rebuild"
         );
         // Baseline preserved despite the failure.
-        assert!(engine.get_file_state("up.txt").await.unwrap().is_some());
-        assert!(engine.get_checkpoint().await.unwrap().is_some());
+        assert!(engine.get_file_state("up.txt").await.must().is_some());
+        assert!(engine.get_checkpoint().await.must().is_some());
     }
 
     // ── Dry-run sync cycle ─────────────────────────────────────────────
@@ -3898,15 +3909,15 @@ mod tests {
             size,
             Utc::now() - Duration::days(1),
         );
-        local.save_file_state(&state).expect("seed file state");
+        local.save_file_state(&state).must_with("seed file state");
     }
 
     #[tokio::test]
     async fn dry_run_counts_local_uploads_and_remotes_deletes_without_writing() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
         // New local file (would upload)
-        std::fs::write(root.as_path().join("new.txt"), "hello new\n").unwrap();
+        std::fs::write(root.as_path().join("new.txt"), "hello new\n").must();
         // A previously tracked file that no longer exists (would delete remote)
         let local = test_local_db();
         seed_file_state(&local, "gone.txt", "deadbeef", 4);
@@ -3923,7 +3934,7 @@ mod tests {
             IgnoreMatcher::empty(),
         );
 
-        let report = engine.sync_dry_run().await.expect("dry run uploads");
+        let report = engine.sync_dry_run().await.must_with("dry run uploads");
 
         assert_eq!(report.uploaded.0, 1, "new.txt should be counted as upload");
         assert_eq!(
@@ -3938,16 +3949,16 @@ mod tests {
         // Trieage ran: the planned upload is the new file.
         // Dry run wrote nothing to the state DB:
         assert!(
-            engine.get_file_state("new.txt").await.unwrap().is_none(),
+            engine.get_file_state("new.txt").await.must().is_none(),
             "dry run must not save file states"
         );
         assert!(
-            engine.get_file_state("gone.txt").await.unwrap().is_some(),
+            engine.get_file_state("gone.txt").await.must().is_some(),
             "dry run must not delete existing file states"
         );
-        assert!(engine.get_conflicts().await.unwrap().is_empty());
+        assert!(engine.get_conflicts().await.must().is_empty());
         assert!(
-            engine.get_checkpoint().await.unwrap().is_none(),
+            engine.get_checkpoint().await.must().is_none(),
             "dry run must not save a checkpoint"
         );
         // Dry run issued no CouchDB writes:
@@ -3968,15 +3979,15 @@ mod tests {
         // The old lexical prefix purge deleted any state whose path started with
         // the prefix, dropping the baseline so a later local deletion was never
         // detected (it failed to propagate). Regression for story #6342.
-        let dir = tempfile::tempdir().unwrap();
-        let db_dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
+        let dir = tempfile::tempdir().must();
+        let db_dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
         // Keep the state DB outside the sync root so the scanner never sees it.
         let state_db = db_dir.path().join("state.db");
         let notes = root.as_path().join("notes");
-        std::fs::create_dir_all(&notes).unwrap();
+        std::fs::create_dir_all(&notes).must();
         let file = notes.join("a.txt");
-        std::fs::write(&file, "v1").unwrap();
+        std::fs::write(&file, "v1").must();
 
         let remote_prefix = "notes/";
         let make_engine = |local: LocalDb| {
@@ -3995,8 +4006,8 @@ mod tests {
 
         // Cycle 1: the new prefix-named file is created and tracked.
         {
-            let mut engine = make_engine(LocalDb::open(&state_db).unwrap());
-            let report = engine.sync().await.expect("sync cycle 1");
+            let mut engine = make_engine(LocalDb::open(&state_db).must());
+            let report = engine.sync().await.must_with("sync cycle 1");
             assert_eq!(report.uploaded.0, 1, "new prefix-named file uploaded");
             assert_eq!(report.deleted_remote, 0);
         }
@@ -4004,8 +4015,8 @@ mod tests {
         // Restart: a fresh engine over the same DB + disk sees no change — the
         // prefix-named state is retained, not purged and re-uploaded.
         {
-            let mut engine = make_engine(LocalDb::open(&state_db).unwrap());
-            let report = engine.sync().await.expect("sync cycle 2 (restart)");
+            let mut engine = make_engine(LocalDb::open(&state_db).must());
+            let report = engine.sync().await.must_with("sync cycle 2 (restart)");
             assert_eq!(
                 report.uploaded.0, 0,
                 "unchanged prefix-named file must not be re-uploaded after restart"
@@ -4015,29 +4026,25 @@ mod tests {
                 "must not infer a remote deletion from the prefix-named path"
             );
             assert!(
-                engine
-                    .get_file_state("notes/a.txt")
-                    .await
-                    .unwrap()
-                    .is_some(),
+                engine.get_file_state("notes/a.txt").await.must().is_some(),
                 "prefix-named state must be retained across restart"
             );
         }
 
         // Modify the file → the change propagates as an upload.
-        std::fs::write(&file, "a-longer-content-v2").unwrap();
+        std::fs::write(&file, "a-longer-content-v2").must();
         {
-            let mut engine = make_engine(LocalDb::open(&state_db).unwrap());
-            let report = engine.sync().await.expect("sync cycle 3 (modify)");
+            let mut engine = make_engine(LocalDb::open(&state_db).must());
+            let report = engine.sync().await.must_with("sync cycle 3 (modify)");
             assert_eq!(report.uploaded.0, 1, "modification propagates");
         }
 
         // Delete the file → the deletion propagates to the remote scope. With the
         // old purge the baseline had been dropped, so this reported 0 deletions.
-        std::fs::remove_file(&file).unwrap();
+        std::fs::remove_file(&file).must();
         {
-            let mut engine = make_engine(LocalDb::open(&state_db).unwrap());
-            let report = engine.sync().await.expect("sync cycle 4 (delete)");
+            let mut engine = make_engine(LocalDb::open(&state_db).must());
+            let report = engine.sync().await.must_with("sync cycle 4 (delete)");
             assert_eq!(
                 report.deleted_remote, 1,
                 "deletion of the prefix-named file must propagate"
@@ -4047,13 +4054,13 @@ mod tests {
 
     #[tokio::test]
     async fn dry_run_counts_downloads_without_writing_files_or_state() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
         // Tracked local file, unchanged on disk.
-        std::fs::write(root.as_path().join("foo.txt"), "foo-content").unwrap();
+        std::fs::write(root.as_path().join("foo.txt"), "foo-content").must();
         let local = test_local_db();
-        let foo_hash = compute_file_hash(&root.as_path().join("foo.txt")).unwrap();
-        local.save_checkpoint("100-before").unwrap();
+        let foo_hash = compute_file_hash(&root.as_path().join("foo.txt")).must();
+        local.save_checkpoint("100-before").must();
 
         let mut stored = FileState::new(
             "foo.txt".to_string(),
@@ -4061,9 +4068,9 @@ mod tests {
             11,
             Utc::now() - Duration::days(1),
         );
-        stored.couch_rev = Some(CouchRev::new("1-abc").unwrap());
+        stored.couch_rev = Some(CouchRev::new("1-abc").must());
         stored.last_sync_at = Utc::now() - Duration::days(1);
-        local.save_file_state(&stored).unwrap();
+        local.save_file_state(&stored).must();
 
         let remote_prefix = "prefix/";
         let canned = CannedCouch {
@@ -4095,7 +4102,7 @@ mod tests {
             IgnoreMatcher::empty(),
         );
 
-        let report = engine.sync_dry_run().await.expect("dry run downloads");
+        let report = engine.sync_dry_run().await.must_with("dry run downloads");
 
         assert_eq!(report.downloaded.0, 2, "foo.txt and bar.txt downloads");
         assert_eq!(report.uploaded.0, 0);
@@ -4109,22 +4116,22 @@ mod tests {
             "dry run must not create downloaded files"
         );
         assert_eq!(
-            std::fs::read_to_string(root.as_path().join("foo.txt")).unwrap(),
+            std::fs::read_to_string(root.as_path().join("foo.txt")).must(),
             "foo-content",
             "dry run must not overwrite local files"
         );
         // State DB untouched (checkpoint still the seeded one, rev unchanged):
         assert_eq!(
-            engine.get_checkpoint().await.unwrap().unwrap().last_seq,
+            engine.get_checkpoint().await.must().must().last_seq,
             "100-before",
             "dry run must not advance the checkpoint"
         );
-        let foo_state = engine.get_file_state("foo.txt").await.unwrap().unwrap();
+        let foo_state = engine.get_file_state("foo.txt").await.must().must();
         assert_eq!(
             foo_state.couch_rev.map(|r| r.to_string()),
             Some("1-abc".to_string())
         );
-        assert!(engine.get_conflicts().await.unwrap().is_empty());
+        assert!(engine.get_conflicts().await.must().is_empty());
         assert_eq!(
             engine.couchdb.test_write_calls(),
             0,
@@ -4137,11 +4144,11 @@ mod tests {
         // A one-shot sync with one upload that succeeds and one that fails must
         // report the successful count only, surface the per-path error, and
         // leave the failed file retryable (no saved state, no checkpoint advance).
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
         // Two new local files: ok.txt uploads, fail.txt fails at save.
-        std::fs::write(root.as_path().join("ok.txt"), "ok content").unwrap();
-        std::fs::write(root.as_path().join("fail.txt"), "fail content").unwrap();
+        std::fs::write(root.as_path().join("ok.txt"), "ok content").must();
+        std::fs::write(root.as_path().join("fail.txt"), "fail content").must();
 
         let canned = CannedCouch {
             changes: Vec::new(),
@@ -4156,7 +4163,7 @@ mod tests {
             IgnoreMatcher::empty(),
         );
 
-        let report = engine.sync().await.expect("mixed upload sync");
+        let report = engine.sync().await.must_with("mixed upload sync");
 
         assert_eq!(
             report.uploaded.0, 1,
@@ -4176,15 +4183,15 @@ mod tests {
         // The successful upload is recorded; the failed one is left unrecorded
         // so the next cycle retries it (no checkpoint advance past a failure).
         assert!(
-            engine.get_file_state("ok.txt").await.unwrap().is_some(),
+            engine.get_file_state("ok.txt").await.must().is_some(),
             "successful upload must be recorded"
         );
         assert!(
-            engine.get_file_state("fail.txt").await.unwrap().is_none(),
+            engine.get_file_state("fail.txt").await.must().is_none(),
             "failed upload must not be recorded (retryable next cycle)"
         );
         assert!(
-            engine.get_checkpoint().await.unwrap().is_none(),
+            engine.get_checkpoint().await.must().is_none(),
             "checkpoint must not advance when any apply failed"
         );
     }
@@ -4194,8 +4201,8 @@ mod tests {
         // A one-shot sync with one download that succeeds and one that fails
         // must report the successful count only, surface the per-path error,
         // and leave the failed file absent (retryable next cycle).
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
 
         let remote_prefix = "prefix/";
         let ok_path = format!("{remote_prefix}ok.txt");
@@ -4240,7 +4247,7 @@ mod tests {
             IgnoreMatcher::empty(),
         );
 
-        let report = engine.sync().await.expect("mixed download sync");
+        let report = engine.sync().await.must_with("mixed download sync");
 
         assert_eq!(
             report.downloaded.0, 1,
@@ -4256,7 +4263,7 @@ mod tests {
         // The successful download is written; the failed one is left absent so
         // the next cycle retries it (no checkpoint advance past a failure).
         assert_eq!(
-            std::fs::read(root.as_path().join("ok.txt")).unwrap(),
+            std::fs::read(root.as_path().join("ok.txt")).must(),
             b"ok!",
             "successful download must be written"
         );
@@ -4265,25 +4272,25 @@ mod tests {
             "failed download must not be written"
         );
         assert!(
-            engine.get_checkpoint().await.unwrap().is_none(),
+            engine.get_checkpoint().await.must().is_none(),
             "checkpoint must not advance when any apply failed"
         );
     }
 
     #[tokio::test]
     async fn dry_run_detects_conflicts_without_persisting_them() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
         // Local file changed since last sync.
-        std::fs::write(root.as_path().join("both.txt"), "local-content").unwrap();
+        std::fs::write(root.as_path().join("both.txt"), "local-content").must();
         let local = test_local_db();
         // Stored state is stale (old hash) so the local change is detected.
         seed_file_state(&local, "both.txt", "stalehash", 13);
         // Give the stored state an old enough last_sync_at.
-        let mut stored = local.get_file_state("both.txt").unwrap().unwrap();
-        stored.couch_rev = Some(CouchRev::new("1-abc").unwrap());
+        let mut stored = local.get_file_state("both.txt").must().must();
+        stored.couch_rev = Some(CouchRev::new("1-abc").must());
         stored.last_sync_at = Utc::now() - Duration::days(1);
-        local.save_file_state(&stored).unwrap();
+        local.save_file_state(&stored).must();
 
         let remote_path = "prefix/both.txt";
         let remote_modified_at = TimestampMillis::now();
@@ -4319,7 +4326,7 @@ mod tests {
             IgnoreMatcher::empty(),
         );
 
-        let report = engine.sync_dry_run().await.expect("dry run conflict");
+        let report = engine.sync_dry_run().await.must_with("dry run conflict");
 
         assert_eq!(report.conflicts, 1, "content differs -> conflict");
         assert_eq!(report.uploaded.0, 0);
@@ -4327,10 +4334,10 @@ mod tests {
 
         // Conflict identified but NOT persisted to the state DB:
         assert!(
-            engine.get_conflicts().await.unwrap().is_empty(),
+            engine.get_conflicts().await.must().is_empty(),
             "dry run must not store conflicts"
         );
-        let stored = engine.get_file_state("both.txt").await.unwrap().unwrap();
+        let stored = engine.get_file_state("both.txt").await.must().must();
         assert_eq!(
             stored.couch_rev.map(|r| r.to_string()),
             Some("1-abc".to_string()),
@@ -4351,19 +4358,19 @@ mod tests {
         // test drives a mixed local/remote change set (a local-only upload, a
         // remote-only download, and a both-sides content-differing conflict)
         // and asserts the same triage result regardless of slice ordering.
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
 
         // A local file changed on both sides: its stored rev is stale, so the
         // advanced remote rev marks the remote as changed, and its on-disk
         // content differs from the remote content -> conflict.
-        std::fs::write(root.as_path().join("b.txt"), b"local-content").unwrap();
+        std::fs::write(root.as_path().join("b.txt"), b"local-content").must();
         let local = test_local_db();
         seed_file_state(&local, "b.txt", "stalehash", 13);
-        let mut stored = local.get_file_state("b.txt").unwrap().unwrap();
-        stored.couch_rev = Some(CouchRev::new("1-abc").unwrap());
+        let mut stored = local.get_file_state("b.txt").must().must();
+        stored.couch_rev = Some(CouchRev::new("1-abc").must());
         stored.last_sync_at = Utc::now() - Duration::days(1);
-        local.save_file_state(&stored).unwrap();
+        local.save_file_state(&stored).must();
 
         let remote_path = "prefix/b.txt";
         let mut remote_doc = FileDoc::new(remote_path.to_string(), String::new(), 14);
@@ -4437,7 +4444,7 @@ mod tests {
             let (uploads, downloads, conflicts) = engine
                 .detect_conflicts(local_changes, remote_changes, DryRun::Dry)
                 .await
-                .expect("detect_conflicts should succeed");
+                .must_with("detect_conflicts should succeed");
 
             assert_eq!(
                 sort_paths(uploads.iter().map(|c| c.path().to_string()).collect()),
@@ -4459,16 +4466,16 @@ mod tests {
 
     #[tokio::test]
     async fn dry_run_does_not_save_state_for_identical_content() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
         // Local file has the same content as remote; only local tracking is stale.
-        std::fs::write(root.as_path().join("same.txt"), "same-content").unwrap();
+        std::fs::write(root.as_path().join("same.txt"), "same-content").must();
         let local = test_local_db();
         seed_file_state(&local, "same.txt", "stalehash", 12);
-        let mut stored = local.get_file_state("same.txt").unwrap().unwrap();
-        stored.couch_rev = Some(CouchRev::new("1-abc").unwrap());
+        let mut stored = local.get_file_state("same.txt").must().must();
+        stored.couch_rev = Some(CouchRev::new("1-abc").must());
         stored.last_sync_at = Utc::now() - Duration::days(1);
-        local.save_file_state(&stored).unwrap();
+        local.save_file_state(&stored).must();
 
         let remote_path = "prefix/same.txt";
         let mut remote_doc = FileDoc::new(remote_path.to_string(), String::new(), 12);
@@ -4503,20 +4510,20 @@ mod tests {
             IgnoreMatcher::empty(),
         );
 
-        let report = engine.sync_dry_run().await.expect("dry run identical");
+        let report = engine.sync_dry_run().await.must_with("dry run identical");
 
         assert_eq!(report.conflicts, 0, "identical content is not a conflict");
         assert_eq!(report.uploaded.0, 0);
         assert_eq!(report.downloaded.0, 0);
 
         // The silent-sync state update must also be skipped in dry-run:
-        let stored = engine.get_file_state("same.txt").await.unwrap().unwrap();
+        let stored = engine.get_file_state("same.txt").await.must().must();
         assert_eq!(
             stored.couch_rev.map(|r| r.to_string()),
             Some("1-abc".to_string()),
             "identical-content dry run must not update the local state"
         );
-        assert!(engine.get_conflicts().await.unwrap().is_empty());
+        assert!(engine.get_conflicts().await.must().is_empty());
         assert_eq!(
             engine.couchdb.test_write_calls(),
             0,
@@ -4528,26 +4535,26 @@ mod tests {
 
     #[tokio::test]
     async fn unchanged_tree_second_sync_skips_identical_file_state_rewrites() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
         let file_path = root.as_path().join("keep.txt");
-        std::fs::write(&file_path, "unchanged content").unwrap();
+        std::fs::write(&file_path, "unchanged content").must();
 
         // Seed a fully-tracked, unchanged file: hash/size/mtime match the
         // on-disk scan, with a couch_rev and an old last_sync_at to preserve.
         let local = test_local_db();
-        let hash = compute_file_hash(&file_path).unwrap();
-        let meta = std::fs::metadata(&file_path).unwrap();
+        let hash = compute_file_hash(&file_path).must();
+        let meta = std::fs::metadata(&file_path).must();
         let mut stored = FileState::new(
             "keep.txt".to_string(),
             hash.clone(),
             meta.len(),
-            meta.modified().unwrap().into(),
+            meta.modified().must().into(),
         );
-        stored.couch_rev = Some(CouchRev::new("1-abc").unwrap());
+        stored.couch_rev = Some(CouchRev::new("1-abc").must());
         stored.last_sync_at = Utc::now() - Duration::days(1);
-        local.save_file_state(&stored).unwrap();
-        local.save_checkpoint("100-before").unwrap();
+        local.save_file_state(&stored).must();
+        local.save_checkpoint("100-before").must();
 
         let canned = CannedCouch {
             changes: Vec::new(),
@@ -4563,7 +4570,7 @@ mod tests {
 
         // First full sync: tracked-and-unchanged, so the preservation loop
         // writes the file state once.
-        let report = engine.sync().await.expect("first sync");
+        let report = engine.sync().await.must_with("first sync");
         assert_eq!(report.uploaded.0, 0);
         assert_eq!(report.downloaded.0, 0);
         assert_eq!(report.conflicts, 0);
@@ -4575,7 +4582,7 @@ mod tests {
 
         // Second full sync over the exact same unchanged tree must not
         // rewrite the identical file_states row.
-        let report2 = engine.sync().await.expect("second sync");
+        let report2 = engine.sync().await.must_with("second sync");
         assert_eq!(report2.uploaded.0, 0);
         assert_eq!(report2.downloaded.0, 0);
         assert_eq!(report2.conflicts, 0);
@@ -4587,7 +4594,7 @@ mod tests {
 
         // Observables unchanged: couch_rev, last_sync_at, and hash are all
         // preserved across the repeated syncs.
-        let final_state = engine.get_file_state("keep.txt").await.unwrap().unwrap();
+        let final_state = engine.get_file_state("keep.txt").await.must().must();
         assert_eq!(
             final_state.couch_rev.map(|r| r.to_string()),
             Some("1-abc".to_string())
@@ -4600,11 +4607,11 @@ mod tests {
     async fn failed_download_does_not_advance_checkpoint() {
         // A failed content download must not advance the remote change-feed
         // checkpoint, or the change would be silently dropped and never retried.
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
 
         let local = test_local_db();
-        local.save_checkpoint("100-before").unwrap();
+        local.save_checkpoint("100-before").must();
 
         let remote_path = "prefix/doc.txt";
         let mut remote_doc = FileDoc::new(remote_path.to_string(), String::new(), 12);
@@ -4635,14 +4642,14 @@ mod tests {
         let report = engine
             .sync()
             .await
-            .expect("sync with a failed download must not abort");
+            .must_with("sync with a failed download must not abort");
 
         assert!(
             !report.errors.is_empty(),
             "the simulated content-download failure must be collected into report.errors"
         );
 
-        let cp = engine.get_checkpoint().await.unwrap();
+        let cp = engine.get_checkpoint().await.must();
         assert_eq!(
             cp.map(|c| c.last_seq),
             Some("100-before".to_string()),
@@ -4654,17 +4661,17 @@ mod tests {
 
     #[tokio::test]
     async fn unchanged_tree_sync_reuses_stored_hashes_without_rehashing() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
         let file_path = root.as_path().join("keep.txt");
-        std::fs::write(&file_path, "stable content").unwrap();
+        std::fs::write(&file_path, "stable content").must();
 
         // Make the file not racily clean so the mtime+size shortcut applies.
         let old = std::time::SystemTime::now() - std::time::Duration::from_hours(1);
         std::fs::File::open(&file_path)
-            .unwrap()
+            .must()
             .set_times(std::fs::FileTimes::new().set_modified(old))
-            .unwrap();
+            .must();
 
         // Seed a fully-tracked, unchanged file whose stored mtime/size/hash all
         // match the on-disk scan, exactly as a real sync records it: the change
@@ -4672,18 +4679,18 @@ mod tests {
         // `last_sync_at` stays at the sync time (NEWER than the file's past
         // mtime). No artificial `last_sync_at` backdating is applied.
         let local = test_local_db();
-        let hash = compute_file_hash(&file_path).unwrap();
-        let meta = std::fs::metadata(&file_path).unwrap();
+        let hash = compute_file_hash(&file_path).must();
+        let meta = std::fs::metadata(&file_path).must();
         let mut stored = FileState::new(
             "keep.txt".to_string(),
             hash.clone(),
             meta.len(),
-            meta.modified().unwrap().into(),
+            meta.modified().must().into(),
         );
-        stored.couch_rev = Some(CouchRev::new("1-abc").unwrap());
+        stored.couch_rev = Some(CouchRev::new("1-abc").must());
         stored.change_fingerprint = ChangeFingerprint::from_metadata(&meta);
-        local.save_file_state(&stored).unwrap();
-        local.save_checkpoint("100-before").unwrap();
+        local.save_file_state(&stored).must();
+        local.save_checkpoint("100-before").must();
 
         let canned = CannedCouch {
             changes: Vec::new(),
@@ -4697,7 +4704,7 @@ mod tests {
             IgnoreMatcher::empty(),
         );
 
-        let report = engine.sync().await.expect("sync unchanged tree");
+        let report = engine.sync().await.must_with("sync unchanged tree");
         assert_eq!(report.uploaded.0, 0);
         assert_eq!(report.downloaded.0, 0);
         assert_eq!(report.conflicts, 0);
@@ -4721,7 +4728,7 @@ mod tests {
 
         // A second sync over the exact same tree still does not re-hash on
         // Unix (and re-hashes once more on platforms without change evidence).
-        let report2 = engine.sync().await.expect("second sync unchanged tree");
+        let report2 = engine.sync().await.must_with("second sync unchanged tree");
         assert_eq!(report2.uploaded.0, 0);
         assert_eq!(report2.downloaded.0, 0);
         assert_eq!(report2.conflicts, 0);
@@ -4739,7 +4746,7 @@ mod tests {
         );
 
         // Observables unchanged: couch_rev, last_sync_at, and hash preserved.
-        let final_state = engine.get_file_state("keep.txt").await.unwrap().unwrap();
+        let final_state = engine.get_file_state("keep.txt").await.must().must();
         assert_eq!(
             final_state.couch_rev.map(|r| r.to_string()),
             Some("1-abc".to_string())
@@ -4752,8 +4759,8 @@ mod tests {
 
     #[tokio::test]
     async fn bytes_hash_matches_file_hash_for_equivalent_content() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
         let file_path = root.as_path().join("content.bin");
 
         // Representative content: empty, small text, binary, and content large
@@ -4765,11 +4772,11 @@ mod tests {
             &[0x07u8; 20_000][..],
         ];
         for content in cases {
-            std::fs::write(&file_path, content).unwrap();
-            let bytes = std::fs::read(&file_path).unwrap();
+            std::fs::write(&file_path, content).must();
+            let bytes = std::fs::read(&file_path).must();
             assert_eq!(
                 compute_bytes_hash(&bytes),
-                compute_file_hash(&file_path).unwrap(),
+                compute_file_hash(&file_path).must(),
                 "hash of a file and of its read bytes must match for {} bytes",
                 content.len()
             );
@@ -4778,10 +4785,10 @@ mod tests {
 
     #[tokio::test]
     async fn upload_saved_hash_matches_transferred_content_buffer() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
         let content: Vec<u8> = b"upload content bytes".to_vec();
-        std::fs::write(root.as_path().join("up.txt"), &content).unwrap();
+        std::fs::write(root.as_path().join("up.txt"), &content).must();
 
         let local = test_local_db();
         let engine = SyncEngine::with_ignore(
@@ -4794,15 +4801,15 @@ mod tests {
         let (bytes_sent, _rev) = engine
             .upload_local_file("up.txt", "prefix/up.txt", &ExpectedRemote::Force)
             .await
-            .expect("upload should succeed");
+            .must_with("upload should succeed");
 
         assert_eq!(bytes_sent, content.len(), "all content bytes uploaded");
 
         let state = engine
             .get_file_state("up.txt")
             .await
-            .unwrap()
-            .expect("upload should save a FileState");
+            .must()
+            .must_with("upload should save a FileState");
         assert_eq!(
             state.hash,
             compute_bytes_hash(&content),
@@ -4826,9 +4833,9 @@ mod tests {
     async fn upload_rejects_concurrent_remote_edit_between_plan_and_save() {
         // Planned at rev 1-abc; a concurrent writer moved the remote to 2-def
         // before the metadata save. Publication must be rejected, not overwrite.
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
-        std::fs::write(root.as_path().join("up.txt"), b"local content").unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
+        std::fs::write(root.as_path().join("up.txt"), b"local content").must();
 
         let remote_path = "prefix/up.txt";
         let canned = CannedCouch {
@@ -4853,7 +4860,7 @@ mod tests {
                 &ExpectedRemote::At("1-abc".to_string()),
             )
             .await
-            .expect_err("a concurrent remote edit must reject the upload");
+            .must_err_with("a concurrent remote edit must reject the upload");
         let msg = err.to_string();
         assert!(
             msg.contains("concurrent remote change detected"),
@@ -4872,9 +4879,9 @@ mod tests {
     async fn upload_rejects_remote_creation_race() {
         // Planned as a create (remote absent); a concurrent writer created the
         // doc before the metadata save. Must not overwrite the new doc.
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
-        std::fs::write(root.as_path().join("up.txt"), b"local content").unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
+        std::fs::write(root.as_path().join("up.txt"), b"local content").must();
 
         let remote_path = "prefix/up.txt";
         let canned = CannedCouch {
@@ -4895,7 +4902,7 @@ mod tests {
         let err = engine
             .upload_local_file("up.txt", remote_path, &ExpectedRemote::Absent)
             .await
-            .expect_err("a concurrent remote creation must reject the upload");
+            .must_err_with("a concurrent remote creation must reject the upload");
         let msg = err.to_string();
         assert!(
             msg.contains("concurrent remote creation detected"),
@@ -4909,9 +4916,9 @@ mod tests {
         // Planned at 1-abc and the remote is still at 1-abc: authorized, the
         // overwrite proceeds. The old chunk is left in place (not deleted) so a
         // document sharing it stays readable; chunk collection is a follow-on GC.
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
-        std::fs::write(root.as_path().join("up.txt"), b"local content").unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
+        std::fs::write(root.as_path().join("up.txt"), b"local content").must();
 
         let remote_path = "prefix/up.txt";
         let canned = CannedCouch {
@@ -4936,7 +4943,7 @@ mod tests {
                 &ExpectedRemote::At("1-abc".to_string()),
             )
             .await
-            .expect("a matching revision authorizes the overwrite");
+            .must_with("a matching revision authorizes the overwrite");
         assert_eq!(bytes, b"local content".len());
         assert_eq!(rev, Some("1-abc".to_string()));
         // chunk upload + save only; old chunks are NOT deleted (shared-safe).
@@ -4949,8 +4956,8 @@ mod tests {
         // collector, and enabling it must invoke it once per non-dry-run cycle
         // without failing the sync (reachable content is never at risk because
         // the collector only touches unreferenced chunks).
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
 
         // Disabled (default): the collector is not invoked.
         let mut engine = SyncEngine::with_ignore(
@@ -4959,7 +4966,10 @@ mod tests {
             root.clone(),
             IgnoreMatcher::empty(),
         );
-        let report = engine.sync().await.expect("sync with collection disabled");
+        let report = engine
+            .sync()
+            .await
+            .must_with("sync with collection disabled");
         assert_eq!(report.errors, [] as [String; 0]);
         assert_eq!(
             engine.couchdb.test_write_calls(),
@@ -4976,7 +4986,10 @@ mod tests {
             IgnoreMatcher::empty(),
         )
         .with_orphan_chunk_collection(Some(std::time::Duration::from_mins(5)), 100);
-        let report = engine.sync().await.expect("sync with collection enabled");
+        let report = engine
+            .sync()
+            .await
+            .must_with("sync with collection enabled");
         assert_eq!(report.errors, [] as [String; 0]);
         assert_eq!(
             engine.couchdb.test_write_calls(),
@@ -4989,9 +5002,9 @@ mod tests {
     async fn upload_force_overwrite_bypasses_rev_check() {
         // Explicit force (keep-local resolution / remote rebuild) must still
         // overwrite regardless of the current remote revision.
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
-        std::fs::write(root.as_path().join("up.txt"), b"local content").unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
+        std::fs::write(root.as_path().join("up.txt"), b"local content").must();
 
         let remote_path = "prefix/up.txt";
         let canned = CannedCouch {
@@ -5012,7 +5025,7 @@ mod tests {
         let (bytes, rev) = engine
             .upload_local_file("up.txt", remote_path, &ExpectedRemote::Force)
             .await
-            .expect("explicit force overwrites any remote revision");
+            .must_with("explicit force overwrites any remote revision");
         assert_eq!(bytes, b"local content".len());
         assert_eq!(rev, Some("9-zzz".to_string()));
         // chunk upload + save only; old chunks are NOT deleted (shared-safe).
@@ -5035,8 +5048,8 @@ mod tests {
         std::thread::JoinHandle<()>,
         std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind stateful couch");
-        let addr = listener.local_addr().expect("stateful couch addr");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").must_with("bind stateful couch");
+        let addr = listener.local_addr().must_with("stateful couch addr");
         let base_db_url = format!("http://{addr}/test_db");
         let shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let shutdown_thread = shutdown.clone();
@@ -5046,13 +5059,13 @@ mod tests {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
-                .expect("stateful couch runtime");
+                .must_with("stateful couch runtime");
             runtime.block_on(async move {
                 listener
                     .set_nonblocking(true)
-                    .expect("set stateful couch nonblocking");
+                    .must_with("set stateful couch nonblocking");
                 let listener =
-                    tokio::net::TcpListener::from_std(listener).expect("stateful couch tokio listener");
+                    tokio::net::TcpListener::from_std(listener).must_with("stateful couch tokio listener");
                 let mut connections = tokio::task::JoinSet::new();
                 loop {
                     if shutdown_thread.load(std::sync::atomic::Ordering::SeqCst) {
@@ -5073,7 +5086,7 @@ mod tests {
                             });
                             connections.spawn(async move {
                                 let io = hyper_util::rt::TokioIo::new(stream);
-                                let _ = hyper::server::conn::http1::Builder::new()
+                                let _ignored = hyper::server::conn::http1::Builder::new()
                                     .serve_connection(io, service)
                                     .await;
                             });
@@ -5092,10 +5105,6 @@ mod tests {
     /// in-memory store. `PUT` upserts the JSON body; `GET` returns it (or 404);
     /// `DELETE` removes it (or fails with 500 when `fail_delete` is
     /// [`DeleteMode::Fail`]).
-    #[allow(
-        clippy::unused_async,
-        reason = "the hyper service closure awaits this handler, so it must return a future even though its body performs no awaits"
-    )]
     async fn handle_stateful_couch_req(
         req: hyper::Request<hyper::body::Incoming>,
         store: std::sync::Arc<parking_lot::Mutex<HashMap<String, serde_json::Value>>>,
@@ -5112,9 +5121,9 @@ mod tests {
         match (parts.method, id.as_str()) {
             (hyper::Method::PUT, id) if !id.is_empty() => {
                 use http_body_util::BodyExt;
-                let bytes = body.collect().await.expect("collect body").to_bytes();
+                let bytes = body.collect().await.must_with("collect body").to_bytes();
                 let value: serde_json::Value =
-                    serde_json::from_slice(&bytes).expect("parse stored doc");
+                    serde_json::from_slice(&bytes).must_with("parse stored doc");
                 store.lock().insert(id.to_string(), value);
                 *response.body_mut() = http_body_util::Full::new(hyper::body::Bytes::from(
                     format!(r#"{{"ok":true,"id":"{id}","rev":"1-abc"}}"#),
@@ -5124,7 +5133,7 @@ mod tests {
                 let value = store.lock().get(id).cloned();
                 if let Some(value) = value {
                     *response.body_mut() = http_body_util::Full::new(hyper::body::Bytes::from(
-                        serde_json::to_string(&value).expect("serialize stored doc"),
+                        serde_json::to_string(&value).must_with("serialize stored doc"),
                     ));
                 } else {
                     *response.status_mut() = hyper::StatusCode::NOT_FOUND;
@@ -5171,8 +5180,8 @@ mod tests {
         doc_b.children = vec![shared_chunk_id.to_string()];
 
         let mut seed = HashMap::new();
-        seed.insert("docA".to_string(), serde_json::to_value(&doc_a).unwrap());
-        seed.insert("docB".to_string(), serde_json::to_value(&doc_b).unwrap());
+        seed.insert("docA".to_string(), serde_json::to_value(&doc_a).must());
+        seed.insert("docB".to_string(), serde_json::to_value(&doc_b).must());
         let shared_chunk = ChunkDoc {
             id: shared_chunk_id.to_string(),
             rev: Some("1-ccc".to_string()),
@@ -5183,15 +5192,15 @@ mod tests {
         };
         seed.insert(
             shared_chunk_id.to_string(),
-            serde_json::to_value(&shared_chunk).unwrap(),
+            serde_json::to_value(&shared_chunk).must(),
         );
 
         // Best-effort cleanup failures are injected: a DELETE on any chunk fails.
         let (base_db_url, server, shutdown) = spawn_stateful_couch(seed, DeleteMode::Fail);
 
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
-        std::fs::write(root.as_path().join("docA"), b"bbbbb").unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
+        std::fs::write(root.as_path().join("docA"), b"bbbbb").must();
         let local = test_local_db();
         let engine = SyncEngine::with_ignore(
             CouchDb::for_test_at(&base_db_url, ""),
@@ -5205,7 +5214,7 @@ mod tests {
         let (bytes, rev) = engine
             .upload_local_file("docA", "docA", &ExpectedRemote::At("1-aaa".to_string()))
             .await
-            .expect("overwrite of a matching rev must succeed");
+            .must_with("overwrite of a matching rev must succeed");
         assert_eq!(bytes, b"bbbbb".len());
         assert!(rev.is_some(), "overwrite must return the new revision");
 
@@ -5214,7 +5223,7 @@ mod tests {
             .couchdb
             .get_file_content("docB")
             .await
-            .expect("docB must remain readable");
+            .must_with("docB must remain readable");
         assert_eq!(
             b_content, b"aaaaa",
             "docB must still resolve the shared chunk after docA is overwritten"
@@ -5225,7 +5234,7 @@ mod tests {
             .couchdb
             .get_file_content("docA")
             .await
-            .expect("docA must be readable after overwrite");
+            .must_with("docA must be readable after overwrite");
         assert_eq!(a_content, b"bbbbb");
 
         // Successful publication is recorded even though best-effort cleanup
@@ -5233,12 +5242,12 @@ mod tests {
         let state = engine
             .get_file_state("docA")
             .await
-            .unwrap()
-            .expect("docA's published state must be recorded");
+            .must()
+            .must_with("docA's published state must be recorded");
         assert_eq!(state.hash, compute_bytes_hash(b"bbbbb"));
 
         shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
-        server.join().expect("stateful couch join");
+        server.join().must_with("stateful couch join");
     }
 
     #[tokio::test]
@@ -5247,19 +5256,19 @@ mod tests {
         // remote doc is at 2-def by the time the upload runs. The upload is
         // rejected (recorded as an error) and the concurrent remote edit is
         // preserved instead of overwritten.
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
-        std::fs::write(root.as_path().join("b.txt"), b"local content").unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
+        std::fs::write(root.as_path().join("b.txt"), b"local content").must();
 
         let remote_path = "prefix/b.txt";
         // Triage sees a remote change at rev 1-abc and a stored state matching
         // it, so it plans a conditional overwrite against 1-abc.
         let local = test_local_db();
         seed_file_state(&local, "b.txt", "localhash", 13);
-        let mut stored = local.get_file_state("b.txt").unwrap().unwrap();
-        stored.couch_rev = Some(CouchRev::new("1-abc").unwrap());
+        let mut stored = local.get_file_state("b.txt").must().must();
+        stored.couch_rev = Some(CouchRev::new("1-abc").must());
         stored.last_sync_at = Utc::now() - Duration::days(1);
-        local.save_file_state(&stored).unwrap();
+        local.save_file_state(&stored).must();
 
         let canned = CannedCouch {
             changes: vec![Change::remote_modified(
@@ -5284,7 +5293,10 @@ mod tests {
             IgnoreMatcher::empty(),
         );
 
-        let report = engine.sync().await.expect("sync with a racing remote edit");
+        let report = engine
+            .sync()
+            .await
+            .must_with("sync with a racing remote edit");
 
         assert!(
             !report.errors.is_empty(),
@@ -5305,9 +5317,9 @@ mod tests {
         // End-to-end: triage plans a create (remote absent in the change feed),
         // but a concurrent writer created the doc before the upload runs. The
         // create is rejected instead of overwriting the new remote doc.
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
-        std::fs::write(root.as_path().join("new.txt"), b"local content").unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
+        std::fs::write(root.as_path().join("new.txt"), b"local content").must();
 
         let remote_path = "prefix/new.txt";
         let canned = CannedCouch {
@@ -5331,7 +5343,7 @@ mod tests {
         let report = engine
             .sync()
             .await
-            .expect("sync with a racing remote create");
+            .must_with("sync with a racing remote create");
 
         assert!(
             !report.errors.is_empty(),
@@ -5349,8 +5361,8 @@ mod tests {
 
     #[tokio::test]
     async fn download_saved_hash_matches_transferred_content_buffer() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
         let content: Vec<u8> = b"downloaded content bytes".to_vec();
         let remote_path = "prefix/dl.txt";
 
@@ -5383,16 +5395,16 @@ mod tests {
                 LocalEditKind::Preserve,
             )
             .await
-            .expect("download should succeed")
-            .expect("download should write content");
+            .must_with("download should succeed")
+            .must_with("download should write content");
 
         assert_eq!(bytes_written, content.len(), "all content bytes written");
 
         let state = engine
             .get_file_state("dl.txt")
             .await
-            .unwrap()
-            .expect("download should save a FileState");
+            .must()
+            .must_with("download should save a FileState");
         assert_eq!(
             state.hash,
             compute_bytes_hash(&content),
@@ -5406,14 +5418,14 @@ mod tests {
         // Regression for #2898: a failed content fetch must propagate as an
         // error instead of being swallowed into an empty-file write plus
         // synced state (which would silently truncate a valid local file).
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
 
         // Scenario A: existing valid local file with tracked state. The failed
         // content fetch must surface as an error and leave file + state intact.
         let remote_path = "prefix/err.txt";
         let local_path = "err.txt";
-        std::fs::write(root.as_path().join(local_path), "original-content").unwrap();
+        std::fs::write(root.as_path().join(local_path), "original-content").must();
 
         let mut remote_doc = FileDoc::new(remote_path.to_string(), String::new(), 16);
         remote_doc.rev = Some("1-abc".to_string());
@@ -5426,9 +5438,9 @@ mod tests {
             16,
             Utc::now() - Duration::days(1),
         );
-        stored.couch_rev = Some(CouchRev::new("1-abc").unwrap());
+        stored.couch_rev = Some(CouchRev::new("1-abc").must());
         stored.last_sync_at = Utc::now() - Duration::days(1);
-        local_a.save_file_state(&stored).unwrap();
+        local_a.save_file_state(&stored).must();
 
         let canned_a = CannedCouch {
             changes: Vec::new(),
@@ -5453,21 +5465,21 @@ mod tests {
                 LocalEditKind::Preserve,
             )
             .await
-            .expect_err("content fetch failure should propagate as Err");
+            .must_err_with("content fetch failure should propagate as Err");
         assert!(
             format!("{err:#}").contains("failed to fetch content"),
             "error should identify the failed content fetch: {err:#}"
         );
         assert_eq!(
-            std::fs::read(root.as_path().join(local_path)).unwrap(),
+            std::fs::read(root.as_path().join(local_path)).must(),
             b"original-content",
             "failed content fetch must not truncate the existing local file"
         );
         let stored = engine_a
             .get_file_state(local_path)
             .await
-            .unwrap()
-            .expect("seeded state must still be present");
+            .must()
+            .must_with("seeded state must still be present");
         assert_eq!(
             stored.couch_rev.map(|r| r.to_string()),
             Some("1-abc".to_string()),
@@ -5506,17 +5518,13 @@ mod tests {
                 LocalEditKind::Preserve,
             )
             .await
-            .expect_err("content fetch failure should propagate as Err");
+            .must_err_with("content fetch failure should propagate as Err");
         assert!(
             !root.as_path().join(local_path2).exists(),
             "failed content fetch must not create an empty local file"
         );
         assert!(
-            engine_b
-                .get_file_state(local_path2)
-                .await
-                .unwrap()
-                .is_none(),
+            engine_b.get_file_state(local_path2).await.must().is_none(),
             "failed content fetch must not save any FileState"
         );
     }
@@ -5527,8 +5535,8 @@ mod tests {
         // content, not a fetch failure. It must keep writing an empty local
         // file and saving synced state (behavior preserved from before the
         // error-propagation fix).
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
 
         let remote_path = "prefix/empty.txt";
         let mut remote_doc = FileDoc::new(remote_path.to_string(), String::new(), 0);
@@ -5560,20 +5568,20 @@ mod tests {
                 LocalEditKind::Preserve,
             )
             .await
-            .expect("empty-content download should succeed")
-            .expect("empty-content download should write a file");
+            .must_with("empty-content download should succeed")
+            .must_with("empty-content download should write a file");
 
         assert_eq!(bytes, 0, "empty-content download should write 0 bytes");
         assert_eq!(
-            std::fs::read(root.as_path().join("empty.txt")).unwrap(),
+            std::fs::read(root.as_path().join("empty.txt")).must(),
             b"",
             "empty-content document must still produce an empty local file"
         );
         let stored = engine
             .get_file_state("empty.txt")
             .await
-            .unwrap()
-            .expect("empty-content download should save FileState");
+            .must()
+            .must_with("empty-content download should save FileState");
         assert_eq!(
             stored.size, 0,
             "empty-content FileState should record size 0"
@@ -5585,8 +5593,8 @@ mod tests {
         // Guard for #3624: when the remote doc records a content hash, a
         // download whose bytes do not match it must fail the file — no corrupt
         // local copy written, no sync state saved.
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
 
         let remote_path = "prefix/corrupt.txt";
         let mut remote_doc = FileDoc::new(remote_path.to_string(), "stored-remote-hash".into(), 3);
@@ -5618,18 +5626,14 @@ mod tests {
                 LocalEditKind::Preserve,
             )
             .await
-            .expect_err("hash mismatch must fail the download");
+            .must_err_with("hash mismatch must fail the download");
 
         assert!(
             !root.as_path().join("corrupt.txt").exists(),
             "hash mismatch must not write a corrupt local file"
         );
         assert!(
-            engine
-                .get_file_state("corrupt.txt")
-                .await
-                .unwrap()
-                .is_none(),
+            engine.get_file_state("corrupt.txt").await.must().is_none(),
             "hash mismatch must not save any FileState"
         );
     }
@@ -5638,8 +5642,8 @@ mod tests {
     async fn download_remote_file_succeeds_when_hash_matches() {
         // A download whose bytes match the stored remote hash must succeed and
         // save sync state (verification must not break the healthy path).
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
 
         let remote_path = "prefix/good.txt";
         let content = b"hello world";
@@ -5678,20 +5682,20 @@ mod tests {
                 LocalEditKind::Preserve,
             )
             .await
-            .expect("matching hash download should succeed")
-            .expect("matching hash download should write a file");
+            .must_with("matching hash download should succeed")
+            .must_with("matching hash download should write a file");
 
         assert_eq!(bytes, content.len());
         assert_eq!(
-            std::fs::read(root.as_path().join("good.txt")).unwrap(),
+            std::fs::read(root.as_path().join("good.txt")).must(),
             content,
             "matching-hash download must write the correct bytes"
         );
         let stored = engine
             .get_file_state("good.txt")
             .await
-            .unwrap()
-            .expect("matching-hash download should save FileState");
+            .must()
+            .must_with("matching-hash download should save FileState");
         assert_eq!(
             stored.hash, stored_hash,
             "FileState hash must equal the verified remote hash"
@@ -5729,11 +5733,11 @@ mod tests {
         let mut seed = HashMap::new();
         seed.insert(
             "ghost.txt".to_string(),
-            serde_json::to_value(stateful_doc("ghost.txt", 123, vec![])).unwrap(),
+            serde_json::to_value(stateful_doc("ghost.txt", 123, vec![])).must(),
         );
         let (base_db_url, server, shutdown) = spawn_stateful_couch(seed, DeleteMode::Succeed);
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
         let engine = SyncEngine::with_ignore(
             CouchDb::for_test_at(&base_db_url, ""),
             test_local_db(),
@@ -5750,10 +5754,10 @@ mod tests {
             )
             .await;
         shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
-        server.join().expect("stateful couch server join");
+        server.join().must_with("stateful couch server join");
 
         let err = result
-            .expect_err("a declared-nonempty file with no chunks must fail the download")
+            .must_err_with("a declared-nonempty file with no chunks must fail the download")
             .to_string();
         assert!(
             err.contains("no chunks"),
@@ -5764,7 +5768,7 @@ mod tests {
             "failed download must not write an empty local file"
         );
         assert!(
-            engine.get_file_state("ghost.txt").await.unwrap().is_none(),
+            engine.get_file_state("ghost.txt").await.must().is_none(),
             "failed download must not save FileState"
         );
     }
@@ -5775,19 +5779,19 @@ mod tests {
         let mut seed = HashMap::new();
         seed.insert(
             "trunc.txt".to_string(),
-            serde_json::to_value(stateful_doc("trunc.txt", 10, vec!["h:c1", "h:c2"])).unwrap(),
+            serde_json::to_value(stateful_doc("trunc.txt", 10, vec!["h:c1", "h:c2"])).must(),
         );
         seed.insert(
             "h:c1".to_string(),
-            serde_json::to_value(stateful_chunk("h:c1", b"abc")).unwrap(),
+            serde_json::to_value(stateful_chunk("h:c1", b"abc")).must(),
         );
         seed.insert(
             "h:c2".to_string(),
-            serde_json::to_value(stateful_chunk("h:c2", b"def")).unwrap(),
+            serde_json::to_value(stateful_chunk("h:c2", b"def")).must(),
         );
         let (base_db_url, server, shutdown) = spawn_stateful_couch(seed, DeleteMode::Succeed);
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
         let engine = SyncEngine::with_ignore(
             CouchDb::for_test_at(&base_db_url, ""),
             test_local_db(),
@@ -5804,17 +5808,17 @@ mod tests {
             )
             .await;
         shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
-        server.join().expect("stateful couch server join");
+        server.join().must_with("stateful couch server join");
 
         let err = result
-            .expect_err("truncated bytes must fail the download via the size mismatch")
+            .must_err_with("truncated bytes must fail the download via the size mismatch")
             .to_string();
         assert!(
             err.contains("size mismatch") && err.contains("10") && err.contains('6'),
             "error must name expected/downloaded sizes: {err}"
         );
         assert!(!root.as_path().join("trunc.txt").exists());
-        assert!(engine.get_file_state("trunc.txt").await.unwrap().is_none());
+        assert!(engine.get_file_state("trunc.txt").await.must().is_none());
     }
 
     #[tokio::test]
@@ -5822,14 +5826,14 @@ mod tests {
         let mut seed = HashMap::new();
         seed.insert(
             "wt.txt".to_string(),
-            serde_json::to_value(stateful_doc("wt.txt", 3, vec!["h:c1"])).unwrap(),
+            serde_json::to_value(stateful_doc("wt.txt", 3, vec!["h:c1"])).must(),
         );
         let mut bad = stateful_chunk("h:c1", b"abc");
         bad.doc_type = DocType::Plain;
-        seed.insert("h:c1".to_string(), serde_json::to_value(bad).unwrap());
+        seed.insert("h:c1".to_string(), serde_json::to_value(bad).must());
         let (base_db_url, server, shutdown) = spawn_stateful_couch(seed, DeleteMode::Succeed);
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
         let engine = SyncEngine::with_ignore(
             CouchDb::for_test_at(&base_db_url, ""),
             test_local_db(),
@@ -5846,17 +5850,17 @@ mod tests {
             )
             .await;
         shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
-        server.join().expect("stateful couch server join");
+        server.join().must_with("stateful couch server join");
 
         let err = result
-            .expect_err("a wrong-type chunk record must fail the download")
+            .must_err_with("a wrong-type chunk record must fail the download")
             .to_string();
         assert!(
             err.contains("non-leaf"),
             "error must name the wrong chunk type: {err}"
         );
         assert!(!root.as_path().join("wt.txt").exists());
-        assert!(engine.get_file_state("wt.txt").await.unwrap().is_none());
+        assert!(engine.get_file_state("wt.txt").await.must().is_none());
     }
 
     #[tokio::test]
@@ -5864,15 +5868,15 @@ mod tests {
         let mut seed = HashMap::new();
         seed.insert(
             "dup.txt".to_string(),
-            serde_json::to_value(stateful_doc("dup.txt", 3, vec!["h:c1", "h:c1"])).unwrap(),
+            serde_json::to_value(stateful_doc("dup.txt", 3, vec!["h:c1", "h:c1"])).must(),
         );
         seed.insert(
             "h:c1".to_string(),
-            serde_json::to_value(stateful_chunk("h:c1", b"abc")).unwrap(),
+            serde_json::to_value(stateful_chunk("h:c1", b"abc")).must(),
         );
         let (base_db_url, server, shutdown) = spawn_stateful_couch(seed, DeleteMode::Succeed);
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
         let engine = SyncEngine::with_ignore(
             CouchDb::for_test_at(&base_db_url, ""),
             test_local_db(),
@@ -5889,17 +5893,17 @@ mod tests {
             )
             .await;
         shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
-        server.join().expect("stateful couch server join");
+        server.join().must_with("stateful couch server join");
 
         let err = result
-            .expect_err("a duplicate chunk id must fail the download")
+            .must_err_with("a duplicate chunk id must fail the download")
             .to_string();
         assert!(
             err.contains("Duplicate chunk"),
             "error must name the duplicate chunk: {err}"
         );
         assert!(!root.as_path().join("dup.txt").exists());
-        assert!(engine.get_file_state("dup.txt").await.unwrap().is_none());
+        assert!(engine.get_file_state("dup.txt").await.must().is_none());
     }
 
     #[tokio::test]
@@ -5907,11 +5911,11 @@ mod tests {
         let mut seed = HashMap::new();
         seed.insert(
             "empty.txt".to_string(),
-            serde_json::to_value(stateful_doc("empty.txt", 0, vec![])).unwrap(),
+            serde_json::to_value(stateful_doc("empty.txt", 0, vec![])).must(),
         );
         let (base_db_url, server, shutdown) = spawn_stateful_couch(seed, DeleteMode::Succeed);
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
         let engine = SyncEngine::with_ignore(
             CouchDb::for_test_at(&base_db_url, ""),
             test_local_db(),
@@ -5927,22 +5931,22 @@ mod tests {
                 LocalEditKind::Preserve,
             )
             .await
-            .expect("zero-length download should succeed")
-            .expect("zero-length download should write a file");
+            .must_with("zero-length download should succeed")
+            .must_with("zero-length download should write a file");
         shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
-        server.join().expect("stateful couch server join");
+        server.join().must_with("stateful couch server join");
 
         assert_eq!(bytes, 0, "zero-length download should write 0 bytes");
         assert_eq!(
-            std::fs::read(root.as_path().join("empty.txt")).unwrap(),
+            std::fs::read(root.as_path().join("empty.txt")).must(),
             b"",
             "zero-length doc must produce an empty local file"
         );
         let stored = engine
             .get_file_state("empty.txt")
             .await
-            .unwrap()
-            .expect("zero-length download should save FileState");
+            .must()
+            .must_with("zero-length download should save FileState");
         assert_eq!(stored.size, 0);
     }
 
@@ -5953,10 +5957,10 @@ mod tests {
         let mut doc = stateful_doc("gone.txt", 0, vec![]);
         doc.deleted = true;
         let mut seed = HashMap::new();
-        seed.insert("gone.txt".to_string(), serde_json::to_value(doc).unwrap());
+        seed.insert("gone.txt".to_string(), serde_json::to_value(doc).must());
         let (base_db_url, server, shutdown) = spawn_stateful_couch(seed, DeleteMode::Succeed);
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
         let engine = SyncEngine::with_ignore(
             CouchDb::for_test_at(&base_db_url, ""),
             test_local_db(),
@@ -5972,9 +5976,9 @@ mod tests {
                 LocalEditKind::Preserve,
             )
             .await
-            .expect("a deleted doc must not error");
+            .must_with("a deleted doc must not error");
         shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
-        server.join().expect("stateful couch server join");
+        server.join().must_with("stateful couch server join");
 
         assert!(
             result.is_none(),
@@ -5984,7 +5988,7 @@ mod tests {
             !root.as_path().join("gone.txt").exists(),
             "a deleted doc must not be materialized locally"
         );
-        assert!(engine.get_file_state("gone.txt").await.unwrap().is_none());
+        assert!(engine.get_file_state("gone.txt").await.must().is_none());
     }
 
     // ── Configured file-size limits (#6358) ────────────────────────────────
@@ -5994,13 +5998,13 @@ mod tests {
     /// skipped file must never become a deletion candidate on a later sync.
     #[tokio::test]
     async fn sync_skips_oversized_local_upload_and_never_becomes_deletion_candidate() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
         // 6 bytes > limit 5.
-        std::fs::write(root.as_path().join("big.txt"), b"123456").unwrap();
+        std::fs::write(root.as_path().join("big.txt"), b"123456").must();
 
         let local = test_local_db();
-        local.save_checkpoint("100-before").unwrap();
+        local.save_checkpoint("100-before").must();
         let mut engine = SyncEngine::with_ignore(
             test_canned_couch("prefix/", CannedCouch::default()),
             local,
@@ -6009,7 +6013,10 @@ mod tests {
         )
         .with_max_file_size(Some(5));
 
-        let report = engine.sync().await.expect("sync with oversized local file");
+        let report = engine
+            .sync()
+            .await
+            .must_with("sync with oversized local file");
         assert_eq!(report.uploaded.0, 0, "oversized file must not be uploaded");
         assert!(
             report
@@ -6020,15 +6027,18 @@ mod tests {
             report.errors
         );
         assert!(
-            engine.get_file_state("big.txt").await.unwrap().is_none(),
+            engine.get_file_state("big.txt").await.must().is_none(),
             "oversized skipped file must never be recorded as synced state"
         );
 
         // Now the local file is deleted; because it was never synced, its
         // deletion must not propagate to remote (it never became a deletion
         // candidate).
-        std::fs::remove_file(root.as_path().join("big.txt")).unwrap();
-        let report2 = engine.sync().await.expect("second sync after local delete");
+        std::fs::remove_file(root.as_path().join("big.txt")).must();
+        let report2 = engine
+            .sync()
+            .await
+            .must_with("second sync after local delete");
         assert_eq!(
             report2.deleted_remote, 0,
             "skipped oversized file must not become a deletion candidate"
@@ -6040,8 +6050,8 @@ mod tests {
     /// any allocation/transfer, write nothing locally, and save no state.
     #[tokio::test]
     async fn sync_skips_oversized_remote_download() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
 
         let remote_path = "prefix/big.txt";
         let mut remote_doc = FileDoc::new(remote_path.to_string(), String::new(), 200);
@@ -6062,7 +6072,7 @@ mod tests {
             ..CannedCouch::default()
         };
         let local = test_local_db();
-        local.save_checkpoint("100-before").unwrap();
+        local.save_checkpoint("100-before").must();
         let mut engine = SyncEngine::with_ignore(
             test_canned_couch("prefix/", canned),
             local,
@@ -6074,7 +6084,7 @@ mod tests {
         let report = engine
             .sync()
             .await
-            .expect("sync with oversized remote file");
+            .must_with("sync with oversized remote file");
         assert_eq!(
             report.downloaded.0, 0,
             "oversized remote file must not be downloaded"
@@ -6092,7 +6102,7 @@ mod tests {
             "oversized remote file must not be written locally"
         );
         assert!(
-            engine.get_file_state("big.txt").await.unwrap().is_none(),
+            engine.get_file_state("big.txt").await.must().is_none(),
             "oversized remote file must not save sync state"
         );
     }
@@ -6102,9 +6112,9 @@ mod tests {
     /// is uploaded, with zero `CouchDB` writes.
     #[tokio::test]
     async fn upload_rejects_oversized_file_before_allocation() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
-        std::fs::write(root.as_path().join("grew.txt"), b"123456").unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
+        std::fs::write(root.as_path().join("grew.txt"), b"123456").must();
 
         let local = test_local_db();
         let engine = SyncEngine::with_ignore(
@@ -6118,7 +6128,7 @@ mod tests {
         let err = engine
             .upload_local_file("grew.txt", "prefix/grew.txt", &ExpectedRemote::Force)
             .await
-            .expect_err("oversized upload must be rejected before allocation");
+            .must_err_with("oversized upload must be rejected before allocation");
         assert!(
             format!("{err:#}").contains("max_file_size"),
             "error must cite the size limit: {err:#}"
@@ -6129,7 +6139,7 @@ mod tests {
             "oversized upload must not read content nor write to CouchDB"
         );
         assert!(
-            engine.get_file_state("grew.txt").await.unwrap().is_none(),
+            engine.get_file_state("grew.txt").await.must().is_none(),
             "rejected upload must not save sync state"
         );
     }
@@ -6138,8 +6148,8 @@ mod tests {
     /// metadata alone, before any content is fetched/allocated.
     #[tokio::test]
     async fn download_rejects_malicious_oversized_remote_metadata_before_allocation() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
 
         let remote_path = "prefix/huge.txt";
         let mut remote_doc = FileDoc::new(remote_path.to_string(), String::new(), 1_000_000_000);
@@ -6171,7 +6181,7 @@ mod tests {
                 LocalEditKind::Preserve,
             )
             .await
-            .expect_err("oversized remote metadata must be rejected");
+            .must_err_with("oversized remote metadata must be rejected");
         let msg = format!("{err:#}");
         assert!(
             msg.contains("max_file_size") && msg.contains("1000000000"),
@@ -6187,9 +6197,9 @@ mod tests {
     /// inclusive).
     #[tokio::test]
     async fn upload_at_limit_succeeds() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
-        std::fs::write(root.as_path().join("at.txt"), b"12345").unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
+        std::fs::write(root.as_path().join("at.txt"), b"12345").must();
 
         let local = test_local_db();
         let engine = SyncEngine::with_ignore(
@@ -6203,7 +6213,7 @@ mod tests {
         let (bytes, _rev) = engine
             .upload_local_file("at.txt", "prefix/at.txt", &ExpectedRemote::Force)
             .await
-            .expect("a file exactly at the limit must upload");
+            .must_with("a file exactly at the limit must upload");
         assert_eq!(bytes, 5);
     }
 
@@ -6211,11 +6221,11 @@ mod tests {
     /// would exceed a bounded default.
     #[tokio::test]
     async fn unlimited_engine_transfers_oversized_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
         // 20 bytes — would exceed any small bounded default but is fine when
         // the engine carries no limit (max_file_size = None / config 0).
-        std::fs::write(root.as_path().join("unlimited.txt"), b"x".repeat(20)).unwrap();
+        std::fs::write(root.as_path().join("unlimited.txt"), b"x".repeat(20)).must();
 
         let local = test_local_db();
         let engine = SyncEngine::with_ignore(
@@ -6232,7 +6242,7 @@ mod tests {
                 &ExpectedRemote::Force,
             )
             .await
-            .expect("an unlimited engine must transfer the file");
+            .must_with("an unlimited engine must transfer the file");
         assert_eq!(bytes, 20);
     }
 
@@ -6241,16 +6251,16 @@ mod tests {
     /// applied as a single file.
     #[tokio::test]
     async fn is_directory_scoped_created_directory_is_true() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
-        std::fs::create_dir_all(root.as_path().join("moved")).unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
+        std::fs::create_dir_all(root.as_path().join("moved")).must();
 
         let engine = SyncEngine::new(test_couchdb(), test_local_db(), root);
         assert!(
             engine
                 .is_directory_scoped(&Change::local_created("moved".into(), String::new(), 0))
                 .await
-                .unwrap(),
+                .must(),
             "a created directory must be directory-scoped"
         );
     }
@@ -6259,16 +6269,16 @@ mod tests {
     /// single-file event and must not be routed to reconciliation.
     #[tokio::test]
     async fn is_directory_scoped_created_file_is_false() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
-        std::fs::write(root.as_path().join("f.txt"), b"content").unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
+        std::fs::write(root.as_path().join("f.txt"), b"content").must();
 
         let engine = SyncEngine::new(test_couchdb(), test_local_db(), root);
         assert!(
             !engine
                 .is_directory_scoped(&Change::local_created("f.txt".into(), String::new(), 0))
                 .await
-                .unwrap(),
+                .must(),
             "a created file must not be directory-scoped"
         );
     }
@@ -6276,18 +6286,18 @@ mod tests {
     /// A local delete of a tracked file is a normal single-file event.
     #[tokio::test]
     async fn is_directory_scoped_deleted_tracked_file_is_false() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
         let local = test_local_db();
         let stored = FileState::new("gone.txt".to_string(), "h".to_string(), 3, Utc::now());
-        local.save_file_state(&stored).unwrap();
+        local.save_file_state(&stored).must();
 
         let engine = SyncEngine::new(test_couchdb(), local, root);
         assert!(
             !engine
                 .is_directory_scoped(&Change::local_deleted("gone.txt".into()))
                 .await
-                .unwrap(),
+                .must(),
             "a tracked file delete must not be directory-scoped"
         );
     }
@@ -6296,15 +6306,15 @@ mod tests {
     /// is a directory-scoped event (a directory move-out or delete).
     #[tokio::test]
     async fn is_directory_scoped_deleted_missing_path_is_true() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
 
         let engine = SyncEngine::new(test_couchdb(), test_local_db(), root);
         assert!(
             engine
                 .is_directory_scoped(&Change::local_deleted("moved".into()))
                 .await
-                .unwrap(),
+                .must(),
             "a deleted untracked/missing path must be directory-scoped"
         );
     }
@@ -6314,9 +6324,9 @@ mod tests {
     /// transition converges).
     #[tokio::test]
     async fn download_replaces_empty_local_directory_with_remote_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
-        std::fs::create_dir_all(root.as_path().join("dl.txt")).unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
+        std::fs::create_dir_all(root.as_path().join("dl.txt")).must();
 
         let remote_path = "prefix/dl.txt";
         let content: Vec<u8> = b"file replaces dir".to_vec();
@@ -6348,8 +6358,8 @@ mod tests {
                 LocalEditKind::Preserve,
             )
             .await
-            .expect("download should succeed")
-            .expect("download should write content");
+            .must_with("download should succeed")
+            .must_with("download should write content");
 
         assert_eq!(bytes, content.len());
         assert!(
@@ -6357,7 +6367,7 @@ mod tests {
             "the empty directory must be replaced by the downloaded file"
         );
         assert_eq!(
-            std::fs::read(root.as_path().join("dl.txt")).unwrap(),
+            std::fs::read(root.as_path().join("dl.txt")).must(),
             content,
             "downloaded file must hold the remote content"
         );
@@ -6367,10 +6377,10 @@ mod tests {
     /// the directory and its untracked content, not destroy it.
     #[tokio::test]
     async fn download_preserves_nonempty_local_directory() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
-        std::fs::create_dir_all(root.as_path().join("dl.txt")).unwrap();
-        std::fs::write(root.as_path().join("dl.txt/child.txt"), b"untracked").unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
+        std::fs::create_dir_all(root.as_path().join("dl.txt")).must();
+        std::fs::write(root.as_path().join("dl.txt/child.txt"), b"untracked").must();
 
         let remote_path = "prefix/dl.txt";
         let content: Vec<u8> = b"file replaces dir".to_vec();
@@ -6402,7 +6412,7 @@ mod tests {
                 LocalEditKind::Preserve,
             )
             .await
-            .expect("preserving a nonempty directory must not error");
+            .must_with("preserving a nonempty directory must not error");
 
         assert!(result.is_none(), "nothing should be written");
         assert!(
@@ -6410,7 +6420,7 @@ mod tests {
             "the nonempty directory must be preserved"
         );
         assert_eq!(
-            std::fs::read(root.as_path().join("dl.txt/child.txt")).unwrap(),
+            std::fs::read(root.as_path().join("dl.txt/child.txt")).must(),
             b"untracked",
             "untracked content inside the directory must survive"
         );
@@ -6420,9 +6430,9 @@ mod tests {
     /// remove it (directory-to-file transition on the delete side).
     #[tokio::test]
     async fn remote_delete_removes_empty_local_directory() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
-        std::fs::create_dir_all(root.as_path().join("gone")).unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
+        std::fs::create_dir_all(root.as_path().join("gone")).must();
 
         let mut engine = SyncEngine::new(test_couchdb(), test_local_db(), root.clone());
         engine
@@ -6432,7 +6442,7 @@ mod tests {
                 Some("2-abc".into()),
             ))
             .await
-            .expect("delete of an empty directory should succeed");
+            .must_with("delete of an empty directory should succeed");
 
         assert!(
             !root.as_path().join("gone").exists(),
@@ -6444,10 +6454,10 @@ mod tests {
     /// the directory and its untracked content.
     #[tokio::test]
     async fn remote_delete_preserves_nonempty_local_directory() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
-        std::fs::create_dir_all(root.as_path().join("gone")).unwrap();
-        std::fs::write(root.as_path().join("gone/child.txt"), b"untracked").unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
+        std::fs::create_dir_all(root.as_path().join("gone")).must();
+        std::fs::write(root.as_path().join("gone/child.txt"), b"untracked").must();
 
         let mut engine = SyncEngine::new(test_couchdb(), test_local_db(), root.clone());
         engine
@@ -6457,14 +6467,14 @@ mod tests {
                 Some("2-abc".into()),
             ))
             .await
-            .expect("delete over a nonempty directory should not error");
+            .must_with("delete over a nonempty directory should not error");
 
         assert!(
             root.as_path().join("gone").is_dir(),
             "the nonempty directory must be preserved"
         );
         assert_eq!(
-            std::fs::read(root.as_path().join("gone/child.txt")).unwrap(),
+            std::fs::read(root.as_path().join("gone/child.txt")).must(),
             b"untracked",
             "untracked content must survive the delete"
         );
@@ -6491,13 +6501,13 @@ mod tests {
         // flight (delayed network fetch) must not be clobbered by the atomic
         // replacement. The download aborts, the user's bytes stay on disk,
         // the recorded sync state is unchanged, and no staging file leaks.
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
 
         let remote_path = "prefix/edit.txt";
         let local_path = "edit.txt";
         let baseline: Vec<u8> = b"baseline-content".to_vec();
-        std::fs::write(root.as_path().join(local_path), &baseline).unwrap();
+        std::fs::write(root.as_path().join(local_path), &baseline).must();
 
         let local = test_local_db();
         let mut stored = FileState::new(
@@ -6506,9 +6516,9 @@ mod tests {
             baseline.len() as u64,
             Utc::now() - chrono::Duration::days(1),
         );
-        stored.couch_rev = Some(CouchRev::new("1-base").unwrap());
+        stored.couch_rev = Some(CouchRev::new("1-base").must());
         stored.last_sync_at = Utc::now() - chrono::Duration::days(1);
-        local.save_file_state(&stored).unwrap();
+        local.save_file_state(&stored).must();
 
         let remote_content: Vec<u8> = b"remote-new-content".to_vec();
         let mut remote_doc = FileDoc::new(
@@ -6548,7 +6558,7 @@ mod tests {
         let task_edit = user_edit.clone();
         let edit_task = tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            std::fs::write(edit_dir.join("edit.txt"), &task_edit).unwrap();
+            std::fs::write(edit_dir.join("edit.txt"), &task_edit).must();
         });
 
         let err = engine
@@ -6559,15 +6569,15 @@ mod tests {
                 LocalEditKind::Preserve,
             )
             .await
-            .expect_err("download must abort rather than clobber the user edit");
+            .must_err_with("download must abort rather than clobber the user edit");
         assert!(
             format!("{err:#}").contains("changed on disk"),
             "error should identify the protected local edit: {err:#}"
         );
-        edit_task.await.unwrap();
+        edit_task.await.must();
 
         assert_eq!(
-            std::fs::read(root.as_path().join(local_path)).unwrap(),
+            std::fs::read(root.as_path().join(local_path)).must(),
             user_edit,
             "user bytes edited during the download must remain intact"
         );
@@ -6578,8 +6588,8 @@ mod tests {
         let state_after = engine
             .get_file_state(local_path)
             .await
-            .unwrap()
-            .expect("seeded baseline state must still be present");
+            .must()
+            .must_with("seeded baseline state must still be present");
         assert_eq!(
             state_after.hash,
             compute_bytes_hash(&baseline),
@@ -6593,12 +6603,12 @@ mod tests {
         // as untracked local content and must not be overwritten by a
         // download. The file stays intact, no state is saved, no staging
         // residue remains.
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
 
         let remote_path = "prefix/untracked.txt";
         let local_path = "untracked.txt";
-        std::fs::write(root.as_path().join(local_path), b"precious-local").unwrap();
+        std::fs::write(root.as_path().join(local_path), b"precious-local").must();
 
         let remote_content: Vec<u8> = b"remote-content".to_vec();
         let mut remote_doc = FileDoc::new(
@@ -6632,13 +6642,13 @@ mod tests {
                 LocalEditKind::Preserve,
             )
             .await
-            .expect_err("download must abort to protect the untracked local file");
+            .must_err_with("download must abort to protect the untracked local file");
         assert!(
             format!("{err:#}").contains("untracked"),
             "error should identify the untracked local file: {err:#}"
         );
         assert_eq!(
-            std::fs::read(root.as_path().join(local_path)).unwrap(),
+            std::fs::read(root.as_path().join(local_path)).must(),
             b"precious-local",
             "untracked local file must remain untouched"
         );
@@ -6647,7 +6657,7 @@ mod tests {
             "aborted download must leave no staging residue"
         );
         assert!(
-            engine.get_file_state(local_path).await.unwrap().is_none(),
+            engine.get_file_state(local_path).await.must().is_none(),
             "aborted download must not save any FileState"
         );
     }
@@ -6656,7 +6666,7 @@ mod tests {
     /// on every read (that field is not persisted in the conflicts table), so
     /// strip it from both sides before comparing retrieved conflicts.
     fn conflicts_without_volatile_last_sync(conflicts: &[Conflict]) -> serde_json::Value {
-        let mut value = serde_json::to_value(conflicts).unwrap();
+        let mut value = serde_json::to_value(conflicts).must();
         if let serde_json::Value::Array(items) = &mut value {
             for item in items {
                 if let Some(local_state) =
@@ -6677,12 +6687,12 @@ mod tests {
         // identical to the direct synchronous SQLite API.
         let db = test_local_db();
         let mut state_a = FileState::new("a.txt".to_string(), "hash-a".to_string(), 3, Utc::now());
-        state_a.couch_rev = Some(CouchRev::new("1-abc").unwrap());
-        db.save_file_state(&state_a).unwrap();
+        state_a.couch_rev = Some(CouchRev::new("1-abc").must());
+        db.save_file_state(&state_a).must();
         let mut state_b = FileState::new("b.bin".to_string(), "hash-b".to_string(), 99, Utc::now());
         state_b.last_sync_at = Utc::now() - Duration::days(2);
-        db.save_file_state(&state_b).unwrap();
-        db.save_checkpoint("1024-seq").unwrap();
+        db.save_file_state(&state_b).must();
+        db.save_checkpoint("1024-seq").must();
 
         let conflict = Conflict::new(
             "c.txt".to_string(),
@@ -6691,28 +6701,28 @@ mod tests {
                 hash: "remote-hash".to_string(),
                 size: 6,
                 modified_at: Utc::now() - Duration::hours(1),
-                couch_rev: CouchRev::new("2-def").unwrap(),
+                couch_rev: CouchRev::new("2-def").must(),
                 deleted: false,
             },
         );
-        db.store_conflict(&conflict).unwrap();
+        db.store_conflict(&conflict).must();
 
         // Snapshot every converted path with the direct (blocking) API.
-        let direct_states = db.get_all_file_states().unwrap();
-        let direct_checkpoint = db.get_checkpoint().unwrap();
-        let direct_conflicts = db.get_conflicts().unwrap();
+        let direct_states = db.get_all_file_states().must();
+        let direct_checkpoint = db.get_checkpoint().must();
+        let direct_conflicts = db.get_conflicts().must();
 
         // Wrap the *same* database and re-read through the async wrapper.
         let async_db = AsyncLocalDb::new(db);
-        let async_states = async_db.get_all_file_states().await.unwrap();
-        let async_checkpoint = async_db.get_checkpoint().await.unwrap();
-        let async_conflicts = async_db.get_conflicts().await.unwrap();
+        let async_states = async_db.get_all_file_states().await.must();
+        let async_checkpoint = async_db.get_checkpoint().await.must();
+        let async_conflicts = async_db.get_conflicts().await.must();
 
         // FileState/Conflict/Checkpoint are not PartialEq, so compare their
         // serialized forms for exact equality.
         assert_eq!(
-            serde_json::to_value(&async_states).unwrap(),
-            serde_json::to_value(&direct_states).unwrap(),
+            serde_json::to_value(&async_states).must(),
+            serde_json::to_value(&direct_states).must(),
             "file-state retrieval must be identical after moving SQLite off the executor"
         );
         match (&async_checkpoint, &direct_checkpoint) {
@@ -6742,30 +6752,30 @@ mod tests {
         // Individual lookups and writes through the async wrapper behave
         // exactly like the direct API.
         assert_eq!(
-            serde_json::to_value(async_db.get_file_state("a.txt").await.unwrap()).unwrap(),
-            serde_json::to_value(Some(state_a)).unwrap(),
+            serde_json::to_value(async_db.get_file_state("a.txt").await.must()).must(),
+            serde_json::to_value(Some(state_a)).must(),
         );
         let mut new_state =
             FileState::new("d.txt".to_string(), "hash-d".to_string(), 1, Utc::now());
-        new_state.couch_rev = Some(CouchRev::new("3-ghi").unwrap());
-        async_db.save_file_state(&new_state).await.unwrap();
+        new_state.couch_rev = Some(CouchRev::new("3-ghi").must());
+        async_db.save_file_state(&new_state).await.must();
         assert_eq!(
-            serde_json::to_value(async_db.get_file_state("d.txt").await.unwrap()).unwrap(),
-            serde_json::to_value(Some(new_state)).unwrap(),
+            serde_json::to_value(async_db.get_file_state("d.txt").await.must()).must(),
+            serde_json::to_value(Some(new_state)).must(),
         );
-        async_db.delete_file_state("a.txt").await.unwrap();
-        assert!(async_db.get_file_state("a.txt").await.unwrap().is_none());
+        async_db.delete_file_state("a.txt").await.must();
+        assert!(async_db.get_file_state("a.txt").await.must().is_none());
 
-        async_db.save_checkpoint("2048-seq").await.unwrap();
+        async_db.save_checkpoint("2048-seq").await.must();
         assert_eq!(
-            async_db.get_checkpoint().await.unwrap().unwrap().last_seq,
+            async_db.get_checkpoint().await.must().must().last_seq,
             "2048-seq"
         );
-        async_db.delete_conflict("c.txt").await.unwrap();
-        assert!(async_db.get_conflicts().await.unwrap().is_empty());
-        async_db.reset_sync_state().await.unwrap();
-        assert!(async_db.get_checkpoint().await.unwrap().is_none());
-        assert_eq!(async_db.get_all_file_states().await.unwrap(), []);
+        async_db.delete_conflict("c.txt").await.must();
+        assert!(async_db.get_conflicts().await.must().is_empty());
+        async_db.reset_sync_state().await.must();
+        assert!(async_db.get_checkpoint().await.must().is_none());
+        assert_eq!(async_db.get_all_file_states().await.must(), []);
     }
 
     #[tokio::test]
@@ -6774,10 +6784,10 @@ mod tests {
         // save_checkpoint, get_checkpoint, get_conflicts) end-to-end through a
         // SyncEngine: reads and writes go through spawn_blocking and must
         // return/update identical data.
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
         let local = test_local_db();
-        local.save_checkpoint("42-seq").unwrap();
+        local.save_checkpoint("42-seq").must();
         let conflict = Conflict::new(
             "conflict.txt".to_string(),
             FileState::new(
@@ -6790,25 +6800,25 @@ mod tests {
                 hash: "rhash".to_string(),
                 size: 5,
                 modified_at: Utc::now(),
-                couch_rev: CouchRev::new("9-zzz").unwrap(),
+                couch_rev: CouchRev::new("9-zzz").must(),
                 deleted: false,
             },
         );
-        local.store_conflict(&conflict).unwrap();
+        local.store_conflict(&conflict).must();
 
         let engine = SyncEngine::new(test_couchdb(), local, root.clone());
 
         let cp = engine
             .get_checkpoint()
             .await
-            .unwrap()
-            .expect("seeded checkpoint");
+            .must()
+            .must_with("seeded checkpoint");
         assert_eq!(
             cp.last_seq, "42-seq",
             "checkpoint read via engine must match the seeded value"
         );
 
-        let conflicts = engine.get_conflicts().await.unwrap();
+        let conflicts = engine.get_conflicts().await.must();
         assert_eq!(
             conflicts.len(),
             1,
@@ -6818,9 +6828,9 @@ mod tests {
         assert_eq!(conflicts[0].local_state.hash, conflict.local_state.hash);
         assert_eq!(conflicts[0].remote_state.hash, conflict.remote_state.hash);
 
-        engine.save_checkpoint("43-seq").await.unwrap();
+        engine.save_checkpoint("43-seq").await.must();
         assert_eq!(
-            engine.get_checkpoint().await.unwrap().unwrap().last_seq,
+            engine.get_checkpoint().await.must().must().last_seq,
             "43-seq",
             "checkpoint write via engine must be read back unchanged"
         );
@@ -6828,7 +6838,7 @@ mod tests {
             engine
                 .get_file_state("nonexistent.txt")
                 .await
-                .unwrap()
+                .must()
                 .is_none()
         );
     }
@@ -6844,23 +6854,23 @@ mod tests {
         // Use a unique per-run temp dir so concurrent test processes never
         // race on a shared state DB; TempDir removes the dir (state DB
         // included) when the test ends.
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
-        std::fs::write(root.as_path().join("a.txt"), "hello\n").unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
+        std::fs::write(root.as_path().join("a.txt"), "hello\n").must();
         let state_db = root.as_path().join("state.db");
 
         // Sync 1 uploads a.txt to an empty remote and records last_sync_at.
         let mut engine1 = SyncEngine::new(
             test_canned_couch("prefix/", CannedCouch::default()),
-            LocalDb::open(&state_db).unwrap(),
+            LocalDb::open(&state_db).must(),
             root.clone(),
         );
-        engine1.sync().await.unwrap();
+        engine1.sync().await.must();
         let last_sync = engine1
             .get_file_state("a.txt")
             .await
-            .unwrap()
-            .expect("a.txt state after first sync")
+            .must()
+            .must_with("a.txt state after first sync")
             .last_sync_at;
         assert!(root.as_path().join("a.txt").exists());
 
@@ -6878,10 +6888,10 @@ mod tests {
         };
         let mut engine2 = SyncEngine::new(
             test_canned_couch("prefix/", canned),
-            LocalDb::open(&state_db).unwrap(),
+            LocalDb::open(&state_db).must(),
             root.clone(),
         );
-        let report = engine2.sync().await.unwrap();
+        let report = engine2.sync().await.must();
 
         assert_eq!(
             report.deleted_local, 1,
@@ -6899,8 +6909,8 @@ mod tests {
         // remote file set on its first sync instead of pulling nothing (the
         // historical bug where get_changes returned empty on run #1 and remote
         // files only appeared on sync #2).
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
 
         // Three remote files already exist in scope before this client starts.
         let remote_prefix = "prefix/";
@@ -6942,7 +6952,7 @@ mod tests {
             IgnoreMatcher::empty(),
         );
 
-        let report = engine.sync().await.expect("first sync should succeed");
+        let report = engine.sync().await.must_with("first sync should succeed");
 
         // Every pre-existing remote file is downloaded and materialized locally.
         assert_eq!(report.downloaded.0, 3, "all pre-existing files downloaded");
@@ -6950,17 +6960,17 @@ mod tests {
         assert_eq!(report.conflicts, 0);
         assert_eq!(report.errors, [] as [String; 0]);
         assert_eq!(
-            std::fs::read_to_string(root.as_path().join("a.txt")).unwrap(),
+            std::fs::read_to_string(root.as_path().join("a.txt")).must(),
             "aaaaa",
             "pre-existing a.txt must be materialized on first sync"
         );
         assert_eq!(
-            std::fs::read_to_string(root.as_path().join("sub/b.txt")).unwrap(),
+            std::fs::read_to_string(root.as_path().join("sub/b.txt")).must(),
             "bbbbb",
             "pre-existing nested b.txt must be materialized on first sync"
         );
         assert_eq!(
-            std::fs::read_to_string(root.as_path().join("c.md")).unwrap(),
+            std::fs::read_to_string(root.as_path().join("c.md")).must(),
             "ccccc",
             "pre-existing c.md must be materialized on first sync"
         );
@@ -6970,8 +6980,8 @@ mod tests {
         let cp = engine
             .get_checkpoint()
             .await
-            .expect("checkpoint read should succeed")
-            .expect("first sync must save a checkpoint");
+            .must_with("checkpoint read should succeed")
+            .must_with("first sync must save a checkpoint");
         assert_eq!(
             cp.last_seq, "3",
             "first sync must checkpoint the remote seq"
@@ -6981,8 +6991,8 @@ mod tests {
     /// Seed client B's divergent local edit (LOCAL-B) against the earlier
     /// remote-A sync, so the scanner sees it as a local modification.
     fn seed_diverged_client(root: &SyncDirPath, state_db: &std::path::Path) {
-        std::fs::write(root.as_path().join("doc.txt"), b"LOCAL-B").unwrap();
-        let seed_db = LocalDb::open(state_db).unwrap();
+        std::fs::write(root.as_path().join("doc.txt"), b"LOCAL-B").must();
+        let seed_db = LocalDb::open(state_db).must();
         seed_file_state(&seed_db, "doc.txt", &compute_bytes_hash(b"REMOTE-A"), 7);
     }
 
@@ -7022,10 +7032,10 @@ mod tests {
         // and, with the remote feed now empty, uploaded it over the remote
         // version. An unresolved-conflict path must be held (neither uploaded
         // nor downloaded) until explicit resolution; unrelated files keep syncing.
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
         // Keep the state DB outside the sync root so it is never scanned/uploaded.
-        let db_dir = tempfile::tempdir().unwrap();
+        let db_dir = tempfile::tempdir().must();
         let state_db = db_dir.path().join("state.db");
         seed_diverged_client(&root, &state_db);
 
@@ -7039,10 +7049,10 @@ mod tests {
                 remote_prefix,
                 diverged_canned_couch(&remote_path, &remote_a),
             ),
-            LocalDb::open(&state_db).unwrap(),
+            LocalDb::open(&state_db).must(),
             root.clone(),
         );
-        let report1 = engine1.sync().await.expect("cycle 1 sync");
+        let report1 = engine1.sync().await.must_with("cycle 1 sync");
         assert_eq!(report1.conflicts, 1, "cycle 1 must detect the conflict");
         assert_eq!(report1.uploaded.0, 0);
         assert_eq!(report1.downloaded.0, 0);
@@ -7051,7 +7061,7 @@ mod tests {
             0,
             "no remote write in cycle 1"
         );
-        let conflicts1 = engine1.get_conflicts().await.unwrap();
+        let conflicts1 = engine1.get_conflicts().await.must();
         assert_eq!(conflicts1.len(), 1, "conflict must be persisted");
         assert_eq!(conflicts1[0].path, "doc.txt");
         // The persisted record preserves remote-A (the pending remote context)
@@ -7064,7 +7074,7 @@ mod tests {
         // ── Cycles 2 & 3 with a restart: remote feed now empty ─────────────
         // The pending local edit must be held, not uploaded; a brand-new
         // unrelated local file must still sync normally.
-        std::fs::write(root.as_path().join("unrelated.txt"), b"U").unwrap();
+        std::fs::write(root.as_path().join("unrelated.txt"), b"U").must();
         let empty = CannedCouch {
             changes: Vec::new(),
             last_seq: "1".to_string(),
@@ -7074,10 +7084,10 @@ mod tests {
             let mut engine = SyncEngine::new(
                 test_canned_couch(remote_prefix, empty.clone()),
                 // Fresh DB over the same state file simulates a process restart.
-                LocalDb::open(&state_db).unwrap(),
+                LocalDb::open(&state_db).must(),
                 root.clone(),
             );
-            let report = engine.sync().await.unwrap();
+            let report = engine.sync().await.must();
             // Only the unrelated file uploads, and only on the first restart.
             assert_eq!(
                 report.uploaded.0,
@@ -7086,12 +7096,12 @@ mod tests {
             );
             assert_eq!(report.conflicts, 0, "no *new* conflict with an empty feed");
             assert_eq!(
-                std::fs::read_to_string(root.as_path().join("doc.txt")).unwrap(),
+                std::fs::read_to_string(root.as_path().join("doc.txt")).must(),
                 "LOCAL-B",
                 "local version survives (restart {restart})"
             );
             assert_eq!(
-                engine.get_conflicts().await.unwrap().len(),
+                engine.get_conflicts().await.must().len(),
                 1,
                 "conflict record persists across restarts"
             );
@@ -7100,9 +7110,9 @@ mod tests {
 
     #[tokio::test]
     async fn explicit_resolution_releases_an_unresolved_conflict_path() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
-        let db_dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
+        let db_dir = tempfile::tempdir().must();
         let state_db = db_dir.path().join("state.db");
         seed_diverged_client(&root, &state_db);
 
@@ -7116,24 +7126,24 @@ mod tests {
                 remote_prefix,
                 diverged_canned_couch(&remote_path, &remote_a),
             ),
-            LocalDb::open(&state_db).unwrap(),
+            LocalDb::open(&state_db).must(),
             root.clone(),
         );
-        assert_eq!(engine.sync().await.unwrap().conflicts, 1);
+        assert_eq!(engine.sync().await.must().conflicts, 1);
 
         // Only an explicit resolution removes the conflict record.
         engine
             .resolve_conflict("doc.txt", ResolutionStrategy::KeepLocal)
             .await
-            .expect("resolve_conflict should succeed");
+            .must_with("resolve_conflict should succeed");
         assert!(
-            engine.get_conflicts().await.unwrap().is_empty(),
+            engine.get_conflicts().await.must().is_empty(),
             "explicit resolution removes the conflict record"
         );
 
         // The path is now released and synced: a plain sync makes no change
         // (KeepLocal already uploaded the edit during resolution).
-        let report = engine.sync().await.unwrap();
+        let report = engine.sync().await.must();
         assert_eq!(
             report.uploaded.0, 0,
             "path no longer pending after resolution"
@@ -7150,13 +7160,13 @@ mod tests {
         // waves; a couple of uploads fail at the canned `save_file` step so we
         // can verify every per-file error is still collected (none dropped).
         const N: usize = 16;
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
         let mut changes = Vec::with_capacity(N);
         let mut save_errors = std::collections::HashSet::new();
         for i in 0..N {
             let path = format!("up{i}.txt");
-            std::fs::write(root.as_path().join(&path), format!("content-{i}")).unwrap();
+            std::fs::write(root.as_path().join(&path), format!("content-{i}")).must();
             changes.push(Change::local_created(path.clone(), format!("hash-{i}"), 8));
             if i == 3 || i == 11 {
                 save_errors.insert(format!("prefix/{path}"));
@@ -7187,7 +7197,7 @@ mod tests {
             &mut report,
         )
         .await
-        .expect("batch upload must not abort the sync");
+        .must_with("batch upload must not abort the sync");
 
         // Every failure is collected and only the successful uploads count.
         assert_eq!(report.uploaded.0, N - 2, "only successful uploads counted");
@@ -7218,8 +7228,8 @@ mod tests {
     #[tokio::test]
     async fn download_batch_applies_with_bounded_concurrency_and_collects_every_error() {
         const N: usize = 16;
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
         let mut changes = Vec::with_capacity(N);
         let mut metadata = std::collections::HashMap::new();
         let mut contents = std::collections::HashMap::new();
@@ -7269,7 +7279,7 @@ mod tests {
             &mut report,
         )
         .await
-        .expect("batch download must not abort the sync");
+        .must_with("batch download must not abort the sync");
 
         assert_eq!(
             report.downloaded.0,
@@ -7305,13 +7315,13 @@ mod tests {
     #[tokio::test]
     async fn upload_batch_runs_serially_when_parallel_is_disabled() {
         const N: usize = 8;
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
         let mut changes = Vec::with_capacity(N);
         let mut save_errors = std::collections::HashSet::new();
         for i in 0..N {
             let path = format!("ser{i}.txt");
-            std::fs::write(root.as_path().join(&path), format!("content-{i}")).unwrap();
+            std::fs::write(root.as_path().join(&path), format!("content-{i}")).must();
             changes.push(Change::local_created(path.clone(), format!("hash-{i}"), 8));
             if i == 2 || i == 5 {
                 save_errors.insert(format!("prefix/{path}"));
@@ -7344,7 +7354,7 @@ mod tests {
             &mut report,
         )
         .await
-        .expect("batch upload must not abort the sync");
+        .must_with("batch upload must not abort the sync");
 
         assert_eq!(report.uploaded.0, N - 2, "only successful uploads counted");
         assert_eq!(
@@ -7367,13 +7377,13 @@ mod tests {
         const N: usize = 12;
         const BATCH: usize = 5;
         const CONCURRENCY: usize = 3;
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
         let mut changes = Vec::with_capacity(N);
         let mut save_errors = std::collections::HashSet::new();
         for i in 0..N {
             let path = format!("mb{i}.txt");
-            std::fs::write(root.as_path().join(&path), format!("content-{i}")).unwrap();
+            std::fs::write(root.as_path().join(&path), format!("content-{i}")).must();
             changes.push(Change::local_created(path.clone(), format!("hash-{i}"), 8));
             // Fail one file in each of the three waves.
             if i == 1 || i == 7 || i == 11 {
@@ -7405,7 +7415,7 @@ mod tests {
             &mut report,
         )
         .await
-        .expect("batch upload must not abort the sync");
+        .must_with("batch upload must not abort the sync");
 
         assert_eq!(
             report.uploaded.0,
@@ -7445,7 +7455,7 @@ mod tests {
         let err = engine
             .sync()
             .await
-            .expect_err("zero batch_size must fail sync");
+            .must_err_with("zero batch_size must fail sync");
         assert!(
             err.to_string().contains("batch_size"),
             "zero batch_size error should mention batch_size; got {err}"
@@ -7463,7 +7473,7 @@ mod tests {
         let err = engine
             .sync()
             .await
-            .expect_err("parallel with zero max_parallel must fail sync");
+            .must_err_with("parallel with zero max_parallel must fail sync");
         assert!(
             err.to_string().contains("max_parallel"),
             "zero max_parallel error should mention max_parallel; got {err}"
@@ -7483,7 +7493,7 @@ mod tests {
         let report = engine
             .sync()
             .await
-            .expect("serial sync with max_parallel 0 must not fail");
+            .must_with("serial sync with max_parallel 0 must not fail");
         assert_eq!(report.uploaded.0, 0);
     }
 
@@ -7552,7 +7562,7 @@ mod tests {
         let states = engine
             .load_stored_states(&local_changes, &remote_changes)
             .await
-            .expect("load stored states should succeed");
+            .must_with("load stored states should succeed");
 
         assert_eq!(states.len(), 2);
         assert!(states.contains_key("a.txt"));
@@ -7561,15 +7571,15 @@ mod tests {
 
     #[tokio::test]
     async fn handle_remote_deletes_schedules_fresh_delete_and_skips_stale() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
         // Tracked file that no longer exists locally. A remote delete newer
         // than the last sync should be scheduled; an older one must not.
         let local = test_local_db();
         seed_file_state(&local, "fresh.txt", "h1", 1);
         let stored_states = local
             .get_file_state("fresh.txt")
-            .unwrap()
+            .must()
             .map(|s| (s.path.clone(), s))
             .into_iter()
             .collect::<std::collections::HashMap<_, _>>();
@@ -7590,7 +7600,7 @@ mod tests {
                 &mut conflicts,
             )
             .await
-            .unwrap();
+            .must();
 
         assert_eq!(to_apply.len(), 1, "newer remote delete is scheduled");
         assert_eq!(to_apply[0].path(), "test-prefix/fresh.txt");
@@ -7614,7 +7624,7 @@ mod tests {
                 &mut conflicts,
             )
             .await
-            .unwrap();
+            .must();
 
         assert!(to_apply.is_empty(), "stale remote delete is skipped");
         assert!(conflicts.is_empty(), "stale delete must not conflict");
@@ -7624,14 +7634,14 @@ mod tests {
     async fn detect_conflicts_records_local_delete_remote_edit_conflict() {
         // Local-delete / remote-edit: the local delete must not blindly upload
         // (destroying the remote edit); it is recorded as a conflict.
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
         let local = test_local_db();
         seed_file_state(&local, "b.txt", "stalehash", 13);
-        let mut stored = local.get_file_state("b.txt").unwrap().unwrap();
-        stored.couch_rev = Some(CouchRev::new("1-abc").unwrap());
+        let mut stored = local.get_file_state("b.txt").must().must();
+        stored.couch_rev = Some(CouchRev::new("1-abc").must());
         stored.last_sync_at = Utc::now() - Duration::days(1);
-        local.save_file_state(&stored).unwrap();
+        local.save_file_state(&stored).must();
 
         let remote_path = "prefix/b.txt";
         let mut remote_doc = FileDoc::new(remote_path.to_string(), String::new(), 14);
@@ -7668,7 +7678,7 @@ mod tests {
         let (uploads, _downloads, conflicts) = engine
             .detect_conflicts(local_changes, remote_changes, DryRun::Dry)
             .await
-            .expect("detect_conflicts should succeed");
+            .must_with("detect_conflicts should succeed");
 
         assert!(
             uploads.is_empty(),
@@ -7683,24 +7693,24 @@ mod tests {
     async fn handle_remote_deletes_records_conflict_for_same_mtime_edit() {
         // A remote delete racing a same-mtime content edit (mtime preserved but
         // content changed) must record a conflict, not delete the local edit.
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
         let file_path = root.as_path().join("f.txt");
-        std::fs::write(&file_path, b"edited content").unwrap();
+        std::fs::write(&file_path, b"edited content").must();
         let mtime: chrono::DateTime<Utc> = std::fs::metadata(&file_path)
-            .unwrap()
+            .must()
             .modified()
-            .unwrap()
+            .must()
             .into();
 
         let local = test_local_db();
         let mut state = FileState::new("f.txt".to_string(), "storedhash".to_string(), 1, mtime);
-        state.couch_rev = Some(CouchRev::new("3-abc").unwrap());
+        state.couch_rev = Some(CouchRev::new("3-abc").must());
         state.last_sync_at = Utc::now() - Duration::days(1);
-        local.save_file_state(&state).unwrap();
+        local.save_file_state(&state).must();
         let stored_states = local
             .get_file_state("f.txt")
-            .unwrap()
+            .must()
             .map(|s| (s.path.clone(), s))
             .into_iter()
             .collect::<std::collections::HashMap<_, _>>();
@@ -7721,7 +7731,7 @@ mod tests {
                 &mut conflicts,
             )
             .await
-            .unwrap();
+            .must();
 
         assert!(to_apply.is_empty(), "same-mtime edit must not be deleted");
         assert_eq!(conflicts.len(), 1);
@@ -7733,10 +7743,10 @@ mod tests {
     async fn resolve_conflict_keep_remote_tombstone_deletes_local_not_resurrect() {
         // Choosing the remote deletion during resolution must delete the local
         // file, NOT resurrect the tombstone's stale content.
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
         let local_path = "conflict.txt";
-        std::fs::write(root.as_path().join(local_path), b"local edit").unwrap();
+        std::fs::write(root.as_path().join(local_path), b"local edit").must();
 
         let local = test_local_db();
         let local_state = FileState::new(
@@ -7749,7 +7759,7 @@ mod tests {
             hash: String::new(),
             size: 0,
             modified_at: Utc::now(),
-            couch_rev: CouchRev::new("4-def").unwrap(),
+            couch_rev: CouchRev::new("4-def").must(),
             deleted: true, // tombstone
         };
         local
@@ -7758,7 +7768,7 @@ mod tests {
                 local_state,
                 remote_state,
             ))
-            .unwrap();
+            .must();
 
         // The remote side is a live tombstone: resolve_conflict must detect it
         // via fetch_metadata (the stored conflict does not persist `deleted`).
@@ -7781,14 +7791,14 @@ mod tests {
         engine
             .resolve_conflict(local_path, ResolutionStrategy::KeepRemote)
             .await
-            .unwrap();
+            .must();
 
         assert!(
             !root.as_path().join(local_path).exists(),
             "keep-remote on a tombstone must delete the local file, not resurrect it"
         );
         assert!(
-            engine.get_conflicts().await.unwrap().is_empty(),
+            engine.get_conflicts().await.must().is_empty(),
             "conflict must be removed after resolution"
         );
     }
@@ -7798,8 +7808,8 @@ mod tests {
         // Choosing the local deletion during resolution (local file already
         // gone) must propagate the deletion to the remote instead of trying to
         // upload a missing file.
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
         let local_path = "conflict.txt";
         // Local file is absent (local side deleted).
 
@@ -7814,7 +7824,7 @@ mod tests {
             hash: "remotehash".to_string(),
             size: 11,
             modified_at: Utc::now(),
-            couch_rev: CouchRev::new("2-def").unwrap(),
+            couch_rev: CouchRev::new("2-def").must(),
             deleted: false, // remote edit
         };
         local
@@ -7823,7 +7833,7 @@ mod tests {
                 local_state,
                 remote_state,
             ))
-            .unwrap();
+            .must();
 
         let mut engine = SyncEngine::new(
             test_canned_couch("test-prefix/", CannedCouch::default()),
@@ -7833,10 +7843,10 @@ mod tests {
         engine
             .resolve_conflict(local_path, ResolutionStrategy::KeepLocal)
             .await
-            .unwrap();
+            .must();
 
         assert!(
-            engine.get_conflicts().await.unwrap().is_empty(),
+            engine.get_conflicts().await.must().is_empty(),
             "conflict must be removed after resolution"
         );
     }
@@ -7865,19 +7875,19 @@ mod tests {
         // existing `.remote` backup, leave the local file intact, and converge
         // its sync state so the next cycle does not re-upload the kept local
         // version over the preserved remote one.
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
-        let db_dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
+        let db_dir = tempfile::tempdir().must();
         let state_db = db_dir.path().join("state.db");
 
         // Nested path so we prove the dot-prefix lands on the filename, not the
         // parent directory.
         let local_path = "docs/conflict.txt";
         let local_full = root.as_path().join(local_path);
-        std::fs::create_dir_all(local_full.parent().unwrap()).unwrap();
-        std::fs::write(&local_full, b"LOCAL-B").unwrap();
+        std::fs::create_dir_all(local_full.parent().must()).must();
+        std::fs::write(&local_full, b"LOCAL-B").must();
 
-        let local = LocalDb::open(&state_db).unwrap();
+        let local = LocalDb::open(&state_db).must();
         // Stored state reflects the last-synced remote version (divergent from
         // the on-disk LOCAL-B), as in a real conflict.
         seed_file_state(&local, local_path, &compute_bytes_hash(b"REMOTE-A"), 8);
@@ -7885,17 +7895,17 @@ mod tests {
             hash: compute_bytes_hash(b"REMOTE-A"),
             size: 8,
             modified_at: Utc::now(),
-            couch_rev: CouchRev::new("2-bbb").unwrap(),
+            couch_rev: CouchRev::new("2-bbb").must(),
             deleted: false,
         };
-        let local_state = local.get_file_state(local_path).unwrap().unwrap();
+        let local_state = local.get_file_state(local_path).must().must();
         local
             .store_conflict(&Conflict::new(
                 local_path.to_string(),
                 local_state,
                 remote_state,
             ))
-            .unwrap();
+            .must();
 
         let remote_path = format!("test-prefix/{local_path}");
         let mut engine = SyncEngine::new(
@@ -7903,21 +7913,21 @@ mod tests {
                 "test-prefix/",
                 resolve_canned_couch(&remote_path, b"REMOTE-A", "2-bbb"),
             ),
-            LocalDb::open(&state_db).unwrap(),
+            LocalDb::open(&state_db).must(),
             root.clone(),
         );
         engine
             .resolve_conflict(local_path, ResolutionStrategy::KeepBoth)
             .await
-            .expect("keep-both should succeed");
+            .must_with("keep-both should succeed");
 
         // Conflict resolved; local file untouched.
         assert!(
-            engine.get_conflicts().await.unwrap().is_empty(),
+            engine.get_conflicts().await.must().is_empty(),
             "keep-both must remove the conflict record"
         );
         assert_eq!(
-            std::fs::read_to_string(&local_full).unwrap(),
+            std::fs::read_to_string(&local_full).must(),
             "LOCAL-B",
             "local version is kept"
         );
@@ -7926,7 +7936,7 @@ mod tests {
         // the pre-existing backup survives untouched.
         let preserved = root.as_path().join("docs/.conflict.txt.remote");
         assert_eq!(
-            std::fs::read_to_string(&preserved).unwrap(),
+            std::fs::read_to_string(&preserved).must(),
             "REMOTE-A",
             "remote version preserved under a unique local-only name"
         );
@@ -7937,7 +7947,7 @@ mod tests {
             engine
                 .get_file_state("docs/.conflict.txt.remote")
                 .await
-                .unwrap()
+                .must()
                 .is_none(),
             "preservation copy must not be tracked as a synced download"
         );
@@ -7947,8 +7957,8 @@ mod tests {
         let synced = engine
             .get_file_state(local_path)
             .await
-            .unwrap()
-            .expect("local state recorded");
+            .must()
+            .must_with("local state recorded");
         assert_eq!(synced.hash, compute_bytes_hash(b"LOCAL-B"));
 
         // A follow-up cycle with an empty remote feed makes no change: the kept
@@ -7963,10 +7973,10 @@ mod tests {
                     ..CannedCouch::default()
                 },
             ),
-            LocalDb::open(&state_db).unwrap(),
+            LocalDb::open(&state_db).must(),
             root.clone(),
         );
-        let report = engine2.sync().await.unwrap();
+        let report = engine2.sync().await.must();
         assert_eq!(report.uploaded.0, 0, "kept local must not re-upload");
         assert_eq!(report.downloaded.0, 0);
         assert_eq!(report.conflicts, 0);
@@ -7978,33 +7988,33 @@ mod tests {
         // preservation copy under `<root>/<conflict_dir>/<relative-dir>/` rather
         // than next to the original file, keeping the local file intact and the
         // copy local-only.
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
-        let db_dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
+        let db_dir = tempfile::tempdir().must();
         let state_db = db_dir.path().join("state.db");
 
         let local_path = "docs/conflict.txt";
         let local_full = root.as_path().join(local_path);
-        std::fs::create_dir_all(local_full.parent().unwrap()).unwrap();
-        std::fs::write(&local_full, b"LOCAL-B").unwrap();
+        std::fs::create_dir_all(local_full.parent().must()).must();
+        std::fs::write(&local_full, b"LOCAL-B").must();
 
-        let local = LocalDb::open(&state_db).unwrap();
+        let local = LocalDb::open(&state_db).must();
         seed_file_state(&local, local_path, &compute_bytes_hash(b"REMOTE-A"), 8);
         let remote_state = RemoteState {
             hash: compute_bytes_hash(b"REMOTE-A"),
             size: 8,
             modified_at: Utc::now(),
-            couch_rev: CouchRev::new("2-bbb").unwrap(),
+            couch_rev: CouchRev::new("2-bbb").must(),
             deleted: false,
         };
-        let local_state = local.get_file_state(local_path).unwrap().unwrap();
+        let local_state = local.get_file_state(local_path).must().must();
         local
             .store_conflict(&Conflict::new(
                 local_path.to_string(),
                 local_state,
                 remote_state,
             ))
-            .unwrap();
+            .must();
 
         let remote_path = format!("test-prefix/{local_path}");
         let mut engine = SyncEngine::new(
@@ -8012,20 +8022,20 @@ mod tests {
                 "test-prefix/",
                 resolve_canned_couch(&remote_path, b"REMOTE-A", "2-bbb"),
             ),
-            LocalDb::open(&state_db).unwrap(),
+            LocalDb::open(&state_db).must(),
             root.clone(),
         )
         .with_conflict_dir(Some(PathBuf::from(".conflicts")));
         engine
             .resolve_conflict(local_path, ResolutionStrategy::KeepBoth)
             .await
-            .expect("keep-both should succeed");
+            .must_with("keep-both should succeed");
 
         // The copy lands under the configured conflict_dir, mirroring the
         // original's subdirectory.
         let preserved = root.as_path().join(".conflicts/docs/conflict.txt.remote");
         assert_eq!(
-            std::fs::read_to_string(&preserved).unwrap(),
+            std::fs::read_to_string(&preserved).must(),
             "REMOTE-A",
             "remote version preserved under the configured conflict_dir"
         );
@@ -8036,19 +8046,19 @@ mod tests {
             engine
                 .get_file_state(".conflicts/docs/conflict.txt.remote")
                 .await
-                .unwrap()
+                .must()
                 .is_none(),
             "preservation copy under conflict_dir must not be tracked"
         );
 
         // The local version is kept.
         assert_eq!(
-            std::fs::read_to_string(&local_full).unwrap(),
+            std::fs::read_to_string(&local_full).must(),
             "LOCAL-B",
             "local version is kept"
         );
         assert!(
-            engine.get_conflicts().await.unwrap().is_empty(),
+            engine.get_conflicts().await.must().is_empty(),
             "keep-both must remove the conflict record"
         );
     }
@@ -8057,14 +8067,14 @@ mod tests {
     async fn resolve_conflict_keep_both_uses_numeric_suffix_when_preservation_exists() {
         // A second keep-both on the same path (same unique base) must not
         // clobber the first preservation copy: it picks the next free suffix.
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
         let local_path = "doc.txt";
-        std::fs::write(root.as_path().join(local_path), b"LOCAL-B").unwrap();
+        std::fs::write(root.as_path().join(local_path), b"LOCAL-B").must();
         // A pre-existing (non-dot) .remote backup must survive resolution — the
         // new dot-prefixed preservation name never collides with it.
         let legacy_backup = root.as_path().join("doc.txt.remote");
-        std::fs::write(&legacy_backup, b"old backup").unwrap();
+        std::fs::write(&legacy_backup, b"old backup").must();
 
         let local = test_local_db();
         seed_file_state(&local, local_path, &compute_bytes_hash(b"REMOTE-A"), 8);
@@ -8072,17 +8082,17 @@ mod tests {
             hash: compute_bytes_hash(b"REMOTE-A"),
             size: 8,
             modified_at: Utc::now(),
-            couch_rev: CouchRev::new("2-bbb").unwrap(),
+            couch_rev: CouchRev::new("2-bbb").must(),
             deleted: false,
         };
-        let local_state = local.get_file_state(local_path).unwrap().unwrap();
+        let local_state = local.get_file_state(local_path).must().must();
         local
             .store_conflict(&Conflict::new(
                 local_path.to_string(),
                 local_state,
                 remote_state,
             ))
-            .unwrap();
+            .must();
 
         // First resolution writes .doc.txt.remote.
         let remote_path = format!("test-prefix/{local_path}");
@@ -8097,7 +8107,7 @@ mod tests {
         engine
             .resolve_conflict(local_path, ResolutionStrategy::KeepBoth)
             .await
-            .unwrap();
+            .must();
 
         // Re-store a conflict and resolve again with a different remote version.
         let local2 = test_local_db();
@@ -8105,16 +8115,16 @@ mod tests {
         local2
             .store_conflict(&Conflict::new(
                 local_path.to_string(),
-                local2.get_file_state(local_path).unwrap().unwrap(),
+                local2.get_file_state(local_path).must().must(),
                 RemoteState {
                     hash: compute_bytes_hash(b"REMOTE-C"),
                     size: 8,
                     modified_at: Utc::now(),
-                    couch_rev: CouchRev::new("3-ccc").unwrap(),
+                    couch_rev: CouchRev::new("3-ccc").must(),
                     deleted: false,
                 },
             ))
-            .unwrap();
+            .must();
         let mut engine2 = SyncEngine::new(
             test_canned_couch(
                 "test-prefix/",
@@ -8126,20 +8136,20 @@ mod tests {
         engine2
             .resolve_conflict(local_path, ResolutionStrategy::KeepBoth)
             .await
-            .unwrap();
+            .must();
 
         assert_eq!(
-            std::fs::read_to_string(root.as_path().join(".doc.txt.remote")).unwrap(),
+            std::fs::read_to_string(root.as_path().join(".doc.txt.remote")).must(),
             "REMOTE-A",
             "first preservation copy survives"
         );
         assert_eq!(
-            std::fs::read_to_string(root.as_path().join(".doc.txt.remote.1")).unwrap(),
+            std::fs::read_to_string(root.as_path().join(".doc.txt.remote.1")).must(),
             "REMOTE-C",
             "second preservation copy uses the next free suffix"
         );
         assert_eq!(
-            std::fs::read_to_string(&legacy_backup).unwrap(),
+            std::fs::read_to_string(&legacy_backup).must(),
             "old backup",
             "pre-existing non-dot .remote backup must survive"
         );
@@ -8150,10 +8160,10 @@ mod tests {
         // Keep-both must preserve arbitrary (non-UTF-8) remote bytes verbatim in
         // the local-only preservation copy — the remote version is never
         // decoded or truncated.
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
         let local_path = "blob.bin";
-        std::fs::write(root.as_path().join(local_path), b"LOCAL-B").unwrap();
+        std::fs::write(root.as_path().join(local_path), b"LOCAL-B").must();
 
         let local = test_local_db();
         seed_file_state(&local, local_path, &compute_bytes_hash(b"LOCAL-B"), 7);
@@ -8161,16 +8171,16 @@ mod tests {
             hash: compute_bytes_hash(b"\x00\x01\x02\xff\xfe"),
             size: 5,
             modified_at: Utc::now(),
-            couch_rev: CouchRev::new("2-bbb").unwrap(),
+            couch_rev: CouchRev::new("2-bbb").must(),
             deleted: false,
         };
         local
             .store_conflict(&Conflict::new(
                 local_path.to_string(),
-                local.get_file_state(local_path).unwrap().unwrap(),
+                local.get_file_state(local_path).must().must(),
                 remote_state,
             ))
-            .unwrap();
+            .must();
 
         let remote_path = format!("test-prefix/{local_path}");
         let mut engine = SyncEngine::new(
@@ -8184,15 +8194,15 @@ mod tests {
         engine
             .resolve_conflict(local_path, ResolutionStrategy::KeepBoth)
             .await
-            .unwrap();
+            .must();
 
         assert_eq!(
-            std::fs::read(root.as_path().join(".blob.bin.remote")).unwrap(),
+            std::fs::read(root.as_path().join(".blob.bin.remote")).must(),
             b"\x00\x01\x02\xff\xfe",
             "binary remote bytes preserved verbatim"
         );
         assert_eq!(
-            std::fs::read(root.as_path().join(local_path)).unwrap(),
+            std::fs::read(root.as_path().join(local_path)).must(),
             b"LOCAL-B",
             "local binary version kept"
         );
@@ -8203,10 +8213,10 @@ mod tests {
         // A destructive keep-local must not overwrite a remote version that
         // advanced after the conflict was previewed: it refreshes the conflict's
         // remote snapshot and bails so the user re-reviews.
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
         let local_path = "doc.txt";
-        std::fs::write(root.as_path().join(local_path), b"LOCAL-B").unwrap();
+        std::fs::write(root.as_path().join(local_path), b"LOCAL-B").must();
 
         let local = test_local_db();
         seed_file_state(&local, local_path, &compute_bytes_hash(b"LOCAL-B"), 7);
@@ -8215,16 +8225,16 @@ mod tests {
             hash: compute_bytes_hash(b"REMOTE-A"),
             size: 8,
             modified_at: Utc::now(),
-            couch_rev: CouchRev::new("2-bbb").unwrap(),
+            couch_rev: CouchRev::new("2-bbb").must(),
             deleted: false,
         };
         local
             .store_conflict(&Conflict::new(
                 local_path.to_string(),
-                local.get_file_state(local_path).unwrap().unwrap(),
+                local.get_file_state(local_path).must().must(),
                 remote_state,
             ))
-            .unwrap();
+            .must();
 
         // Live remote has since advanced to 3-ccc (REMOTE-C) — unseen by the
         // user who previewed 2-bbb.
@@ -8240,7 +8250,7 @@ mod tests {
         let err = engine
             .resolve_conflict(local_path, ResolutionStrategy::KeepLocal)
             .await
-            .unwrap_err();
+            .must_err();
         assert!(
             err.to_string()
                 .contains("Remote changed since the conflict was previewed"),
@@ -8249,7 +8259,7 @@ mod tests {
 
         // The conflict is NOT resolved; its remote snapshot is refreshed so the
         // next preview shows the current remote version.
-        let conflicts = engine.get_conflicts().await.unwrap();
+        let conflicts = engine.get_conflicts().await.must();
         assert_eq!(conflicts.len(), 1, "conflict must remain for re-review");
         assert_eq!(
             conflicts[0].remote_state.couch_rev.as_str(),
@@ -8257,7 +8267,7 @@ mod tests {
             "conflict snapshot refreshed to the current remote version"
         );
         assert_eq!(
-            std::fs::read_to_string(root.as_path().join(local_path)).unwrap(),
+            std::fs::read_to_string(root.as_path().join(local_path)).must(),
             "LOCAL-B",
             "local file untouched after refused keep-local"
         );
@@ -8268,11 +8278,11 @@ mod tests {
         // A destructive keep-remote must not overwrite a local edit made after
         // the conflict was previewed: it refreshes the conflict's local snapshot
         // and bails so the user re-reviews.
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
         let local_path = "doc.txt";
         // Snapshot the user previewed: local content "original".
-        std::fs::write(root.as_path().join(local_path), b"original").unwrap();
+        std::fs::write(root.as_path().join(local_path), b"original").must();
 
         let local = test_local_db();
         seed_file_state(&local, local_path, &compute_bytes_hash(b"original"), 8);
@@ -8280,19 +8290,19 @@ mod tests {
             hash: compute_bytes_hash(b"REMOTE-A"),
             size: 8,
             modified_at: Utc::now(),
-            couch_rev: CouchRev::new("2-bbb").unwrap(),
+            couch_rev: CouchRev::new("2-bbb").must(),
             deleted: false,
         };
         local
             .store_conflict(&Conflict::new(
                 local_path.to_string(),
-                local.get_file_state(local_path).unwrap().unwrap(),
+                local.get_file_state(local_path).must().must(),
                 remote_state,
             ))
-            .unwrap();
+            .must();
 
         // The user edited the local file after previewing (before resolving).
-        std::fs::write(root.as_path().join(local_path), b"edited later").unwrap();
+        std::fs::write(root.as_path().join(local_path), b"edited later").must();
 
         let remote_path = format!("test-prefix/{local_path}");
         let mut engine = SyncEngine::new(
@@ -8306,7 +8316,7 @@ mod tests {
         let err = engine
             .resolve_conflict(local_path, ResolutionStrategy::KeepRemote)
             .await
-            .unwrap_err();
+            .must_err();
         assert!(
             err.to_string()
                 .contains("Local file changed since the conflict was previewed"),
@@ -8315,7 +8325,7 @@ mod tests {
 
         // The conflict is NOT resolved and the newer local edit is preserved;
         // the local snapshot is refreshed for re-review.
-        let conflicts = engine.get_conflicts().await.unwrap();
+        let conflicts = engine.get_conflicts().await.must();
         assert_eq!(conflicts.len(), 1, "conflict must remain for re-review");
         assert_eq!(
             conflicts[0].local_state.hash,
@@ -8323,7 +8333,7 @@ mod tests {
             "conflict local snapshot refreshed to the current local version"
         );
         assert_eq!(
-            std::fs::read_to_string(root.as_path().join(local_path)).unwrap(),
+            std::fs::read_to_string(root.as_path().join(local_path)).must(),
             "edited later",
             "newer local edit preserved after refused keep-remote"
         );
@@ -8334,14 +8344,14 @@ mod tests {
         // A live local delete racing a remote edit must record a conflict
         // rather than propagate the delete (which would destroy the remote
         // edit).
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
         let local = test_local_db();
         seed_file_state(&local, "f.txt", "stalehash", 10);
-        let mut stored = local.get_file_state("f.txt").unwrap().unwrap();
-        stored.couch_rev = Some(CouchRev::new("1-abc").unwrap());
+        let mut stored = local.get_file_state("f.txt").must().must();
+        stored.couch_rev = Some(CouchRev::new("1-abc").must());
         stored.last_sync_at = Utc::now() - Duration::days(1);
-        local.save_file_state(&stored).unwrap();
+        local.save_file_state(&stored).must();
 
         let remote_path = "test-prefix/f.txt";
         let mut remote_doc = FileDoc::new(remote_path.to_string(), String::new(), 11);
@@ -8361,10 +8371,10 @@ mod tests {
         };
         let engine = SyncEngine::new(test_canned_couch("test-prefix/", canned), local, root);
 
-        let conflict = engine.arbitrate_local_delete("f.txt").await.unwrap();
+        let conflict = engine.arbitrate_local_delete("f.txt").await.must();
         assert!(conflict, "remote edit must be surfaced as a conflict");
 
-        let conflicts = engine.get_conflicts().await.unwrap();
+        let conflicts = engine.get_conflicts().await.must();
         assert_eq!(conflicts.len(), 1);
         assert_eq!(conflicts[0].path, "f.txt");
         assert!(!conflicts[0].remote_state.deleted);
@@ -8374,10 +8384,10 @@ mod tests {
 
     #[tokio::test]
     async fn dry_run_skips_ignored_and_internal_remote_changes_before_triage() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
         let local = test_local_db();
-        local.save_checkpoint("100-before").unwrap();
+        local.save_checkpoint("100-before").must();
 
         let remote_prefix = "prefix/";
         let canned = CannedCouch {
@@ -8425,7 +8435,7 @@ mod tests {
             IgnoreMatcher::from_content("*.log"),
         );
 
-        let report = engine.sync_dry_run().await.expect("dry run");
+        let report = engine.sync_dry_run().await.must_with("dry run");
 
         assert_eq!(
             report.downloaded.0, 1,
@@ -8445,10 +8455,10 @@ mod tests {
 
     #[tokio::test]
     async fn sync_skips_ignored_remote_change_and_advances_checkpoint_past_it() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
         let local = test_local_db();
-        local.save_checkpoint("100-before").unwrap();
+        local.save_checkpoint("100-before").must();
 
         let remote_prefix = "prefix/";
         let ok_path = format!("{remote_prefix}ok.txt");
@@ -8484,7 +8494,7 @@ mod tests {
             IgnoreMatcher::from_content("*.log"),
         );
 
-        let report = engine.sync().await.expect("sync");
+        let report = engine.sync().await.must_with("sync");
 
         assert_eq!(report.downloaded.0, 1, "only ok.txt downloads");
         assert!(root.as_path().join("ok.txt").exists());
@@ -8495,15 +8505,15 @@ mod tests {
         // The ignored change is skipped (not an error), so the checkpoint
         // advances past it instead of retrying forever.
         assert_eq!(
-            engine.get_checkpoint().await.unwrap().unwrap().last_seq,
+            engine.get_checkpoint().await.must().must().last_seq,
             "200-after"
         );
     }
 
     #[tokio::test]
     async fn live_apply_refuses_ignored_and_internal_remote_paths() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
         let mut engine = SyncEngine::with_ignore(
             test_canned_couch("prefix/", CannedCouch::default()),
             test_local_db(),
@@ -8521,7 +8531,7 @@ mod tests {
                 "1-a".to_string(),
             ))
             .await
-            .expect("apply ignored change");
+            .must_with("apply ignored change");
         assert!(
             !root.as_path().join("debug.log").exists(),
             "ignored remote change must not be applied live"
@@ -8537,7 +8547,7 @@ mod tests {
                 "1-b".to_string(),
             ))
             .await
-            .expect("apply internal change");
+            .must_with("apply internal change");
         assert!(
             !root
                 .as_path()
@@ -8556,14 +8566,14 @@ mod tests {
                 "1-c".to_string(),
             ))
             .await
-            .expect("apply .sync-ignore change");
+            .must_with("apply .sync-ignore change");
         assert!(
             !root.as_path().join(".sync-ignore").exists(),
             ".sync-ignore remote change must not be applied live"
         );
 
         // A remote delete of an ignored path must not remove anything.
-        std::fs::write(root.as_path().join("keep.log"), "data").unwrap();
+        std::fs::write(root.as_path().join("keep.log"), "data").must();
         engine
             .apply_remote_change(&Change::remote_deleted(
                 "prefix/keep.log".to_string(),
@@ -8571,7 +8581,7 @@ mod tests {
                 None,
             ))
             .await
-            .expect("apply ignored delete");
+            .must_with("apply ignored delete");
         assert!(
             root.as_path().join("keep.log").exists(),
             "ignored remote delete must not remove the local file"
@@ -8580,8 +8590,8 @@ mod tests {
 
     #[tokio::test]
     async fn internal_paths_stay_protected_even_with_negation_patterns() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
         // A negation attempts to re-include the internal state paths.
         let matcher =
             IgnoreMatcher::from_content("!.couchdb-file-sync/**\n!.couchfs/**\n!.sync-ignore");
@@ -8601,7 +8611,7 @@ mod tests {
                 "1-a".to_string(),
             ))
             .await
-            .expect("apply internal change under negation");
+            .must_with("apply internal change under negation");
         engine
             .apply_remote_change(&Change::remote_created(
                 "prefix/.couchfs/state.db".to_string(),
@@ -8611,7 +8621,7 @@ mod tests {
                 "1-b".to_string(),
             ))
             .await
-            .expect("apply .couchfs change under negation");
+            .must_with("apply .couchfs change under negation");
         engine
             .apply_remote_change(&Change::remote_created(
                 "prefix/.sync-ignore".to_string(),
@@ -8621,7 +8631,7 @@ mod tests {
                 "1-c".to_string(),
             ))
             .await
-            .expect("apply .sync-ignore under negation");
+            .must_with("apply .sync-ignore under negation");
 
         assert!(
             !root
@@ -8651,9 +8661,9 @@ mod tests {
 
     #[tokio::test]
     async fn rebuild_upload_failure_retains_baseline_and_refuses_sync_until_resumed() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
-        std::fs::write(root.as_path().join("up.txt"), b"local content").unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
+        std::fs::write(root.as_path().join("up.txt"), b"local content").must();
 
         // The FIRST save of the planned upload fails transiently.
         let canned = CannedCouch {
@@ -8678,14 +8688,14 @@ mod tests {
                 Utc::now() - Duration::days(1),
             ))
             .await
-            .unwrap();
+            .must();
 
         // The first publication attempt fails after the plan is journaled but
         // before the baseline is cleared.
         let err = engine
             .rebuild_remote_from_local()
             .await
-            .expect_err("transient upload failure must abort the rebuild");
+            .must_err_with("transient upload failure must abort the rebuild");
         assert!(
             err.to_string().contains("simulated transient save failure"),
             "unexpected error: {err}"
@@ -8694,7 +8704,7 @@ mod tests {
         // The baseline is retained: prior tracked state survives a failed
         // rebuild instead of being cleared up front.
         assert!(
-            engine.get_file_state("up.txt").await.unwrap().is_some(),
+            engine.get_file_state("up.txt").await.must().is_some(),
             "a failed rebuild must retain the previous baseline, not clear it"
         );
 
@@ -8703,8 +8713,8 @@ mod tests {
             .local_db
             .get_remote_rebuild_journal()
             .await
-            .unwrap()
-            .expect("a failed rebuild must leave a journal");
+            .must()
+            .must_with("a failed rebuild must leave a journal");
         assert_eq!(journal.uploads, vec!["up.txt".to_string()]);
         assert_eq!(
             journal.uploads_done, 0,
@@ -8716,7 +8726,7 @@ mod tests {
         let sync_err = engine
             .sync()
             .await
-            .expect_err("normal sync must be refused while a rebuild is pending");
+            .must_err_with("normal sync must be refused while a rebuild is pending");
         assert!(
             sync_err
                 .to_string()
@@ -8730,28 +8740,28 @@ mod tests {
         let retry = engine
             .rebuild_remote_from_local()
             .await
-            .expect("retry must complete the rebuild");
+            .must_with("retry must complete the rebuild");
         assert_eq!(retry.uploaded.0, 1);
         assert_eq!(
-            engine.local_db.get_remote_rebuild_journal().await.unwrap(),
+            engine.local_db.get_remote_rebuild_journal().await.must(),
             None,
             "a completed rebuild must clear the journal"
         );
         assert!(
-            engine.get_file_state("up.txt").await.unwrap().is_none(),
+            engine.get_file_state("up.txt").await.must().is_none(),
             "a completed rebuild must reset tracked state"
         );
         engine
             .sync()
             .await
-            .expect("normal sync resumes after rebuild");
+            .must_with("normal sync resumes after rebuild");
     }
 
     #[tokio::test]
     async fn rebuild_delete_failure_retains_baseline_and_resumes() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
-        std::fs::write(root.as_path().join("keep.txt"), b"keep").unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
+        std::fs::write(root.as_path().join("keep.txt"), b"keep").must();
 
         // A remote orphan would be deleted by the rebuild; its delete fails once.
         let canned = CannedCouch {
@@ -8777,12 +8787,12 @@ mod tests {
                 Utc::now() - Duration::days(1),
             ))
             .await
-            .unwrap();
+            .must();
 
         let err = engine
             .rebuild_remote_from_local()
             .await
-            .expect_err("transient delete failure must abort the rebuild");
+            .must_err_with("transient delete failure must abort the rebuild");
         assert!(
             err.to_string()
                 .contains("simulated transient delete failure"),
@@ -8794,8 +8804,8 @@ mod tests {
             .local_db
             .get_remote_rebuild_journal()
             .await
-            .unwrap()
-            .expect("delete failure must leave a journal");
+            .must()
+            .must_with("delete failure must leave a journal");
         assert_eq!(
             journal.uploads_done, 1,
             "upload completed before the failed delete"
@@ -8803,7 +8813,7 @@ mod tests {
         assert_eq!(journal.deletes_done, 0, "delete failed before progress");
         assert_eq!(journal.deletes, vec!["prefix/old.txt".to_string()]);
         assert!(
-            engine.get_file_state("keep.txt").await.unwrap().is_some(),
+            engine.get_file_state("keep.txt").await.must().is_some(),
             "a failed rebuild must retain the previous baseline"
         );
 
@@ -8812,15 +8822,15 @@ mod tests {
         let retry = engine
             .rebuild_remote_from_local()
             .await
-            .expect("retry must complete the rebuild");
+            .must_with("retry must complete the rebuild");
         assert_eq!(retry.uploaded.0, 1);
         assert_eq!(retry.deleted_remote, 1);
         assert_eq!(
-            engine.local_db.get_remote_rebuild_journal().await.unwrap(),
+            engine.local_db.get_remote_rebuild_journal().await.must(),
             None
         );
         assert!(
-            engine.get_file_state("keep.txt").await.unwrap().is_none(),
+            engine.get_file_state("keep.txt").await.must().is_none(),
             "a completed rebuild must reset tracked state"
         );
     }
@@ -8830,16 +8840,16 @@ mod tests {
         if is_effective_root() {
             return; // root bypasses permission checks; the test is void.
         }
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("visible.txt"), b"keep").unwrap();
+        let dir = tempfile::tempdir().must();
+        std::fs::write(dir.path().join("visible.txt"), b"keep").must();
         let locked_dir = dir.path().join("locked");
-        std::fs::create_dir_all(&locked_dir).unwrap();
-        std::fs::write(locked_dir.join("hidden.txt"), b"secret").unwrap();
-        let mut perms = std::fs::metadata(&locked_dir).unwrap().permissions();
+        std::fs::create_dir_all(&locked_dir).must();
+        std::fs::write(locked_dir.join("hidden.txt"), b"secret").must();
+        let mut perms = std::fs::metadata(&locked_dir).must().permissions();
         std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o000);
-        std::fs::set_permissions(&locked_dir, perms).unwrap();
+        std::fs::set_permissions(&locked_dir, perms).must();
 
-        let root = SyncDirPath::new(dir.path()).unwrap();
+        let root = SyncDirPath::new(dir.path()).must();
 
         // A remote orphan that WOULD be deleted if the rebuild ran.
         let canned = CannedCouch {
@@ -8862,27 +8872,23 @@ mod tests {
                 Utc::now() - Duration::days(1),
             ))
             .await
-            .unwrap();
+            .must();
 
         let err = engine
             .rebuild_remote_from_local()
             .await
-            .expect_err("incomplete scan must abort the rebuild");
+            .must_err_with("incomplete scan must abort the rebuild");
         assert!(
             err.to_string().contains("scan is incomplete"),
             "unexpected error: {err}"
         );
         assert_eq!(
-            engine.local_db.get_remote_rebuild_journal().await.unwrap(),
+            engine.local_db.get_remote_rebuild_journal().await.must(),
             None,
             "an aborted rebuild must not leave a journal"
         );
         assert!(
-            engine
-                .get_file_state("visible.txt")
-                .await
-                .unwrap()
-                .is_some(),
+            engine.get_file_state("visible.txt").await.must().is_some(),
             "an aborted rebuild must retain the baseline"
         );
         assert_eq!(
@@ -8893,15 +8899,15 @@ mod tests {
     }
 
     fn safe_path() -> impl Strategy<Value = String> {
-        proptest::string::string_regex("[A-Za-z0-9_./-]{0,40}").unwrap()
+        proptest::string::string_regex("[A-Za-z0-9_./-]{0,40}").must()
     }
 
     fn safe_token() -> impl Strategy<Value = String> {
-        proptest::string::string_regex("[a-z0-9]{0,12}").unwrap()
+        proptest::string::string_regex("[a-z0-9]{0,12}").must()
     }
 
     fn safe_rev_token() -> impl Strategy<Value = String> {
-        proptest::string::string_regex("[a-z0-9-]{1,12}").unwrap()
+        proptest::string::string_regex("[a-z0-9-]{1,12}").must()
     }
 
     fn proptest_engine_with_prefix() -> SyncEngine {
@@ -8921,28 +8927,26 @@ mod tests {
         .with_max_file_size(Some(limit))
     }
 
-    #[allow(
-        clippy::fn_params_excessive_bools,
-        reason = "test helper builds generated live/deleted snapshot variants"
-    )]
-    fn snapshot(hash: &str, rev: &str, deleted: bool) -> RemoteState {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum DocPresence {
+        Live,
+        Deleted,
+    }
+
+    fn snapshot(hash: &str, rev: &str, deleted: DocPresence) -> RemoteState {
         RemoteState {
             hash: hash.to_string(),
             size: 0,
             modified_at: Utc::now(),
-            couch_rev: CouchRev::new(rev).expect("test snapshot revision must be non-empty"),
-            deleted,
+            couch_rev: CouchRev::new(rev).must_with("test snapshot revision must be non-empty"),
+            deleted: deleted == DocPresence::Deleted,
         }
     }
 
-    #[allow(
-        clippy::fn_params_excessive_bools,
-        reason = "test helper builds generated live/deleted document variants"
-    )]
-    fn live_doc(hash: &str, rev: Option<&str>, deleted: bool) -> FileDoc {
+    fn live_doc(hash: &str, rev: Option<&str>, deleted: DocPresence) -> FileDoc {
         let mut doc = FileDoc::new("prefix/file.txt".to_string(), hash.to_string(), 0);
         doc.rev = rev.map(str::to_string);
-        doc.deleted = deleted;
+        doc.deleted = deleted == DocPresence::Deleted;
         doc
     }
 
@@ -8955,8 +8959,8 @@ mod tests {
         // The remote doc is gone and triage supplied no remote change to
         // describe it. This used to unwrap `remote_change`; it must now
         // surface as an error instead of panicking.
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
         let engine = SyncEngine::with_ignore(
             test_canned_couch("prefix/", CannedCouch::default()),
             test_local_db(),
@@ -8982,7 +8986,7 @@ mod tests {
                 &mut conflicts,
             )
             .await
-            .expect_err("missing remote change must return an error, not panic");
+            .must_err_with("missing remote change must return an error, not panic");
 
         assert!(
             err.to_string().contains("no remote change to describe"),
@@ -9070,7 +9074,7 @@ mod tests {
         fn remote_version_changed_is_false_without_live_doc(
             hash in safe_token(),
             rev in safe_rev_token(),
-            deleted in any::<bool>(),
+            deleted in prop::sample::select(vec![DocPresence::Live, DocPresence::Deleted]),
         ) {
             let snapshot = snapshot(&hash, &rev, deleted);
             prop_assert!(!SyncEngine::remote_version_changed(None, &snapshot));
@@ -9080,7 +9084,7 @@ mod tests {
         fn remote_version_changed_is_false_for_live_tombstone(
             snapshot_hash in safe_token(),
             snapshot_rev in safe_rev_token(),
-            snapshot_deleted in any::<bool>(),
+            snapshot_deleted in prop::sample::select(vec![DocPresence::Live, DocPresence::Deleted]),
             doc_hash in safe_token(),
             doc_rev in prop_oneof![
                 Just(None::<String>),
@@ -9088,7 +9092,7 @@ mod tests {
             ],
         ) {
             let snapshot = snapshot(&snapshot_hash, &snapshot_rev, snapshot_deleted);
-            let doc = live_doc(&doc_hash, doc_rev.as_deref(), true);
+            let doc = live_doc(&doc_hash, doc_rev.as_deref(), DocPresence::Deleted);
             prop_assert!(!SyncEngine::remote_version_changed(Some(&doc), &snapshot));
         }
 
@@ -9102,8 +9106,8 @@ mod tests {
                 safe_rev_token().prop_map(Some),
             ],
         ) {
-            let snapshot = snapshot(&snapshot_hash, &snapshot_rev, true);
-            let doc = live_doc(&doc_hash, doc_rev.as_deref(), false);
+            let snapshot = snapshot(&snapshot_hash, &snapshot_rev, DocPresence::Deleted);
+            let doc = live_doc(&doc_hash, doc_rev.as_deref(), DocPresence::Live);
             prop_assert!(SyncEngine::remote_version_changed(Some(&doc), &snapshot));
         }
 
@@ -9117,8 +9121,8 @@ mod tests {
             snapshot_hash in safe_token(),
             doc_hash in safe_token(),
         ) {
-            let snapshot = snapshot(&snapshot_hash, "2-abc", false);
-            let doc = live_doc(&doc_hash, doc_rev.as_deref(), false);
+            let snapshot = snapshot(&snapshot_hash, "2-abc", DocPresence::Live);
+            let doc = live_doc(&doc_hash, doc_rev.as_deref(), DocPresence::Live);
             prop_assert_eq!(
                 SyncEngine::remote_version_changed(Some(&doc), &snapshot),
                 doc_rev.as_deref() != Some("2-abc")
@@ -9134,8 +9138,8 @@ mod tests {
                 safe_rev_token().prop_map(Some),
             ],
         ) {
-            let snapshot = snapshot(&snapshot_hash, CouchRev::DEFAULT_REV, false);
-            let doc = live_doc(&doc_hash, doc_rev.as_deref(), false);
+            let snapshot = snapshot(&snapshot_hash, CouchRev::DEFAULT_REV, DocPresence::Live);
+            let doc = live_doc(&doc_hash, doc_rev.as_deref(), DocPresence::Live);
             let expected =
                 !snapshot_hash.is_empty() && !doc_hash.is_empty() && doc_hash != snapshot_hash;
             prop_assert_eq!(SyncEngine::remote_version_changed(Some(&doc), &snapshot), expected);
@@ -9150,10 +9154,15 @@ mod tests {
                 safe_rev_token().prop_map(Some),
             ],
         ) {
-            let mut value = serde_json::to_value(snapshot(&snapshot_hash, CouchRev::DEFAULT_REV, false)).unwrap();
+            let mut value = serde_json::to_value(snapshot(
+                &snapshot_hash,
+                CouchRev::DEFAULT_REV,
+                DocPresence::Live,
+            ))
+            .must();
             value["couch_rev"] = serde_json::Value::String(String::new());
-            let snapshot: RemoteState = serde_json::from_value(value).unwrap();
-            let doc = live_doc(&doc_hash, doc_rev.as_deref(), false);
+            let snapshot: RemoteState = serde_json::from_value(value).must();
+            let doc = live_doc(&doc_hash, doc_rev.as_deref(), DocPresence::Live);
             let expected =
                 !snapshot_hash.is_empty() && !doc_hash.is_empty() && doc_hash != snapshot_hash;
             prop_assert_eq!(SyncEngine::remote_version_changed(Some(&doc), &snapshot), expected);
@@ -9193,7 +9202,7 @@ mod tests {
                     Change::remote_created(
                         path.clone(),
                         format!("hash-{i}"),
-                        u64::try_from(i).unwrap(),
+                        u64::try_from(i).must(),
                         Utc::now(),
                         format!("1-{i}"),
                     )
@@ -9206,9 +9215,9 @@ mod tests {
             }
             prop_assert_eq!(index.len(), first_seen.len());
             for (path, &first) in &first_seen {
-                let indexed = index.get(path).unwrap();
+                let indexed = index.get(path).must();
                 prop_assert_eq!(indexed.path(), *path);
-                prop_assert_eq!(indexed.size(), Some(u64::try_from(first).unwrap()));
+                prop_assert_eq!(indexed.size(), Some(u64::try_from(first).must()));
             }
         }
     }
@@ -9217,26 +9226,26 @@ mod tests {
 
     #[tokio::test]
     async fn current_local_hash_returns_content_hash_or_none_for_absent_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
-        std::fs::write(root.as_path().join("data.bin"), b"abc").unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
+        std::fs::write(root.as_path().join("data.bin"), b"abc").must();
         let engine = SyncEngine::new(test_couchdb(), test_local_db(), root.clone());
 
         let hash = engine
             .current_local_hash("data.bin")
             .await
-            .expect("hash read")
-            .expect("present file");
+            .must_with("hash read")
+            .must_with("present file");
         assert_eq!(
             hash,
-            compute_file_hash(&root.as_path().join("data.bin")).unwrap()
+            compute_file_hash(&root.as_path().join("data.bin")).must()
         );
 
         assert_eq!(
             engine
                 .current_local_hash("missing.bin")
                 .await
-                .expect("absent read"),
+                .must_with("absent read"),
             None,
             "an absent file has no current hash"
         );
@@ -9244,67 +9253,67 @@ mod tests {
 
     #[tokio::test]
     async fn revalidate_local_baseline_protects_changed_and_untracked_content() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().must();
         let file = dir.path().join("f.txt");
-        std::fs::write(&file, b"abc").unwrap();
+        std::fs::write(&file, b"abc").must();
         let matching_hash = compute_bytes_hash(b"abc");
 
         // Untracked content is protected.
         let err = revalidate_local_baseline("f.txt", &file, None)
             .await
-            .expect_err("untracked local content must abort");
+            .must_err_with("untracked local content must abort");
         assert!(format!("{err:#}").contains("no tracked sync state"));
 
         // Matching stored state is safe.
         let stored = FileState::new("f.txt".to_string(), matching_hash.clone(), 3, Utc::now());
         revalidate_local_baseline("f.txt", &file, Some(&stored))
             .await
-            .expect("matching baseline is safe");
+            .must_with("matching baseline is safe");
 
         // A differing stored hash aborts to protect the local edit.
         let stale = FileState::new("f.txt".to_string(), "stale-hash".to_string(), 3, Utc::now());
         let err = revalidate_local_baseline("f.txt", &file, Some(&stale))
             .await
-            .expect_err("changed local content must abort");
+            .must_err_with("changed local content must abort");
         assert!(format!("{err:#}").contains("changed on disk"));
 
         // No local file is safe to create/install fresh.
         revalidate_local_baseline("f.txt", &dir.path().join("absent.txt"), Some(&stored))
             .await
-            .expect("absent local file is safe");
+            .must_with("absent local file is safe");
     }
 
     #[test]
     fn validate_apply_settings_rejects_zero_batch_and_zero_parallel() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
 
         // Sequential mode ignores max_parallel, so a zero bound is valid.
         let sequential = SyncEngine::new(test_couchdb(), test_local_db(), root.clone())
             .with_apply_settings(Parallelism::Sequential, 0, 1);
         sequential
             .validate_apply_settings()
-            .expect("sequential zero max_parallel is valid");
+            .must_with("sequential zero max_parallel is valid");
 
         let parallel = SyncEngine::new(test_couchdb(), test_local_db(), root.clone())
             .with_apply_settings(Parallelism::Parallel, 0, 1);
         let err = parallel
             .validate_apply_settings()
-            .expect_err("parallel zero max_parallel must fail");
+            .must_err_with("parallel zero max_parallel must fail");
         assert!(format!("{err:#}").contains("max_parallel must be >= 1"));
 
         let zero_batch = SyncEngine::new(test_couchdb(), test_local_db(), root)
             .with_apply_settings(Parallelism::Sequential, 1, 0);
         let err = zero_batch
             .validate_apply_settings()
-            .expect_err("zero batch size must fail");
+            .must_err_with("zero batch size must fail");
         assert!(format!("{err:#}").contains("batch_size must be >= 1"));
     }
 
     #[test]
     fn effective_apply_concurrency_is_one_when_sequential_and_max_when_parallel() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
 
         let sequential = SyncEngine::new(test_couchdb(), test_local_db(), root.clone())
             .with_apply_settings(Parallelism::Sequential, 4, 1);
@@ -9328,8 +9337,8 @@ mod tests {
 
     #[tokio::test]
     async fn filter_oversized_keeps_at_limit_and_reports_each_oversized_change() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
         let engine =
             SyncEngine::new(test_couchdb(), test_local_db(), root).with_max_file_size(Some(10));
 
@@ -9359,7 +9368,7 @@ mod tests {
         let (kept_uploads, kept_downloads) = engine
             .filter_oversized(uploads, downloads, DryRun::Apply, &mut report)
             .await
-            .expect("filter");
+            .must_with("filter");
 
         assert_eq!(
             kept_uploads.iter().map(Change::path).collect::<Vec<_>>(),
@@ -9386,13 +9395,13 @@ mod tests {
 
     #[tokio::test]
     async fn stage_remote_download_verifies_and_stages_content() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
         let remote = "prefix/a.txt";
         let doc = FileDoc::new(remote.to_string(), String::new(), 3);
         let engine = SyncEngine::with_ignore(
             CouchDb::for_test_with_canned("prefix/", canned_file(remote, doc, b"abc")),
-            LocalDb::open_in_memory().unwrap(),
+            LocalDb::open_in_memory().must(),
             root.clone(),
             IgnoreMatcher::empty(),
         );
@@ -9400,13 +9409,13 @@ mod tests {
         let staged = engine
             .stage_remote_download(remote, "a.txt")
             .await
-            .expect("stage")
-            .expect("downloadable content");
+            .must_with("stage")
+            .must_with("downloadable content");
         assert_eq!(staged.local_path, "a.txt");
         assert_eq!(staged.hash, compute_bytes_hash(b"abc"));
         assert_eq!(staged.size, 3);
         assert_eq!(
-            tokio::fs::read(&staged.staging).await.unwrap(),
+            tokio::fs::read(&staged.staging).await.must(),
             b"abc",
             "staged bytes must be durable before the journal"
         );
@@ -9414,27 +9423,27 @@ mod tests {
 
     #[tokio::test]
     async fn stage_remote_download_rejects_tombstone_missing_hash_mismatch_and_oversize() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
         let remote = "prefix/a.txt";
 
         let mut tombstone = FileDoc::new(remote.to_string(), String::new(), 3);
         tombstone.deleted = true;
         let engine = SyncEngine::with_ignore(
             CouchDb::for_test_with_canned("prefix/", canned_file(remote, tombstone, b"abc")),
-            LocalDb::open_in_memory().unwrap(),
+            LocalDb::open_in_memory().must(),
             root.clone(),
             IgnoreMatcher::empty(),
         );
         let err = engine
             .stage_remote_download(remote, "a.txt")
             .await
-            .expect_err("tombstone must not be staged");
+            .must_err_with("tombstone must not be staged");
         assert!(format!("{err:#}").contains("deleted"));
 
         let missing = SyncEngine::with_ignore(
             CouchDb::for_test_with_canned("prefix/", CannedCouch::default()),
-            LocalDb::open_in_memory().unwrap(),
+            LocalDb::open_in_memory().must(),
             root.clone(),
             IgnoreMatcher::empty(),
         );
@@ -9449,20 +9458,20 @@ mod tests {
         let mismatch_doc = FileDoc::new(remote.to_string(), "wrong-hash".to_string(), 3);
         let mismatch = SyncEngine::with_ignore(
             CouchDb::for_test_with_canned("prefix/", canned_file(remote, mismatch_doc, b"abc")),
-            LocalDb::open_in_memory().unwrap(),
+            LocalDb::open_in_memory().must(),
             root.clone(),
             IgnoreMatcher::empty(),
         );
         let err = mismatch
             .stage_remote_download(remote, "a.txt")
             .await
-            .expect_err("hash mismatch must abort");
+            .must_err_with("hash mismatch must abort");
         assert!(format!("{err:#}").contains("hash mismatch"));
 
         let oversize_doc = FileDoc::new(remote.to_string(), String::new(), 3);
         let oversize = SyncEngine::with_ignore(
             CouchDb::for_test_with_canned("prefix/", canned_file(remote, oversize_doc, b"abc")),
-            LocalDb::open_in_memory().unwrap(),
+            LocalDb::open_in_memory().must(),
             root.clone(),
             IgnoreMatcher::empty(),
         )
@@ -9470,21 +9479,21 @@ mod tests {
         let err = oversize
             .stage_remote_download(remote, "a.txt")
             .await
-            .expect_err("oversized metadata must abort before allocation");
+            .must_err_with("oversized metadata must abort before allocation");
         assert!(format!("{err:#}").contains("exceeds configured max_file_size"));
     }
 
     #[tokio::test]
     async fn stage_remote_download_preserves_nonempty_local_directory() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
-        std::fs::create_dir_all(root.as_path().join("a.txt")).unwrap();
-        std::fs::write(root.as_path().join("a.txt").join("keep.txt"), "keep").unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
+        std::fs::create_dir_all(root.as_path().join("a.txt")).must();
+        std::fs::write(root.as_path().join("a.txt").join("keep.txt"), "keep").must();
         let remote = "prefix/a.txt";
         let doc = FileDoc::new(remote.to_string(), String::new(), 3);
         let engine = SyncEngine::with_ignore(
             CouchDb::for_test_with_canned("prefix/", canned_file(remote, doc, b"abc")),
-            LocalDb::open_in_memory().unwrap(),
+            LocalDb::open_in_memory().must(),
             root.clone(),
             IgnoreMatcher::empty(),
         );
@@ -9493,7 +9502,7 @@ mod tests {
             engine
                 .stage_remote_download(remote, "a.txt")
                 .await
-                .unwrap()
+                .must()
                 .is_none(),
             "a nonempty local directory must never be replaced by a staged file"
         );
@@ -9501,8 +9510,8 @@ mod tests {
 
     #[tokio::test]
     async fn write_keep_both_preservation_uses_configured_or_legacy_path_and_suffix() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
         let remote = "prefix/a.txt";
         let engine = SyncEngine::with_ignore(
             CouchDb::for_test_with_canned(
@@ -9519,7 +9528,7 @@ mod tests {
                     ..Default::default()
                 },
             ),
-            LocalDb::open_in_memory().unwrap(),
+            LocalDb::open_in_memory().must(),
             root.clone(),
             IgnoreMatcher::empty(),
         );
@@ -9528,10 +9537,10 @@ mod tests {
         let nested = engine
             .write_keep_both_preservation("dir/a.txt", remote)
             .await
-            .expect("nested preservation");
+            .must_with("nested preservation");
         assert_eq!(nested, "dir/.a.txt.remote");
         assert_eq!(
-            std::fs::read_to_string(root.as_path().join(&nested)).unwrap(),
+            std::fs::read_to_string(root.as_path().join(&nested)).must(),
             "remote"
         );
 
@@ -9539,37 +9548,37 @@ mod tests {
         let flat = engine
             .write_keep_both_preservation("a.txt", remote)
             .await
-            .expect("root preservation");
+            .must_with("root preservation");
         assert_eq!(flat, ".a.txt.remote");
         assert_eq!(
-            std::fs::read_to_string(root.as_path().join(&flat)).unwrap(),
+            std::fs::read_to_string(root.as_path().join(&flat)).must(),
             "remote"
         );
 
         // An existing preservation copy forces the numeric suffix.
-        std::fs::write(root.as_path().join("dir/.a.txt.remote"), "old").unwrap();
+        std::fs::write(root.as_path().join("dir/.a.txt.remote"), "old").must();
         let suffixed = engine
             .write_keep_both_preservation("dir/a.txt", remote)
             .await
-            .expect("suffixed preservation");
+            .must_with("suffixed preservation");
         assert_eq!(suffixed, "dir/.a.txt.remote.1");
         assert_eq!(
-            std::fs::read_to_string(root.as_path().join(&suffixed)).unwrap(),
+            std::fs::read_to_string(root.as_path().join(&suffixed)).must(),
             "remote"
         );
     }
 
     #[tokio::test]
     async fn resume_local_rebuild_commit_installs_staged_and_deletes_obsolete() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
-        std::fs::create_dir_all(root.as_path().join(".couchdb-file-sync")).unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
+        std::fs::create_dir_all(root.as_path().join(".couchdb-file-sync")).must();
         let engine = SyncEngine::new(test_couchdb(), test_local_db(), root.clone());
 
         let staging = engine.rebuild_stage_dir().join("a.txt");
-        std::fs::create_dir_all(staging.parent().unwrap()).unwrap();
-        std::fs::write(&staging, "staged").unwrap();
-        std::fs::write(root.as_path().join("b.txt"), "obsolete").unwrap();
+        std::fs::create_dir_all(staging.parent().must()).must();
+        std::fs::write(&staging, "staged").must();
+        std::fs::write(root.as_path().join("b.txt"), "obsolete").must();
 
         let journal = RebuildJournal {
             staged: vec![JournalStaged {
@@ -9582,17 +9591,17 @@ mod tests {
             deletes: vec!["b.txt".to_string()],
         };
         let journal_path = engine.rebuild_journal_path();
-        std::fs::write(&journal_path, serde_json::to_vec_pretty(&journal).unwrap()).unwrap();
+        std::fs::write(&journal_path, serde_json::to_vec_pretty(&journal).must()).must();
 
         let report = engine
             .resume_local_rebuild_commit()
             .await
-            .expect("resume")
-            .expect("journal present");
+            .must_with("resume")
+            .must_with("journal present");
         assert_eq!(report.downloaded.0, 1);
         assert_eq!(report.deleted_local, 1);
         assert_eq!(
-            std::fs::read_to_string(root.as_path().join("a.txt")).unwrap(),
+            std::fs::read_to_string(root.as_path().join("a.txt")).must(),
             "staged",
             "staged content must be installed"
         );
@@ -9608,15 +9617,15 @@ mod tests {
 
     #[tokio::test]
     async fn commit_local_rebuild_installs_staged_deletes_obsolete_and_resets_baseline() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
-        std::fs::create_dir_all(root.as_path().join(".couchdb-file-sync")).unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
+        std::fs::create_dir_all(root.as_path().join(".couchdb-file-sync")).must();
         let engine = SyncEngine::new(test_couchdb(), test_local_db(), root.clone());
 
         let staging = engine.rebuild_stage_dir().join("a.txt");
-        std::fs::create_dir_all(staging.parent().unwrap()).unwrap();
-        std::fs::write(&staging, "new-content").unwrap();
-        std::fs::write(root.as_path().join("b.txt"), "obsolete").unwrap();
+        std::fs::create_dir_all(staging.parent().must()).must();
+        std::fs::write(&staging, "new-content").must();
+        std::fs::write(root.as_path().join("b.txt"), "obsolete").must();
 
         let staged = vec![StagedDownload {
             local_path: "a.txt".to_string(),
@@ -9629,26 +9638,26 @@ mod tests {
         engine
             .commit_local_rebuild(staged, &["b.txt".to_string()], &mut report)
             .await
-            .expect("commit");
+            .must_with("commit");
 
         assert_eq!(report.downloaded.0, 1);
         assert_eq!(report.deleted_local, 1);
         assert_eq!(
-            std::fs::read_to_string(root.as_path().join("a.txt")).unwrap(),
+            std::fs::read_to_string(root.as_path().join("a.txt")).must(),
             "new-content"
         );
         assert!(!root.as_path().join("b.txt").exists());
         assert!(!engine.rebuild_journal_path().exists());
         assert!(
-            engine.get_file_state("a.txt").await.unwrap().is_some(),
+            engine.get_file_state("a.txt").await.must().is_some(),
             "the installed file must populate the baseline"
         );
     }
 
     #[tokio::test]
     async fn collect_orphans_runs_when_grace_is_configured() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
         let engine = SyncEngine::new(
             CouchDb::for_test_with_canned("prefix/", CannedCouch::default()),
             test_local_db(),
@@ -9666,8 +9675,8 @@ mod tests {
 
     #[test]
     fn engine_state_dir_prefers_new_then_old_then_default() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
         let engine = SyncEngine::new(test_couchdb(), test_local_db(), root.clone());
 
         assert_eq!(
@@ -9675,10 +9684,10 @@ mod tests {
             root.as_path().join(".couchdb-file-sync")
         );
 
-        std::fs::create_dir_all(root.as_path().join(".couchfs")).unwrap();
+        std::fs::create_dir_all(root.as_path().join(".couchfs")).must();
         assert_eq!(engine.state_dir(), root.as_path().join(".couchfs"));
 
-        std::fs::create_dir_all(root.as_path().join(".couchdb-file-sync")).unwrap();
+        std::fs::create_dir_all(root.as_path().join(".couchdb-file-sync")).must();
         assert_eq!(
             engine.state_dir(),
             root.as_path().join(".couchdb-file-sync")
@@ -9687,8 +9696,8 @@ mod tests {
 
     #[test]
     fn engine_rebuild_paths_derive_from_state_dir() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
         let engine = SyncEngine::new(test_couchdb(), test_local_db(), root.clone());
         assert_eq!(
             engine.rebuild_stage_dir(),
@@ -9706,27 +9715,30 @@ mod tests {
 
     #[tokio::test]
     async fn write_rebuild_journal_persists_the_plan() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
-        std::fs::create_dir_all(root.as_path().join(".couchdb-file-sync")).unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
+        std::fs::create_dir_all(root.as_path().join(".couchdb-file-sync")).must();
         let engine = SyncEngine::new(test_couchdb(), test_local_db(), root);
 
         let journal = RebuildJournal {
             staged: Vec::new(),
             deletes: vec!["gone.txt".to_string()],
         };
-        engine.write_rebuild_journal(&journal).await.expect("write");
-        let bytes = std::fs::read(engine.rebuild_journal_path()).unwrap();
-        let parsed: RebuildJournal = serde_json::from_slice(&bytes).unwrap();
+        engine
+            .write_rebuild_journal(&journal)
+            .await
+            .must_with("write");
+        let bytes = std::fs::read(engine.rebuild_journal_path()).must();
+        let parsed: RebuildJournal = serde_json::from_slice(&bytes).must();
         assert_eq!(parsed.deletes, vec!["gone.txt".to_string()]);
     }
 
     #[tokio::test]
     async fn install_staged_is_idempotent_when_target_already_exists() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
         let engine = SyncEngine::new(test_couchdb(), test_local_db(), root.clone());
-        std::fs::write(root.as_path().join("installed.txt"), "already").unwrap();
+        std::fs::write(root.as_path().join("installed.txt"), "already").must();
 
         let entry = JournalStaged {
             local_path: "installed.txt".to_string(),
@@ -9738,13 +9750,13 @@ mod tests {
         engine
             .install_staged(&entry)
             .await
-            .expect("an already-installed target must be idempotent");
+            .must_with("an already-installed target must be idempotent");
     }
 
     #[tokio::test]
     async fn get_remote_content_returns_the_remote_bytes() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
         let remote = "prefix/a.txt";
         let engine = SyncEngine::with_ignore(
             CouchDb::for_test_with_canned(
@@ -9755,17 +9767,17 @@ mod tests {
                     b"abc",
                 ),
             ),
-            LocalDb::open_in_memory().unwrap(),
+            LocalDb::open_in_memory().must(),
             root,
             IgnoreMatcher::empty(),
         );
-        assert_eq!(engine.get_remote_content("a.txt").await.unwrap(), b"abc");
+        assert_eq!(engine.get_remote_content("a.txt").await.must(), b"abc");
     }
 
     #[test]
     fn incoming_path_is_ignored_uses_the_ignore_policy() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
         let engine = SyncEngine::with_ignore(
             test_couchdb(),
             test_local_db(),
@@ -9778,8 +9790,8 @@ mod tests {
 
     #[tokio::test]
     async fn live_remote_state_reports_hash_size_revision_and_tombstone_flag() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
         let remote = "prefix/a.txt";
         let engine = SyncEngine::with_ignore(
             CouchDb::for_test_with_canned(
@@ -9790,7 +9802,7 @@ mod tests {
                     b"abc",
                 ),
             ),
-            LocalDb::open_in_memory().unwrap(),
+            LocalDb::open_in_memory().must(),
             root.clone(),
             IgnoreMatcher::empty(),
         );
@@ -9798,8 +9810,8 @@ mod tests {
         let state = engine
             .live_remote_state(remote)
             .await
-            .expect("state")
-            .expect("present remote");
+            .must_with("state")
+            .must_with("present remote");
         assert_eq!(state.hash, compute_bytes_hash(b"abc"));
         assert_eq!(state.size, 3);
         assert!(!state.deleted);
@@ -9808,7 +9820,7 @@ mod tests {
             engine
                 .live_remote_state("prefix/missing.txt")
                 .await
-                .expect("missing read")
+                .must_with("missing read")
                 .is_none(),
             "an absent remote has no live state"
         );
@@ -9816,9 +9828,9 @@ mod tests {
 
     #[tokio::test]
     async fn local_state_for_decision_prefers_on_disk_state_for_edits() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
-        std::fs::write(root.as_path().join("a.txt"), "abc").unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
+        std::fs::write(root.as_path().join("a.txt"), "abc").must();
         let engine = SyncEngine::new(test_couchdb(), test_local_db(), root.clone());
         let stored = std::collections::HashMap::from([(
             "a.txt".to_string(),
@@ -9828,25 +9840,25 @@ mod tests {
         let state = engine
             .local_state_for_decision("a.txt", LocalDeleteKind::Edit, &stored)
             .await
-            .expect("decision state")
-            .expect("on-disk file");
+            .must_with("decision state")
+            .must_with("on-disk file");
         assert_eq!(
             state.hash,
-            compute_file_hash(&root.as_path().join("a.txt")).unwrap()
+            compute_file_hash(&root.as_path().join("a.txt")).must()
         );
 
         let deleted = engine
             .local_state_for_decision("gone.txt", LocalDeleteKind::Delete, &stored)
             .await
-            .expect("delete decision");
+            .must_with("delete decision");
         assert!(deleted.is_none());
     }
 
     #[tokio::test]
     async fn migrate_historical_pollution_removes_phantom_state_and_marks_done() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
-        std::fs::write(root.as_path().join("real.txt"), "real").unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
+        std::fs::write(root.as_path().join("real.txt"), "real").must();
         let local = test_local_db();
         local
             .save_file_state(&FileState::new(
@@ -9855,7 +9867,7 @@ mod tests {
                 4,
                 Utc::now(),
             ))
-            .unwrap();
+            .must();
         let engine = SyncEngine::new(CouchDb::for_test("notes/"), local, root.clone());
 
         let states = vec![FileState::new(
@@ -9867,14 +9879,14 @@ mod tests {
         engine
             .migrate_historical_pollution(&states, "notes/")
             .await
-            .expect("migration");
+            .must_with("migration");
 
         assert_eq!(
             engine
                 .local_db
                 .get_file_states(&["notes/real.txt"])
                 .await
-                .unwrap()
+                .must()
                 .get("notes/real.txt"),
             None,
             "the phantom prefixed state must be removed"
@@ -9884,7 +9896,7 @@ mod tests {
                 .local_db
                 .get_meta("polluted_migration:notes/")
                 .await
-                .unwrap()
+                .must()
                 .is_some(),
             "the migration must record completion"
         );
@@ -9892,8 +9904,8 @@ mod tests {
 
     #[tokio::test]
     async fn record_conflict_persists_the_conflict() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
         let engine = SyncEngine::new(test_couchdb(), test_local_db(), root);
         let conflict = Conflict::new(
             "a.txt".to_string(),
@@ -9903,18 +9915,18 @@ mod tests {
                 size: 3,
                 modified_at: Utc::now(),
                 couch_rev: CouchRev::new("2-abc")
-                    .expect("test conflict revision must be non-empty"),
+                    .must_with("test conflict revision must be non-empty"),
                 deleted: false,
             },
         );
-        engine.record_conflict(&conflict).await.expect("record");
-        assert_eq!(engine.get_conflicts().await.unwrap().len(), 1);
+        engine.record_conflict(&conflict).await.must_with("record");
+        assert_eq!(engine.get_conflicts().await.must().len(), 1);
     }
 
     #[tokio::test]
     async fn apply_one_upload_dry_run_counts_created_and_deleted() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
         let engine = SyncEngine::new(test_couchdb(), test_local_db(), root);
         let worker = engine.apply_worker();
 
@@ -9924,7 +9936,7 @@ mod tests {
             DryRun::Dry,
         )
         .await
-        .expect("dry-run upload");
+        .must_with("dry-run upload");
         assert_eq!(created.uploaded, 1);
         assert_eq!(created.deleted_remote, 0);
 
@@ -9934,15 +9946,15 @@ mod tests {
             DryRun::Dry,
         )
         .await
-        .expect("dry-run delete");
+        .must_with("dry-run delete");
         assert_eq!(deleted.uploaded, 0);
         assert_eq!(deleted.deleted_remote, 1);
     }
 
     #[tokio::test]
     async fn apply_one_download_dry_run_counts_created_and_deleted() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
         let engine = SyncEngine::new(test_couchdb(), test_local_db(), root);
         let worker = engine.apply_worker();
 
@@ -9958,7 +9970,7 @@ mod tests {
             DryRun::Dry,
         )
         .await
-        .expect("dry-run download");
+        .must_with("dry-run download");
         assert_eq!(created.downloaded, 1);
         assert_eq!(created.deleted_local, 0);
 
@@ -9968,15 +9980,15 @@ mod tests {
             DryRun::Dry,
         )
         .await
-        .expect("dry-run delete");
+        .must_with("dry-run delete");
         assert_eq!(deleted.downloaded, 0);
         assert_eq!(deleted.deleted_local, 1);
     }
 
     #[test]
     fn size_bounds_accept_exact_limit_and_reject_above() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
         let engine =
             SyncEngine::new(test_couchdb(), test_local_db(), root).with_max_file_size(Some(5));
         let worker = engine.apply_worker();
@@ -9991,13 +10003,13 @@ mod tests {
 
     #[tokio::test]
     async fn scan_local_changes_does_not_rewrite_identical_stored_state() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
         let file = root.as_path().join("a.txt");
-        std::fs::write(&file, "abc").unwrap();
-        let metadata = std::fs::metadata(&file).unwrap();
-        let hash = compute_file_hash(&file).unwrap();
-        let modified_at = metadata.modified().unwrap().into();
+        std::fs::write(&file, "abc").must();
+        let metadata = std::fs::metadata(&file).must();
+        let hash = compute_file_hash(&file).must();
+        let modified_at = metadata.modified().must().into();
         let fingerprint = ChangeFingerprint::from_metadata(&metadata);
         let local = test_local_db();
         local
@@ -10010,11 +10022,11 @@ mod tests {
                 last_sync_at: Utc::now(),
                 change_fingerprint: fingerprint,
             })
-            .unwrap();
+            .must();
         let engine = SyncEngine::new(test_couchdb(), local, root.clone());
         let before = engine.local_db.save_file_state_calls().await;
 
-        let changes = engine.scan_local_changes(DryRun::Apply).await.unwrap();
+        let changes = engine.scan_local_changes(DryRun::Apply).await.must();
         assert!(changes.is_empty(), "an unchanged tree has no local changes");
         assert_eq!(
             engine.local_db.save_file_state_calls().await,
@@ -10025,9 +10037,9 @@ mod tests {
 
     #[tokio::test]
     async fn detect_conflicts_holds_remote_change_for_unresolved_conflict() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = SyncDirPath::new(dir.path()).unwrap();
-        std::fs::write(root.as_path().join("a.txt"), "local-edit").unwrap();
+        let dir = tempfile::tempdir().must();
+        let root = SyncDirPath::new(dir.path()).must();
+        std::fs::write(root.as_path().join("a.txt"), "local-edit").must();
         let local = test_local_db();
         local
             .save_file_state(&FileState {
@@ -10035,11 +10047,11 @@ mod tests {
                 hash: "stored-old".to_string(),
                 size: 10,
                 modified_at: Utc::now() - chrono::Duration::seconds(10),
-                couch_rev: Some(CouchRev::new("1-old").unwrap()),
+                couch_rev: Some(CouchRev::new("1-old").must()),
                 last_sync_at: Utc::now() - chrono::Duration::seconds(10),
                 change_fingerprint: None,
             })
-            .unwrap();
+            .must();
         let remote = "prefix/a.txt";
         let mut remote_doc = FileDoc::new(remote.to_string(), "remote-hash".to_string(), 6);
         remote_doc.rev = Some("2-remote".to_string());
@@ -10071,7 +10083,7 @@ mod tests {
         let (_, remote_to_apply, conflicts) = engine
             .detect_conflicts(local_changes, remote_changes, DryRun::Apply)
             .await
-            .expect("conflict detection");
+            .must_with("conflict detection");
 
         assert_eq!(conflicts.len(), 1, "both-edited paths must conflict");
         assert!(

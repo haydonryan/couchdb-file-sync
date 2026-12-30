@@ -318,6 +318,7 @@ impl ChangeBatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::Must;
     use chrono::{TimeZone, Utc};
 
     #[test]
@@ -371,7 +372,7 @@ mod tests {
 
     #[test]
     fn test_change_remote_created() {
-        let mtime = Utc.with_ymd_and_hms(2026, 7, 28, 12, 0, 0).unwrap();
+        let mtime = Utc.with_ymd_and_hms(2026, 7, 28, 12, 0, 0).single().must();
         let c = Change::remote_created(
             "/remote/path.txt".into(),
             "hash1".into(),
@@ -390,7 +391,7 @@ mod tests {
 
     #[test]
     fn test_change_remote_modified() {
-        let mtime = Utc.with_ymd_and_hms(2026, 7, 28, 13, 0, 0).unwrap();
+        let mtime = Utc.with_ymd_and_hms(2026, 7, 28, 13, 0, 0).single().must();
         let c = Change::remote_modified(
             "/remote/path.txt".into(),
             "hash2".into(),

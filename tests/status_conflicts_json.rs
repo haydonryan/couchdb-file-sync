@@ -10,78 +10,60 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use couchdb_file_sync::test_support::Must;
+
 const fn binary() -> &'static str {
     env!("CARGO_BIN_EXE_couchdb-file-sync")
 }
 
-#[allow(
-    clippy::expect_used,
-    reason = "test helper must abort if spawning the binary fails"
-)]
 fn run(args: &[&str]) -> std::process::Output {
     Command::new(binary())
         .args(args)
         .output()
-        .expect("spawn couchdb-file-sync binary")
+        .must_with("spawn couchdb-file-sync binary")
 }
 
 /// A scratch root with a `.couchdb-file-sync` state dir so a subsequent
 /// `status`/`conflicts` can open (or fail to open) its state database.
-#[allow(
-    clippy::expect_used,
-    reason = "test helper must abort if temp dir or state dir setup fails"
-)]
 fn scratch_root() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().expect("create temp dir");
+    let dir = tempfile::tempdir().must_with("create temp dir");
     let state = dir.path().join(".couchdb-file-sync");
-    std::fs::create_dir_all(&state).expect("create state dir");
+    std::fs::create_dir_all(&state).must_with("create state dir");
     dir
 }
 
 /// Corrupt a root's state database so opening it fails, modeling a root-level
 /// read failure.
-#[allow(
-    clippy::expect_used,
-    reason = "test helper must abort if writing the corrupt database fails"
-)]
 fn corrupt_state_db(root: &Path) {
     let db = root.join(".couchdb-file-sync").join("state.db");
-    std::fs::write(&db, b"this is not a sqlite database").expect("write corrupt db");
+    std::fs::write(&db, b"this is not a sqlite database").must_with("write corrupt db");
 }
 
 /// Write a config with the given local/remote path pairs and return the config
 /// path. The returned `TempDir` must stay alive for the config file to exist.
-#[allow(
-    clippy::expect_used,
-    reason = "test helper must abort if config file setup fails"
-)]
 fn write_multi_config(pairs: &[(&Path, &str)]) -> (tempfile::TempDir, PathBuf) {
     use std::fmt::Write;
-    let dir = tempfile::tempdir().expect("create config dir");
+    let dir = tempfile::tempdir().must_with("create config dir");
     let cfg = dir.path().join("multi.yaml");
     let mut yaml = String::from("paths:\n");
     for (local, remote) in pairs {
-        let _ = writeln!(
+        let _ignored = writeln!(
             yaml,
             "  - local: \"{}\"\n    remote: \"{}\"",
             local.display(),
             remote
         );
     }
-    std::fs::write(&cfg, yaml).expect("write config");
+    std::fs::write(&cfg, yaml).must_with("write config");
     (dir, cfg)
 }
 
-#[allow(
-    clippy::panic,
-    reason = "test helper must abort with a diagnostic when stdout is not valid JSON"
-)]
 fn parse_stdout(out: &std::process::Output) -> serde_json::Value {
     serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
-        panic!(
+        couchdb_file_sync::test_support::fail(&format!(
             "stdout is not a single valid JSON document: {e}\nstdout={}",
             String::from_utf8_lossy(&out.stdout)
-        )
+        ))
     })
 }
 
@@ -92,7 +74,7 @@ fn status_multi_root_emits_one_aggregate_document_with_errors() {
     corrupt_state_db(bad.path());
     let (_cfg_dir, cfg) = write_multi_config(&[(good.path(), "g/"), (bad.path(), "b/")]);
 
-    let out = run(&["--config", cfg.to_str().unwrap(), "status", "--json"]);
+    let out = run(&["--config", cfg.to_str().must(), "status", "--json"]);
     assert!(
         out.status.success(),
         "status --json exited nonzero: stderr={}",
@@ -103,13 +85,13 @@ fn status_multi_root_emits_one_aggregate_document_with_errors() {
     let roots = parsed
         .get("roots")
         .and_then(serde_json::Value::as_array)
-        .expect("aggregate has roots array");
+        .must_with("aggregate has roots array");
     assert_eq!(roots.len(), 2, "both roots aggregated");
 
     let good_entry = roots
         .iter()
         .find(|r| r["path"] == serde_json::json!(good.path().display().to_string()))
-        .expect("good root present");
+        .must_with("good root present");
     assert!(
         good_entry.get("status").is_some(),
         "good root carries status: {good_entry}"
@@ -119,7 +101,7 @@ fn status_multi_root_emits_one_aggregate_document_with_errors() {
     let bad_entry = roots
         .iter()
         .find(|r| r["path"] == serde_json::json!(bad.path().display().to_string()))
-        .expect("bad root present");
+        .must_with("bad root present");
     assert!(
         bad_entry.get("error").is_some(),
         "bad root carries in-band error: {bad_entry}"
@@ -140,7 +122,7 @@ fn conflicts_multi_root_emits_one_aggregate_document_with_errors() {
     corrupt_state_db(bad.path());
     let (_cfg_dir, cfg) = write_multi_config(&[(good.path(), "g/"), (bad.path(), "b/")]);
 
-    let out = run(&["--config", cfg.to_str().unwrap(), "conflicts", "--json"]);
+    let out = run(&["--config", cfg.to_str().must(), "conflicts", "--json"]);
     assert!(
         out.status.success(),
         "conflicts --json exited nonzero: stderr={}",
@@ -151,13 +133,13 @@ fn conflicts_multi_root_emits_one_aggregate_document_with_errors() {
     let roots = parsed
         .get("roots")
         .and_then(serde_json::Value::as_array)
-        .expect("aggregate has roots array");
+        .must_with("aggregate has roots array");
     assert_eq!(roots.len(), 2, "both roots aggregated");
 
     let good_entry = roots
         .iter()
         .find(|r| r["path"] == serde_json::json!(good.path().display().to_string()))
-        .expect("good root present");
+        .must_with("good root present");
     assert!(
         good_entry.get("conflicts").is_some(),
         "good root carries conflicts array: {good_entry}"
@@ -166,7 +148,7 @@ fn conflicts_multi_root_emits_one_aggregate_document_with_errors() {
     let bad_entry = roots
         .iter()
         .find(|r| r["path"] == serde_json::json!(bad.path().display().to_string()))
-        .expect("bad root present");
+        .must_with("bad root present");
     assert!(
         bad_entry.get("error").is_some(),
         "bad root carries in-band error: {bad_entry}"
@@ -178,7 +160,7 @@ fn status_single_root_preserves_documented_json_shape() {
     let root = scratch_root();
     let (_cfg_dir, cfg) = write_multi_config(&[(root.path(), "r/")]);
 
-    let out = run(&["--config", cfg.to_str().unwrap(), "status", "--json"]);
+    let out = run(&["--config", cfg.to_str().must(), "status", "--json"]);
     assert!(out.status.success(), "status --json exited nonzero");
 
     let parsed = parse_stdout(&out);
@@ -197,7 +179,7 @@ fn conflicts_single_root_preserves_documented_json_shape() {
     let root = scratch_root();
     let (_cfg_dir, cfg) = write_multi_config(&[(root.path(), "r/")]);
 
-    let out = run(&["--config", cfg.to_str().unwrap(), "conflicts", "--json"]);
+    let out = run(&["--config", cfg.to_str().must(), "conflicts", "--json"]);
     assert!(out.status.success(), "conflicts --json exited nonzero");
 
     let parsed = parse_stdout(&out);

@@ -7,15 +7,13 @@
 use couchdb_file_sync::models::{ChunkDoc, LegacyChunkData};
 use std::path::PathBuf;
 
-#[allow(
-    clippy::panic,
-    reason = "test fixture read failure must abort with a diagnostic"
-)]
+use couchdb_file_sync::test_support::{Must, MustErr};
+
 fn fixture(name: &str) -> String {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/livesync")
         .join(name);
-    std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read fixture {name}: {e}"))
+    std::fs::read_to_string(&path).must_with(&format!("read fixture {name}"))
 }
 
 #[test]
@@ -23,15 +21,15 @@ fn plain_text_livesync_chunk_round_trips_without_base64_reinterpretation() {
     // A real LiveSync text chunk: `data` is a raw string with no codec. In the
     // supported plain-text import mode it must come back byte-identical, never
     // base64-reinterpreted.
-    let chunk: ChunkDoc = serde_json::from_str(&fixture("note-plain-leaf.json")).unwrap();
+    let chunk: ChunkDoc = serde_json::from_str(&fixture("note-plain-leaf.json")).must();
     assert!(
         chunk.codec.is_none(),
         "official LiveSync chunks carry no codec"
     );
     let bytes = chunk
         .content_bytes(LegacyChunkData::PlainText)
-        .expect("plain-text import must decode");
-    let text = String::from_utf8(bytes).expect("plain chunk content is UTF-8");
+        .must_with("plain-text import must decode");
+    let text = String::from_utf8(bytes).must_with("plain chunk content is UTF-8");
     assert!(text.starts_with("# Hello, LiveSync"), "{text}");
     assert!(
         text.contains("raw string `data`"),
@@ -45,10 +43,10 @@ fn base64_looking_raw_text_is_not_reinterpreted() {
     // plain-text import mode the bytes must be the literal text, not a base64
     // decode.
     let chunk: ChunkDoc =
-        serde_json::from_str(&fixture("note-plain-leaf-base64-looking.json")).unwrap();
+        serde_json::from_str(&fixture("note-plain-leaf-base64-looking.json")).must();
     let bytes = chunk
         .content_bytes(LegacyChunkData::PlainText)
-        .expect("plain-text import must decode");
+        .must_with("plain-text import must decode");
     assert_eq!(
         bytes, b"YWJj is raw text, not base64 for 'abc'.\n",
         "base64-looking raw text must NOT be reinterpreted"
@@ -59,10 +57,10 @@ fn base64_looking_raw_text_is_not_reinterpreted() {
 fn v05_untagged_base64_record_reads_in_migration_mode() {
     // A v0.5 untagged base64 chunk (written by an earlier version of this
     // tool). Migration mode must decode it as base64.
-    let chunk: ChunkDoc = serde_json::from_str(&fixture("v05-base64-leaf.json")).unwrap();
+    let chunk: ChunkDoc = serde_json::from_str(&fixture("v05-base64-leaf.json")).must();
     assert!(chunk.codec.is_none());
     assert_eq!(
-        chunk.content_bytes(LegacyChunkData::Base64).unwrap(),
+        chunk.content_bytes(LegacyChunkData::Base64).must(),
         b"hello v0.5 chunk",
         "v0.5 migration mode decodes untagged base64"
     );
@@ -72,11 +70,11 @@ fn v05_untagged_base64_record_reads_in_migration_mode() {
 fn unsupported_compressed_livesync_chunk_fails() {
     // Official LiveSync LZ-compressed chunks are unsupported. They must fail
     // per-chunk in either legacy mode rather than corrupt content.
-    let chunk: ChunkDoc = serde_json::from_str(&fixture("compressed-leaf.json")).unwrap();
+    let chunk: ChunkDoc = serde_json::from_str(&fixture("compressed-leaf.json")).must();
     for legacy in [LegacyChunkData::Base64, LegacyChunkData::PlainText] {
         let err = chunk
             .content_bytes(legacy)
-            .expect_err("compressed chunk must be rejected");
+            .must_err_with("compressed chunk must be rejected");
         assert!(
             err.to_string().contains("unsupported LiveSync compressed"),
             "{err}"
@@ -91,7 +89,7 @@ fn native_encoded_chunk_is_unambiguous_in_any_mode() {
     let chunk = ChunkDoc::new_encoded("h:native".to_string(), b"\x00\xFF\xFE binary".to_vec());
     for legacy in [LegacyChunkData::Base64, LegacyChunkData::PlainText] {
         assert_eq!(
-            chunk.content_bytes(legacy).unwrap(),
+            chunk.content_bytes(legacy).must(),
             b"\x00\xFF\xFE binary",
             "explicit codec is authoritative regardless of legacy policy"
         );

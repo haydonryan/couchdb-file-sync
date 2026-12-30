@@ -1,4 +1,6 @@
 use crate::models::{Change, ChunkDoc, DatabaseName, FileDoc, RemotePath, TimestampMillis};
+#[cfg(test)]
+use crate::test_support::Must;
 use anyhow::Result;
 use couch_rs::Client;
 use couch_rs::database::Database;
@@ -357,8 +359,7 @@ impl CouchDb {
     ) -> Result<Self> {
         Self::connect(
             url,
-            username,
-            password,
+            username.zip(password),
             db_name,
             remote_path,
             timeout_seconds,
@@ -392,8 +393,7 @@ impl CouchDb {
     ) -> Result<Self> {
         Self::connect(
             url,
-            username,
-            password,
+            username.zip(password),
             db_name,
             remote_path,
             timeout_seconds,
@@ -407,14 +407,9 @@ impl CouchDb {
     /// database on connect (via `couch_rs` `Client::db`);
     /// [`DbCreation::Structural`] builds the handle structurally so a missing
     /// database is never created.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "same connection settings as `new`/`new_read_only`"
-    )]
     async fn connect(
         url: &str,
-        username: Option<&str>,
-        password: Option<&str>,
+        credentials: Option<(&str, &str)>,
         db_name: &str,
         remote_path: &str,
         timeout_seconds: u64,
@@ -422,11 +417,14 @@ impl CouchDb {
         db_creation: DbCreation,
     ) -> Result<Self> {
         let timeout = Duration::from_secs(timeout_seconds);
-        let client = match (username, password) {
-            (Some(u), Some(p)) => {
-                Client::new_with_timeout(url, Some(u), Some(p), Some(timeout_seconds))?
-            }
-            _ => Client::new_with_timeout(url, None, None, Some(timeout_seconds))?,
+        let client = match credentials {
+            Some((username, password)) => Client::new_with_timeout(
+                url,
+                Some(username),
+                Some(password),
+                Some(timeout_seconds),
+            )?,
+            None => Client::new_with_timeout(url, None, None, Some(timeout_seconds))?,
         };
 
         let db = match db_creation {
@@ -440,10 +438,8 @@ impl CouchDb {
             }
         };
 
-        let auth = match (username, password) {
-            (Some(u), Some(p)) => Some((u.to_string(), p.to_string())),
-            _ => None,
-        };
+        let auth =
+            credentials.map(|(username, password)| (username.to_string(), password.to_string()));
 
         let base = url.trim_end_matches('/');
         let base_db_url = if base.ends_with(&format!("/{db_name}")) {
@@ -550,7 +546,7 @@ impl CouchDb {
         // `Database::new` and `Client::new_no_auth` are purely structural;
         // actual HTTP requests will fail at runtime.
         let client = couch_rs::Client::new_no_auth("http://localhost:1")
-            .expect("failed to create couch_rs client for test");
+            .must_with("failed to create couch_rs client for test");
         let db = couch_rs::database::Database::new("unittest".to_string(), client.clone());
         Self {
             client,
@@ -597,7 +593,7 @@ impl CouchDb {
     #[cfg(test)]
     #[must_use]
     pub(crate) fn for_test_at(addr: &str, remote_path: &str) -> Self {
-        let client = couch_rs::Client::new_no_auth(addr).expect("fake couch_rs client");
+        let client = couch_rs::Client::new_no_auth(addr).must_with("fake couch_rs client");
         let db = couch_rs::database::Database::new("test_db".to_string(), client.clone());
         Self {
             client,
@@ -1815,6 +1811,32 @@ pub fn build_couch_url(host: &str, port: u16) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{Must, MustErr};
+
+    type TraversalCouchFixture = (
+        String,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        std::thread::JoinHandle<()>,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+    );
+
+    type ScriptedCouchFixture = (
+        String,
+        String,
+        std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<ScriptedStep>>>,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
+        std::thread::JoinHandle<()>,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+    );
+
+    type AuthCouchFixture = (
+        String,
+        std::thread::JoinHandle<()>,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    );
 
     /// A minimal error type implementing [`RetryClassify`] so the retry-loop
     /// mechanics tests can exercise transient vs. permanent classification
@@ -1841,7 +1863,7 @@ mod tests {
     /// The methods under test (`is_path_allowed`, `get_remote_path`, `get_local_path`)
     /// only depend on `self.remote_path`, so we use dummy `couch_rs` values.
     fn test_couchdb(remote_path: &str) -> CouchDb {
-        let client = Client::new_no_auth("http://localhost:15984").unwrap();
+        let client = Client::new_no_auth("http://localhost:15984").must();
         let db = Database::new("test_db".to_string(), client.clone());
         CouchDb {
             client,
@@ -2013,7 +2035,7 @@ mod tests {
         let db = test_couchdb("notes/");
         let result = db.get_file("other/outside.md").await;
         assert!(result.is_ok());
-        assert!(result.unwrap().is_none());
+        assert!(result.must().is_none());
     }
 
     /// Test that `fetch_metadata` returns Ok(None) for paths outside the allowed prefix
@@ -2022,7 +2044,7 @@ mod tests {
         let db = test_couchdb("notes/");
         let result = db.fetch_metadata("other/outside.md").await;
         assert!(result.is_ok());
-        assert!(result.unwrap().is_none());
+        assert!(result.must().is_none());
     }
 
     #[tokio::test]
@@ -2030,7 +2052,7 @@ mod tests {
         let db = test_couchdb("data/");
         let result = db.get_file("config/secrets.md").await;
         assert!(result.is_ok());
-        assert!(result.unwrap().is_none());
+        assert!(result.must().is_none());
     }
 
     #[tokio::test]
@@ -2038,7 +2060,7 @@ mod tests {
         let db = test_couchdb("data/");
         let result = db.fetch_metadata("config/secrets.md").await;
         assert!(result.is_ok());
-        assert!(result.unwrap().is_none());
+        assert!(result.must().is_none());
     }
 
     // -----------------------------------------------------------------------
@@ -2105,7 +2127,7 @@ mod tests {
             }),
         )
         .await
-        .expect("retry loop must terminate within the bounded attempt budget");
+        .must_with("retry loop must terminate within the bounded attempt budget");
 
         assert!(result.is_err());
         assert_eq!(
@@ -2154,7 +2176,7 @@ mod tests {
             }),
         )
         .await
-        .expect("retry loop must terminate within the bounded attempt budget");
+        .must_with("retry loop must terminate within the bounded attempt budget");
 
         assert!(result.is_err());
         assert_eq!(
@@ -2204,7 +2226,7 @@ mod tests {
     /// canned state, so `delete_chunks` issues real HTTP requests to the fake
     /// server in these tests.
     fn couchdb_at(base_db_url: &str) -> CouchDb {
-        let client = Client::new_no_auth("http://localhost:15984").unwrap();
+        let client = Client::new_no_auth("http://localhost:15984").must();
         let db = Database::new("test_db".to_string(), client.clone());
         CouchDb {
             client,
@@ -2242,8 +2264,8 @@ mod tests {
         // Bind a std listener first so we obtain the ephemeral port without
         // needing an async context, then hand the socket to a dedicated tokio
         // runtime that runs the hyper accept loop.
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind fake couch");
-        let addr = listener.local_addr().expect("fake couch addr");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").must_with("bind fake couch");
+        let addr = listener.local_addr().must_with("fake couch addr");
         let base_db_url = format!("http://{addr}/test_db");
         let shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let conn_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -2253,13 +2275,13 @@ mod tests {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
-                .expect("fake couch runtime");
+                .must_with("fake couch runtime");
             runtime.block_on(async move {
                 listener
                     .set_nonblocking(true)
-                    .expect("set fake couch nonblocking");
-                let listener =
-                    tokio::net::TcpListener::from_std(listener).expect("fake couch tokio listener");
+                    .must_with("set fake couch nonblocking");
+                let listener = tokio::net::TcpListener::from_std(listener)
+                    .must_with("fake couch tokio listener");
                 let mut connections = tokio::task::JoinSet::new();
                 loop {
                     if shutdown_thread.load(std::sync::atomic::Ordering::SeqCst) {
@@ -2276,7 +2298,7 @@ mod tests {
                             });
                             connections.spawn(async move {
                                 let io = hyper_util::rt::TokioIo::new(stream);
-                                let _ = hyper::server::conn::http1::Builder::new()
+                                let _ignored = hyper::server::conn::http1::Builder::new()
                                     .serve_connection(io, service)
                                     .await;
                             });
@@ -2295,17 +2317,13 @@ mod tests {
     /// DELETE with the configured status. hyper handles keep-alive and
     /// connection reuse, so the server tolerates reqwest reusing the pooled
     /// connection across the GET and DELETE that `delete_chunks` issues.
-    // `async` is required: hyper's `service_fn` must return a future resolving
-    // to `Result`, so the (test-only) fake server keeps this signature even
-    // though the body contains no awaits.
-    #[allow(
-        clippy::unused_async,
-        reason = "fake HTTP handlers must be async to satisfy hyper's `service_fn`"
-    )]
+    // The handler body performs no real awaits; the immediately-ready await
+    // keeps the async signature required by hyper's `service_fn`.
     async fn handle_fake_couch_req(
         req: hyper::Request<hyper::body::Incoming>,
         delete_status: u16,
     ) -> Result<hyper::Response<http_body_util::Full<hyper::body::Bytes>>, hyper::Error> {
+        std::future::ready(()).await;
         let (parts, _body) = req.into_parts();
         let mut response =
             hyper::Response::new(http_body_util::Full::new(hyper::body::Bytes::new()));
@@ -2340,9 +2358,9 @@ mod tests {
         let outcome =
             tokio::time::timeout(Duration::from_secs(5), db.delete_chunks(&chunk_ids)).await;
         shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
-        server.join().expect("fake couch server join");
+        server.join().must_with("fake couch server join");
         let result =
-            outcome.expect("chunk delete retries must terminate within the bounded budget");
+            outcome.must_with("chunk delete retries must terminate within the bounded budget");
         assert!(
             result.is_err(),
             "failed chunk delete must be surfaced, got: {result:?}"
@@ -2356,7 +2374,7 @@ mod tests {
         let chunk_ids = vec!["chunk1".to_string()];
         let result = db.delete_chunks(&chunk_ids).await;
         shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
-        server.join().expect("fake couch server join");
+        server.join().must_with("fake couch server join");
         assert!(
             result.is_ok(),
             "successful chunk delete must return Ok, got: {result:?}"
@@ -2404,19 +2422,9 @@ mod tests {
     /// request target. Returns the base database URL, the victim-accessed
     /// flag, the recorded request paths, the server thread handle, and the
     /// shutdown flag.
-    #[allow(
-        clippy::type_complexity,
-        reason = "test fixtures return several server handles and state trackers"
-    )]
-    fn spawn_traversal_couch() -> (
-        String,
-        std::sync::Arc<std::sync::atomic::AtomicBool>,
-        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
-        std::thread::JoinHandle<()>,
-        std::sync::Arc<std::sync::atomic::AtomicBool>,
-    ) {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind traversal couch");
-        let addr = listener.local_addr().expect("traversal couch addr");
+    fn spawn_traversal_couch() -> TraversalCouchFixture {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").must_with("bind traversal couch");
+        let addr = listener.local_addr().must_with("traversal couch addr");
         let base_db_url = format!("http://{addr}/test_db");
         let shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let victim_accessed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -2428,13 +2436,13 @@ mod tests {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
-                .expect("traversal couch runtime");
+                .must_with("traversal couch runtime");
             runtime.block_on(async move {
                 listener
                     .set_nonblocking(true)
-                    .expect("set traversal couch nonblocking");
+                    .must_with("set traversal couch nonblocking");
                 let listener = tokio::net::TcpListener::from_std(listener)
-                    .expect("traversal couch tokio listener");
+                    .must_with("traversal couch tokio listener");
                 let mut connections = tokio::task::JoinSet::new();
                 loop {
                     if shutdown_thread.load(std::sync::atomic::Ordering::SeqCst) {
@@ -2449,7 +2457,7 @@ mod tests {
                             });
                             connections.spawn(async move {
                                 let io = hyper_util::rt::TokioIo::new(stream);
-                                let _ = hyper::server::conn::http1::Builder::new()
+                                let _ignored = hyper::server::conn::http1::Builder::new()
                                     .serve_connection(io, service)
                                     .await;
                             });
@@ -2469,18 +2477,15 @@ mod tests {
     /// database, records the raw request target, and answers the selected
     /// database's ordinary `chunk1` GET with a leaf chunk, everything else
     /// with 404, PUT with 201, DELETE with 200.
-    #[allow(
-        clippy::unused_async,
-        reason = "fake HTTP handlers must be async to satisfy hyper's `service_fn`"
-    )]
     async fn handle_traversal_req(
         req: hyper::Request<hyper::body::Incoming>,
         victim: std::sync::Arc<std::sync::atomic::AtomicBool>,
         paths: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     ) -> Result<hyper::Response<http_body_util::Full<hyper::body::Bytes>>, hyper::Error> {
+        std::future::ready(()).await;
         let (parts, _body) = req.into_parts();
         let path = parts.uri.path().to_string();
-        paths.lock().expect("record path").push(path.clone());
+        paths.lock().must_with("record path").push(path.clone());
         let segments = normalize_raw_path(&path);
         // Any request that resolves to the victim database is a successful
         // escape from the selected database.
@@ -2526,10 +2531,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(
-        clippy::significant_drop_tightening,
-        reason = "the shutdown flag is intentionally held for the whole test so the fake server stays alive"
-    )]
     async fn traversal_and_reserved_ids_cannot_escape_selected_database() {
         let (base_db_url, victim_accessed, paths, server, shutdown) = spawn_traversal_couch();
         let db = couchdb_at(&base_db_url);
@@ -2573,24 +2574,24 @@ mod tests {
             !victim_accessed.load(std::sync::atomic::Ordering::SeqCst),
             "reserved-id save_chunk escaped to the victim database"
         );
-        {
-            let saved_paths = paths.lock().expect("read saved paths");
-            let put_path = saved_paths
-                .iter()
-                .find(|p| p.starts_with("/test_db/foo%23"))
-                .expect("save_chunk must encode `#` as %23");
-            // `#`, `?` and `%` must be percent-encoded in the request path —
-            // never truncated, turned into a fragment/query, or left as a raw
-            // reserved char.
-            assert!(
-                put_path.contains("%23") && put_path.contains("%3F") && put_path.contains("%25"),
-                "reserved chars must be percent-encoded in the request path: {put_path}"
-            );
-            assert!(
-                !put_path.contains('#') && !put_path.contains('?'),
-                "no literal reserved chars may appear in the request path: {put_path}"
-            );
-        }
+        let put_path = paths
+            .lock()
+            .must_with("read saved paths")
+            .iter()
+            .find(|p| p.starts_with("/test_db/foo%23"))
+            .must_with("save_chunk must encode `#` as %23")
+            .clone();
+        // `#`, `?` and `%` must be percent-encoded in the request path —
+        // never truncated, turned into a fragment/query, or left as a raw
+        // reserved char.
+        assert!(
+            put_path.contains("%23") && put_path.contains("%3F") && put_path.contains("%25"),
+            "reserved chars must be percent-encoded in the request path: {put_path}"
+        );
+        assert!(
+            !put_path.contains('#') && !put_path.contains('?'),
+            "no literal reserved chars may appear in the request path: {put_path}"
+        );
 
         // 4. get_chunk with a reserved-character id: must not escape and must
         //    not be truncated at `#`/`?`.
@@ -2629,7 +2630,7 @@ mod tests {
         );
 
         shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
-        server.join().expect("traversal couch server join");
+        server.join().must_with("traversal couch server join");
     }
     // -----------------------------------------------------------------------
     // Story 6371: structured HTTP errors + consistent bounded retry semantics
@@ -2658,23 +2659,9 @@ mod tests {
     /// the base DB URL, the bare server address (for the `couch_rs` client),
     /// the script queue, the request counter, the write map, the server thread
     /// handle, and a shutdown flag.
-    #[allow(
-        clippy::type_complexity,
-        reason = "test fixtures return several server handles and state trackers"
-    )]
-    fn spawn_scripted_couch(
-        steps: Vec<ScriptedStep>,
-    ) -> (
-        String,
-        String,
-        std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<ScriptedStep>>>,
-        std::sync::Arc<std::sync::atomic::AtomicUsize>,
-        std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
-        std::thread::JoinHandle<()>,
-        std::sync::Arc<std::sync::atomic::AtomicBool>,
-    ) {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind scripted couch");
-        let addr = listener.local_addr().expect("scripted couch addr");
+    fn spawn_scripted_couch(steps: Vec<ScriptedStep>) -> ScriptedCouchFixture {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").must_with("bind scripted couch");
+        let addr = listener.local_addr().must_with("scripted couch addr");
         let base_db_url = format!("http://{addr}/test_db");
         let shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let script = std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::from(
@@ -2692,13 +2679,13 @@ mod tests {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
-                .expect("scripted couch runtime");
+                .must_with("scripted couch runtime");
             runtime.block_on(async move {
                 listener
                     .set_nonblocking(true)
-                    .expect("set scripted couch nonblocking");
-                let listener =
-                    tokio::net::TcpListener::from_std(listener).expect("scripted couch listener");
+                    .must_with("set scripted couch nonblocking");
+                let listener = tokio::net::TcpListener::from_std(listener)
+                    .must_with("scripted couch listener");
                 let mut connections = tokio::task::JoinSet::new();
                 loop {
                     if shutdown_thread.load(std::sync::atomic::Ordering::SeqCst) {
@@ -2719,7 +2706,7 @@ mod tests {
                             });
                             connections.spawn(async move {
                                 let io = hyper_util::rt::TokioIo::new(stream);
-                                let _ = hyper::server::conn::http1::Builder::new()
+                                let _ignored = hyper::server::conn::http1::Builder::new()
                                     .serve_connection(io, service)
                                     .await;
                             });
@@ -2745,10 +2732,6 @@ mod tests {
     /// Serve one scripted request: record the request count, persist any
     /// write target (by method+path, so a retried write overwrites and never
     /// duplicates), then play back the next script step.
-    #[allow(
-        clippy::type_complexity,
-        reason = "test fixtures return several server handles and state trackers"
-    )]
     async fn handle_scripted_req(
         req: hyper::Request<hyper::body::Incoming>,
         script: &std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<ScriptedStep>>>,
@@ -2830,7 +2813,7 @@ mod tests {
         timeout_seconds: u64,
         retry_attempts: u32,
     ) -> CouchDb {
-        let client = Client::new_no_auth(bare_addr).unwrap();
+        let client = Client::new_no_auth(bare_addr).must();
         let db = Database::new("test_db".to_string(), client.clone());
         CouchDb {
             client,
@@ -2838,7 +2821,7 @@ mod tests {
             http_client: HttpClient::builder()
                 .timeout(Duration::from_secs(timeout_seconds))
                 .build()
-                .expect("build scripted http client"),
+                .must_with("build scripted http client"),
             base_db_url: base_db_url.to_string(),
             db_name: DatabaseName::new("test_db"),
             auth: None,
@@ -2877,7 +2860,7 @@ mod tests {
         let db = scripted_couchdb_with_retries(&base_db_url, &bare_addr, 30, 4);
         let result = db.get_chunk("chunk1").await;
         shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
-        server.join().expect("scripted couch join");
+        server.join().must_with("scripted couch join");
         assert!(
             matches!(result, Ok(Some(_))),
             "transient 500/503/429 must retry to success: {result:?}"
@@ -2899,7 +2882,7 @@ mod tests {
         let db = scripted_couchdb(&base_db_url, &bare_addr, 30);
         let result = db.get_chunk("chunk1").await;
         shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
-        server.join().expect("scripted couch join");
+        server.join().must_with("scripted couch join");
         assert!(
             result.is_err(),
             "permanent 403 must fail immediately: {result:?}"
@@ -2921,7 +2904,7 @@ mod tests {
         let db = scripted_couchdb(&base_db_url, &bare_addr, 30);
         let result = db.get_chunk("chunk1").await;
         shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
-        server.join().expect("scripted couch join");
+        server.join().must_with("scripted couch join");
         assert!(
             matches!(result, Ok(None)),
             "a genuine 404 must mean absence: {result:?}"
@@ -2952,7 +2935,7 @@ mod tests {
         let db = scripted_couchdb(&base_db_url, &bare_addr, 1);
         let result = db.get_chunk("chunk1").await;
         shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
-        server.join().expect("scripted couch join");
+        server.join().must_with("scripted couch join");
         assert!(
             matches!(result, Ok(Some(_))),
             "a timeout must be retried to success: {result:?}"
@@ -2974,7 +2957,7 @@ mod tests {
         let db = scripted_couchdb(&base_db_url, &bare_addr, 30);
         let result = db.get_file("notes/missing.md").await;
         shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
-        server.join().expect("scripted couch join");
+        server.join().must_with("scripted couch join");
         assert!(
             matches!(result, Ok(None)),
             "an actual 404 must mean absence: {result:?}"
@@ -3010,7 +2993,7 @@ mod tests {
         let db = scripted_couchdb(&base_db_url, &bare_addr, 30);
         let result = db.get_file("notes/404.md").await;
         shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
-        server.join().expect("scripted couch join");
+        server.join().must_with("scripted couch join");
         assert!(
             result.is_err(),
             "a 500 mentioning a 404 in the path must error, not look absent: {result:?}"
@@ -3032,7 +3015,7 @@ mod tests {
         let db = scripted_couchdb(&base_db_url, &bare_addr, 30);
         let result = db.get_file("notes/404.md").await;
         shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
-        server.join().expect("scripted couch join");
+        server.join().must_with("scripted couch join");
         assert!(
             matches!(result, Ok(Some(_))),
             "a present doc whose id merely contains '404' must not be treated as absent: {result:?}"
@@ -3049,7 +3032,7 @@ mod tests {
         let db = scripted_couchdb(&base_db_url, &bare_addr, 30);
         let result = db.fetch_metadata("notes/missing.md").await;
         shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
-        server.join().expect("scripted couch join");
+        server.join().must_with("scripted couch join");
         assert!(
             matches!(result, Ok(None)),
             "an actual 404 must mean absence: {result:?}"
@@ -3078,7 +3061,7 @@ mod tests {
         let chunk = ChunkDoc::new_encoded("h:chunk1".to_string(), b"hello".to_vec());
         let result = db.save_chunk(&chunk).await;
         shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
-        server.join().expect("scripted couch join");
+        server.join().must_with("scripted couch join");
         assert!(
             result.is_ok(),
             "transient 503 on save must retry to success: {result:?}"
@@ -3113,7 +3096,7 @@ mod tests {
         let chunk = ChunkDoc::new_encoded("h:chunk1".to_string(), b"hello".to_vec());
         let result = db.save_chunk(&chunk).await;
         shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
-        server.join().expect("scripted couch join");
+        server.join().must_with("scripted couch join");
         assert!(
             result.is_ok(),
             "a lost acknowledgement on save must be retried to success: {result:?}"
@@ -3124,7 +3107,7 @@ mod tests {
             "one lost-ack then success == 2 attempts"
         );
         let put_count = {
-            let stored = writes.lock().expect("writes lock");
+            let stored = writes.lock().must_with("writes lock");
             stored
                 .iter()
                 .filter(|(k, _)| k.starts_with("PUT ") && k.contains("h%3Achunk1"))
@@ -3152,7 +3135,7 @@ mod tests {
         let db = scripted_couchdb(&base_db_url, &bare_addr, 30);
         let result = db.delete_doc("notes/gone.md", "1-abc").await;
         shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
-        server.join().expect("scripted couch join");
+        server.join().must_with("scripted couch join");
         assert!(
             result.is_ok(),
             "a transient 500 on delete must retry to success: {result:?}"
@@ -3190,7 +3173,7 @@ mod tests {
     /// `get_all_files`/`get_update_seq`) and reqwest client (used by
     /// `get_changes_feed`) point at `addr`, with the given remote-path scope.
     fn couchdb_at_full(addr: &str, remote_path: &str) -> CouchDb {
-        let client = Client::new_no_auth(addr).unwrap();
+        let client = Client::new_no_auth(addr).must();
         let db = Database::new("test_db".to_string(), client.clone());
         CouchDb {
             client,
@@ -3214,7 +3197,7 @@ mod tests {
     /// tests can exercise the headroom between the long-poll server wait and
     /// the client timeout (the fix for the idle-poll timeout bug).
     fn couchdb_at_with_timeout(addr: &str, remote_path: &str, timeout_seconds: u64) -> CouchDb {
-        let client = Client::new_no_auth(addr).unwrap();
+        let client = Client::new_no_auth(addr).must();
         let db = Database::new("test_db".to_string(), client.clone());
         CouchDb {
             client,
@@ -3222,7 +3205,7 @@ mod tests {
             http_client: HttpClient::builder()
                 .timeout(Duration::from_secs(timeout_seconds))
                 .build()
-                .expect("build http client for test"),
+                .must_with("build http client for test"),
             base_db_url: format!("{addr}/test_db"),
             db_name: DatabaseName::new("test_db"),
             auth: None,
@@ -3258,8 +3241,9 @@ mod tests {
         std::thread::JoinHandle<()>,
         std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind fake changes couch");
-        let addr = listener.local_addr().expect("fake changes addr");
+        let listener =
+            std::net::TcpListener::bind("127.0.0.1:0").must_with("bind fake changes couch");
+        let addr = listener.local_addr().must_with("fake changes addr");
         let shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let shutdown_thread = shutdown.clone();
         let docs_thread = docs;
@@ -3267,13 +3251,13 @@ mod tests {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
-                .expect("fake changes runtime");
+                .must_with("fake changes runtime");
             runtime.block_on(async move {
                 listener
                     .set_nonblocking(true)
-                    .expect("set fake changes nonblocking");
+                    .must_with("set fake changes nonblocking");
                 let listener = tokio::net::TcpListener::from_std(listener)
-                    .expect("fake changes tokio listener");
+                    .must_with("fake changes tokio listener");
                 let mut connections = tokio::task::JoinSet::new();
                 loop {
                     if shutdown_thread.load(std::sync::atomic::Ordering::SeqCst) {
@@ -3287,7 +3271,7 @@ mod tests {
                             });
                             connections.spawn(async move {
                                 let io = hyper_util::rt::TokioIo::new(stream);
-                                let _ = hyper::server::conn::http1::Builder::new()
+                                let _ignored = hyper::server::conn::http1::Builder::new()
                                     .serve_connection(io, service)
                                     .await;
                             });
@@ -3305,14 +3289,11 @@ mod tests {
     /// Serve the three `CouchDB` endpoints used by `get_changes` (see
     /// [`spawn_fake_changes_couch`]). hyper handles HTTP/1.1 framing and
     /// keep-alive, so reqwest and `couch_rs` reuse connections deterministically.
-    #[allow(
-        clippy::unused_async,
-        reason = "fake HTTP handlers must be async to satisfy hyper's `service_fn`"
-    )]
     async fn handle_fake_changes_couch_req(
         req: hyper::Request<hyper::body::Incoming>,
         docs: Vec<FileDoc>,
     ) -> Result<hyper::Response<http_body_util::Full<hyper::body::Bytes>>, hyper::Error> {
+        std::future::ready(()).await;
         let (parts, _body) = req.into_parts();
         let mut response =
             hyper::Response::new(http_body_util::Full::new(hyper::body::Bytes::new()));
@@ -3324,16 +3305,16 @@ mod tests {
             // the endpoint suffix rather than the exact path.
             (hyper::Method::POST, p) if p.ends_with("_all_docs") => {
                 let rows: Vec<serde_json::Value> = docs
-                    .iter()
-                    .map(|d| {
-                        serde_json::json!({
-                            "id": d.id,
-                            "key": d.id,
-                            "value": { "rev": d.rev.clone().expect("fixture document revision") },
-                            "doc": d,
-                        })
-                    })
-                    .collect();
+            .iter()
+            .map(|d| {
+                serde_json::json!({
+                    "id": d.id,
+                    "key": d.id,
+                    "value": { "rev": d.rev.clone().must_with("fixture document revision") },
+                    "doc": d,
+                })
+            })
+            .collect();
                 *response.body_mut() = http_body_util::Full::new(hyper::body::Bytes::from(
                     serde_json::json!({ "total_rows": rows.len(), "offset": 0, "rows": rows })
                         .to_string(),
@@ -3349,23 +3330,23 @@ mod tests {
                             (k == "since").then(|| v.to_string())
                         })
                     })
-                    .expect("fake changes request must carry a since parameter")
+                    .must_with("fake changes request must carry a since parameter")
                     .parse::<u64>()
-                    .expect("fake changes since parameter must be a valid sequence");
+                    .must_with("fake changes since parameter must be a valid sequence");
                 let rows: Vec<serde_json::Value> = docs
-                    .iter()
-                    .enumerate()
-                    .filter(|(i, _)| (*i as u64) + 1 > since)
-                    .map(|(i, d)| {
-                        serde_json::json!({
-                            "seq": ((i as u64) + 1).to_string(),
-                            "id": d.id,
-                            "changes": [{ "rev": d.rev.clone().expect("fixture document revision") }],
-                            "deleted": d.deleted,
-                            "doc": d,
-                        })
-                    })
-                    .collect();
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| (*i as u64) + 1 > since)
+            .map(|(i, d)| {
+                serde_json::json!({
+                    "seq": ((i as u64) + 1).to_string(),
+                    "id": d.id,
+                    "changes": [{ "rev": d.rev.clone().must_with("fixture document revision") }],
+                    "deleted": d.deleted,
+                    "doc": d,
+                })
+            })
+            .collect();
                 *response.body_mut() = http_body_util::Full::new(hyper::body::Bytes::from(
                     serde_json::json!({
                         "results": rows,
@@ -3414,8 +3395,8 @@ mod tests {
         std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) {
         let listener =
-            std::net::TcpListener::bind("127.0.0.1:0").expect("bind fake raw changes couch");
-        let addr = listener.local_addr().expect("fake raw changes addr");
+            std::net::TcpListener::bind("127.0.0.1:0").must_with("bind fake raw changes couch");
+        let addr = listener.local_addr().must_with("fake raw changes addr");
         let shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let shutdown_thread = shutdown.clone();
         let rows_thread = rows;
@@ -3423,13 +3404,13 @@ mod tests {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
-                .expect("fake raw changes runtime");
+                .must_with("fake raw changes runtime");
             runtime.block_on(async move {
                 listener
                     .set_nonblocking(true)
-                    .expect("set fake raw changes nonblocking");
+                    .must_with("set fake raw changes nonblocking");
                 let listener = tokio::net::TcpListener::from_std(listener)
-                    .expect("fake raw changes tokio listener");
+                    .must_with("fake raw changes tokio listener");
                 let mut connections = tokio::task::JoinSet::new();
                 loop {
                     if shutdown_thread.load(std::sync::atomic::Ordering::SeqCst) {
@@ -3443,7 +3424,7 @@ mod tests {
                             });
                             connections.spawn(async move {
                                 let io = hyper_util::rt::TokioIo::new(stream);
-                                let _ = hyper::server::conn::http1::Builder::new()
+                                let _ignored = hyper::server::conn::http1::Builder::new()
                                     .serve_connection(io, service)
                                     .await;
                             });
@@ -3460,14 +3441,11 @@ mod tests {
 
     /// Serve the `_changes` endpoint from raw JSON rows (see
     /// [`spawn_fake_raw_changes_couch`]).
-    #[allow(
-        clippy::unused_async,
-        reason = "fake HTTP handlers must be async to satisfy hyper's `service_fn`"
-    )]
     async fn handle_fake_raw_changes_couch_req(
         req: hyper::Request<hyper::body::Incoming>,
         rows: Vec<serde_json::Value>,
     ) -> Result<hyper::Response<http_body_util::Full<hyper::body::Bytes>>, hyper::Error> {
+        std::future::ready(()).await;
         let (parts, _body) = req.into_parts();
         let mut response =
             hyper::Response::new(http_body_util::Full::new(hyper::body::Bytes::new()));
@@ -3484,9 +3462,9 @@ mod tests {
                             (k == "since").then(|| v.to_string())
                         })
                     })
-                    .expect("fake changes request must carry a since parameter")
+                    .must_with("fake changes request must carry a since parameter")
                     .parse::<u64>()
-                    .expect("fake changes since parameter must be a valid sequence");
+                    .must_with("fake changes since parameter must be a valid sequence");
                 let results: Vec<serde_json::Value> = rows
                     .iter()
                     .enumerate()
@@ -3540,8 +3518,9 @@ mod tests {
         std::thread::JoinHandle<()>,
         std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind fake racing couch");
-        let addr = listener.local_addr().expect("fake racing addr");
+        let listener =
+            std::net::TcpListener::bind("127.0.0.1:0").must_with("bind fake racing couch");
+        let addr = listener.local_addr().must_with("fake racing addr");
         let shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let listing_called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let shutdown_thread = shutdown.clone();
@@ -3550,13 +3529,13 @@ mod tests {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
-                .expect("fake racing runtime");
+                .must_with("fake racing runtime");
             runtime.block_on(async move {
                 listener
                     .set_nonblocking(true)
-                    .expect("set fake racing nonblocking");
+                    .must_with("set fake racing nonblocking");
                 let listener = tokio::net::TcpListener::from_std(listener)
-                    .expect("fake racing tokio listener");
+                    .must_with("fake racing tokio listener");
                 let mut connections = tokio::task::JoinSet::new();
                 loop {
                     if shutdown_thread.load(std::sync::atomic::Ordering::SeqCst) {
@@ -3575,7 +3554,7 @@ mod tests {
                             });
                             connections.spawn(async move {
                                 let io = hyper_util::rt::TokioIo::new(stream);
-                                let _ = hyper::server::conn::http1::Builder::new()
+                                let _ignored = hyper::server::conn::http1::Builder::new()
                                     .serve_connection(io, service)
                                     .await;
                             });
@@ -3592,15 +3571,12 @@ mod tests {
 
     /// Serve the three `CouchDB` endpoints used by `get_changes` against a
     /// [`RacingChanges`] fixture (see [`spawn_fake_changes_couch_racing`]).
-    #[allow(
-        clippy::unused_async,
-        reason = "fake HTTP handlers must be async to satisfy hyper's `service_fn`"
-    )]
     async fn handle_fake_changes_couch_racing_req(
         req: hyper::Request<hyper::body::Incoming>,
         state: RacingChanges,
         listing_called: std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) -> Result<hyper::Response<http_body_util::Full<hyper::body::Bytes>>, hyper::Error> {
+        std::future::ready(()).await;
         let (parts, _body) = req.into_parts();
         let mut response =
             hyper::Response::new(http_body_util::Full::new(hyper::body::Bytes::new()));
@@ -3612,17 +3588,17 @@ mod tests {
             (hyper::Method::POST, p) if p.ends_with("_all_docs") => {
                 listing_called.store(true, std::sync::atomic::Ordering::SeqCst);
                 let rows: Vec<serde_json::Value> = state
-                    .listing_docs
-                    .iter()
-                    .map(|d| {
-                        serde_json::json!({
-                            "id": d.id,
-                            "key": d.id,
-                            "value": { "rev": d.rev.clone().expect("fixture document revision") },
-                            "doc": d,
-                        })
-                    })
-                    .collect();
+            .listing_docs
+            .iter()
+            .map(|d| {
+                serde_json::json!({
+                    "id": d.id,
+                    "key": d.id,
+                    "value": { "rev": d.rev.clone().must_with("fixture document revision") },
+                    "doc": d,
+                })
+            })
+            .collect();
                 *response.body_mut() = http_body_util::Full::new(hyper::body::Bytes::from(
                     serde_json::json!({ "total_rows": rows.len(), "offset": 0, "rows": rows })
                         .to_string(),
@@ -3638,23 +3614,23 @@ mod tests {
                             (k == "since").then(|| v.to_string())
                         })
                     })
-                    .expect("fake changes request must carry a since parameter")
+                    .must_with("fake changes request must carry a since parameter")
                     .parse::<u64>()
-                    .expect("fake changes since parameter must be a valid sequence");
+                    .must_with("fake changes since parameter must be a valid sequence");
                 let rows: Vec<serde_json::Value> = state
-                    .feed
-                    .iter()
-                    .filter(|(seq, _)| *seq > since)
-                    .map(|(seq, d)| {
-                        serde_json::json!({
-                            "seq": seq.to_string(),
-                            "id": d.id,
-                            "changes": [{ "rev": d.rev.clone().expect("fixture document revision") }],
-                            "deleted": d.deleted,
-                            "doc": d,
-                        })
-                    })
-                    .collect();
+            .feed
+            .iter()
+            .filter(|(seq, _)| *seq > since)
+            .map(|(seq, d)| {
+                serde_json::json!({
+                    "seq": seq.to_string(),
+                    "id": d.id,
+                    "changes": [{ "rev": d.rev.clone().must_with("fixture document revision") }],
+                    "deleted": d.deleted,
+                    "doc": d,
+                })
+            })
+            .collect();
                 let last_seq = state
                     .feed
                     .last()
@@ -3730,10 +3706,10 @@ mod tests {
         let (changes, seq) = db
             .get_changes(None)
             .await
-            .expect("bootstrap should succeed");
+            .must_with("bootstrap should succeed");
 
         shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
-        server.join().expect("fake racing couch join");
+        server.join().must_with("fake racing couch join");
 
         // The racing create is not skipped.
         assert!(
@@ -3744,7 +3720,7 @@ mod tests {
         let a = changes
             .iter()
             .find(|c| c.path() == "notes/a.md")
-            .expect("edited file must be present");
+            .must_with("edited file must be present");
         assert_eq!(
             a.mtime().map(chrono::DateTime::timestamp_millis),
             Some(4000),
@@ -3785,8 +3761,8 @@ mod tests {
         std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) {
         let listener =
-            std::net::TcpListener::bind("127.0.0.1:0").expect("bind recorded changes couch");
-        let addr = listener.local_addr().expect("recorded changes addr");
+            std::net::TcpListener::bind("127.0.0.1:0").must_with("bind recorded changes couch");
+        let addr = listener.local_addr().must_with("recorded changes addr");
         let shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let shutdown_thread = shutdown.clone();
         let recorded = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
@@ -3795,13 +3771,13 @@ mod tests {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
-                .expect("recorded changes runtime");
+                .must_with("recorded changes runtime");
             runtime.block_on(async move {
                 listener
                     .set_nonblocking(true)
-                    .expect("set recorded nonblocking");
+                    .must_with("set recorded nonblocking");
                 let listener = tokio::net::TcpListener::from_std(listener)
-                    .expect("recorded changes tokio listener");
+                    .must_with("recorded changes tokio listener");
                 let mut connections = tokio::task::JoinSet::new();
                 loop {
                     if shutdown_thread.load(std::sync::atomic::Ordering::SeqCst) {
@@ -3816,7 +3792,7 @@ mod tests {
                             });
                             connections.spawn(async move {
                                 let io = hyper_util::rt::TokioIo::new(stream);
-                                let _ = hyper::server::conn::http1::Builder::new()
+                                let _ignored = hyper::server::conn::http1::Builder::new()
                                     .serve_connection(io, service)
                                     .await;
                             });
@@ -3833,10 +3809,6 @@ mod tests {
 
     /// Serve `_changes` requests for [`spawn_recorded_changes_couch`], recording
     /// the `feed`/`timeout` query params and simulating the long-poll wait.
-    #[allow(
-        clippy::unused_async,
-        reason = "fake HTTP handlers must be async to satisfy hyper's `service_fn`"
-    )]
     async fn handle_recorded_changes_couch_req(
         req: hyper::Request<hyper::body::Incoming>,
         recorded: RecordedFeedQueries,
@@ -3855,7 +3827,8 @@ mod tests {
                     (k == key).then(|| v.to_string())
                 })
             };
-            let feed = param("feed").expect("recorded changes request must carry a feed parameter");
+            let feed =
+                param("feed").must_with("recorded changes request must carry a feed parameter");
             let timeout = param("timeout").unwrap_or_else(String::new);
             recorded.lock().push((feed.clone(), timeout.clone()));
             if feed == "longpoll" {
@@ -3886,12 +3859,12 @@ mod tests {
 
         let result = tokio::time::timeout(Duration::from_secs(2), db.get_changes(Some("0")))
             .await
-            .expect("idle periodic sync must complete promptly, not wait the request timeout");
+            .must_with("idle periodic sync must complete promptly, not wait the request timeout");
 
         shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
-        server.join().expect("recorded changes couch join");
+        server.join().must_with("recorded changes couch join");
 
-        let (changes, seq) = result.expect("idle periodic sync must succeed");
+        let (changes, seq) = result.must_with("idle periodic sync must succeed");
         assert!(changes.is_empty(), "idle poll has no changes");
         assert_eq!(seq, "0", "empty poll retains correct sequence semantics");
 
@@ -3914,10 +3887,10 @@ mod tests {
         let (entries, seq) = db
             .get_changes_feed("0", ChangesFeed::LongPoll, 30_000)
             .await
-            .expect("live long-poll must succeed");
+            .must_with("live long-poll must succeed");
 
         shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
-        server.join().expect("recorded changes couch join");
+        server.join().must_with("recorded changes couch join");
 
         assert!(entries.is_empty(), "empty poll has no entries");
         assert_eq!(seq, "0", "empty poll retains correct sequence semantics");
@@ -3925,7 +3898,7 @@ mod tests {
         let (feed, timeout) = &queries[0];
         assert_eq!(feed, "longpoll", "live feed must use longpoll");
         assert_eq!(
-            timeout.parse::<u64>().unwrap(),
+            timeout.parse::<u64>().must(),
             30_000 - LONGPOLL_TRANSPORT_HEADROOM_MS,
             "live long-poll must leave transport headroom below the client timeout"
         );
@@ -3943,10 +3916,10 @@ mod tests {
         let (entries, seq) = db
             .get_changes_feed("0", ChangesFeed::LongPoll, 1_000)
             .await
-            .expect("live long-poll with a short timeout must succeed");
+            .must_with("live long-poll with a short timeout must succeed");
 
         shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
-        server.join().expect("recorded changes couch join");
+        server.join().must_with("recorded changes couch join");
 
         assert!(entries.is_empty(), "empty poll has no entries");
         assert_eq!(seq, "0", "empty poll retains correct sequence semantics");
@@ -3954,7 +3927,7 @@ mod tests {
         let (feed, timeout) = &queries[0];
         assert_eq!(feed, "longpoll", "live feed must use longpoll");
         assert_eq!(
-            timeout.parse::<u64>().unwrap(),
+            timeout.parse::<u64>().must(),
             1,
             "short timeout must floor the long-poll wait so it returns with headroom"
         );
@@ -3976,10 +3949,10 @@ mod tests {
         let (changes, seq) = db
             .get_changes(Some("2"))
             .await
-            .expect("get_changes should succeed");
+            .must_with("get_changes should succeed");
 
         shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
-        server.join().expect("fake changes couch join");
+        server.join().must_with("fake changes couch join");
 
         let paths: Vec<&str> = changes.iter().map(Change::path).collect();
         assert_eq!(
@@ -4006,17 +3979,17 @@ mod tests {
         let (changes, _seq) = db
             .get_changes(None)
             .await
-            .expect("get_changes should succeed");
+            .must_with("get_changes should succeed");
 
         shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
-        server.join().expect("fake changes couch join");
+        server.join().must_with("fake changes couch join");
 
         let delete = changes
             .iter()
             .find(|c| {
                 matches!(c, crate::models::Change::RemoteDeleted { path, .. } if path == "notes/deleted.md")
             })
-            .expect("tombstone must surface as a remote delete");
+            .must_with("tombstone must surface as a remote delete");
         assert_eq!(
             delete.mtime().map(chrono::DateTime::timestamp_millis),
             Some(9000),
@@ -4038,10 +4011,10 @@ mod tests {
         let (changes, seq) = db
             .get_changes(None)
             .await
-            .expect("get_changes should succeed");
+            .must_with("get_changes should succeed");
 
         shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
-        server.join().expect("fake changes couch join");
+        server.join().must_with("fake changes couch join");
 
         let mut paths: Vec<&str> = changes.iter().map(Change::path).collect();
         paths.sort_unstable();
@@ -4177,10 +4150,10 @@ mod tests {
         let (changes, seq) = db
             .get_changes(Some("0"))
             .await
-            .expect("mixed-type feed must not fail");
+            .must_with("mixed-type feed must not fail");
 
         shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
-        server.join().expect("fake raw changes couch join");
+        server.join().must_with("fake raw changes couch join");
 
         let mut paths: Vec<&str> = changes.iter().map(Change::path).collect();
         paths.sort_unstable();
@@ -4229,10 +4202,10 @@ mod tests {
         let err = db
             .get_changes(Some("0"))
             .await
-            .expect_err("malformed in-scope file must error");
+            .must_err_with("malformed in-scope file must error");
 
         shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
-        server.join().expect("fake raw changes couch join");
+        server.join().must_with("fake raw changes couch join");
 
         let err_str = err.to_string();
         assert!(
@@ -4265,10 +4238,10 @@ mod tests {
         let (changes, _seq) = db
             .get_changes(Some("0"))
             .await
-            .expect("out-of-scope malformed doc must not break the feed");
+            .must_with("out-of-scope malformed doc must not break the feed");
 
         shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
-        server.join().expect("fake raw changes couch join");
+        server.join().must_with("fake raw changes couch join");
 
         let paths: Vec<&str> = changes.iter().map(Change::path).collect();
         assert_eq!(
@@ -4360,7 +4333,7 @@ mod tests {
 
         // The fake server serves two tombstones: one old (mtime 0) and one
         // fresh (mtime = now). Only the old one should be pruned.
-        let pruned = db.prune_tombstones(Duration::from_hours(1)).await.unwrap();
+        let pruned = db.prune_tombstones(Duration::from_hours(1)).await.must();
         assert_eq!(pruned, 1, "only the obsolete tombstone should be pruned");
 
         // Exactly one DELETE must have been issued (for the old tombstone).
@@ -4372,7 +4345,7 @@ mod tests {
 
         drop(db);
         shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
-        server.join().expect("fake couch server join");
+        server.join().must_with("fake couch server join");
         let used = conn_count.load(std::sync::atomic::Ordering::SeqCst);
         assert!((1..=2).contains(&used));
     }
@@ -4388,7 +4361,7 @@ mod tests {
     /// the fake server.
     fn couchdb_at_ephemeral(base_db_url: &str) -> CouchDb {
         let origin = base_db_url.trim_end_matches("/test_db");
-        let client = Client::new_no_auth(origin).unwrap();
+        let client = Client::new_no_auth(origin).must();
         let db = Database::new("test_db".to_string(), client.clone());
         CouchDb {
             client,
@@ -4412,10 +4385,6 @@ mod tests {
     /// fixed pair of tombstone documents (one old, one fresh) and counts
     /// `DELETE` requests. Returns the base URL, a connection counter, a delete
     /// counter, the server thread handle, and a shutdown flag.
-    #[allow(
-        clippy::type_complexity,
-        reason = "test fixtures return several server handles and state trackers"
-    )]
     fn spawn_tombstone_couch() -> (
         String,
         std::sync::Arc<std::sync::atomic::AtomicUsize>,
@@ -4423,8 +4392,8 @@ mod tests {
         std::thread::JoinHandle<()>,
         std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind fake couch");
-        let addr = listener.local_addr().expect("fake couch addr");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").must_with("bind fake couch");
+        let addr = listener.local_addr().must_with("fake couch addr");
         let base_db_url = format!("http://{addr}/test_db");
         let shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let conn_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -4437,13 +4406,13 @@ mod tests {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
-                .expect("fake couch runtime");
+                .must_with("fake couch runtime");
             runtime.block_on(async move {
                 listener
                     .set_nonblocking(true)
-                    .expect("set fake couch nonblocking");
-                let listener =
-                    tokio::net::TcpListener::from_std(listener).expect("fake couch tokio listener");
+                    .must_with("set fake couch nonblocking");
+                let listener = tokio::net::TcpListener::from_std(listener)
+                    .must_with("fake couch tokio listener");
                 let mut connections = tokio::task::JoinSet::new();
                 loop {
                     if shutdown_thread.load(std::sync::atomic::Ordering::SeqCst) {
@@ -4458,7 +4427,7 @@ mod tests {
                             });
                             connections.spawn(async move {
                                 let io = hyper_util::rt::TokioIo::new(stream);
-                                let _ = hyper::server::conn::http1::Builder::new()
+                                let _ignored = hyper::server::conn::http1::Builder::new()
                                     .serve_connection(io, service)
                                     .await;
                             });
@@ -4473,15 +4442,12 @@ mod tests {
         (base_db_url, conn_count, delete_count, handle, shutdown)
     }
 
-    #[allow(
-        clippy::unused_async,
-        reason = "fake HTTP handlers must be async to satisfy hyper's `service_fn`"
-    )]
     async fn handle_tombstone_couch_req(
         req: hyper::Request<hyper::body::Incoming>,
         now_ms: u64,
         delete_count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     ) -> Result<hyper::Response<http_body_util::Full<hyper::body::Bytes>>, hyper::Error> {
+        std::future::ready(()).await;
         let (parts, _body) = req.into_parts();
         let mut response =
             hyper::Response::new(http_body_util::Full::new(hyper::body::Bytes::new()));
@@ -4489,9 +4455,9 @@ mod tests {
             hyper::Method::POST => {
                 let body = format!(
                     r#"{{"total_rows":2,"offset":0,"rows":[
-                        {{"id":"notes/old.md","key":null,"value":{{"rev":"1-aaa"}},"doc":{{"_id":"notes/old.md","_rev":"1-aaa","path":"notes/old.md","ctime":0,"mtime":0,"size":0,"type":"plain","deleted":true}}}},
-                        {{"id":"notes/fresh.md","key":null,"value":{{"rev":"1-bbb"}},"doc":{{"_id":"notes/fresh.md","_rev":"1-bbb","path":"notes/fresh.md","ctime":0,"mtime":{now_ms},"size":0,"type":"plain","deleted":true}}}}
-                    ]}}"#
+                {{"id":"notes/old.md","key":null,"value":{{"rev":"1-aaa"}},"doc":{{"_id":"notes/old.md","_rev":"1-aaa","path":"notes/old.md","ctime":0,"mtime":0,"size":0,"type":"plain","deleted":true}}}},
+                {{"id":"notes/fresh.md","key":null,"value":{{"rev":"1-bbb"}},"doc":{{"_id":"notes/fresh.md","_rev":"1-bbb","path":"notes/fresh.md","ctime":0,"mtime":{now_ms},"size":0,"type":"plain","deleted":true}}}}
+            ]}}"#
                 );
                 *response.body_mut() = http_body_util::Full::new(body.into());
             }
@@ -4537,7 +4503,7 @@ mod tests {
         // client closing it before we tear the server down.
         drop(db);
         shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
-        server.join().expect("fake couch server join");
+        server.join().must_with("fake couch server join");
 
         // The server must never reset and reconnect between the two requests:
         // each request may share the connection or use one fresh connection,
@@ -4568,8 +4534,9 @@ mod tests {
         std::thread::JoinHandle<()>,
         std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind fake chunk couch");
-        let addr = listener.local_addr().expect("fake chunk couch addr");
+        let listener =
+            std::net::TcpListener::bind("127.0.0.1:0").must_with("bind fake chunk couch");
+        let addr = listener.local_addr().must_with("fake chunk couch addr");
         let base_db_url = format!("http://{addr}");
         let shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let shutdown_thread = shutdown.clone();
@@ -4579,13 +4546,13 @@ mod tests {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
-                .expect("fake chunk couch runtime");
+                .must_with("fake chunk couch runtime");
             runtime.block_on(async move {
                 listener
                     .set_nonblocking(true)
-                    .expect("set fake chunk couch nonblocking");
-                let listener =
-                    tokio::net::TcpListener::from_std(listener).expect("fake chunk couch listener");
+                    .must_with("set fake chunk couch nonblocking");
+                let listener = tokio::net::TcpListener::from_std(listener)
+                    .must_with("fake chunk couch listener");
                 let mut connections = tokio::task::JoinSet::new();
                 loop {
                     if shutdown_thread.load(std::sync::atomic::Ordering::SeqCst) {
@@ -4604,7 +4571,7 @@ mod tests {
                             });
                             connections.spawn(async move {
                                 let io = hyper_util::rt::TokioIo::new(stream);
-                                let _ = hyper::server::conn::http1::Builder::new()
+                                let _ignored = hyper::server::conn::http1::Builder::new()
                                     .serve_connection(io, service)
                                     .await;
                             });
@@ -4621,15 +4588,12 @@ mod tests {
 
     /// Serve a `GET` for the file doc (with one child chunk) and `404` for the
     /// chunk id, mimicking a missing chunk.
-    #[allow(
-        clippy::unused_async,
-        reason = "fake HTTP handlers must be async to satisfy hyper's `service_fn`"
-    )]
     async fn handle_fake_missing_chunk_req(
         req: hyper::Request<hyper::body::Incoming>,
         file_id: &str,
         chunk_id: &str,
     ) -> Result<hyper::Response<http_body_util::Full<hyper::body::Bytes>>, hyper::Error> {
+        std::future::ready(()).await;
         let (parts, _body) = req.into_parts();
         let mut response =
             hyper::Response::new(http_body_util::Full::new(hyper::body::Bytes::new()));
@@ -4659,13 +4623,13 @@ mod tests {
 
         let result = db.get_file_content(file_id).await;
         shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
-        server.join().expect("fake couch server join");
+        server.join().must_with("fake couch server join");
 
         assert!(
             result.is_err(),
             "a missing chunk must error the download, not truncate; got: {result:?}"
         );
-        let err = result.unwrap_err().to_string();
+        let err = result.must_err().to_string();
         assert!(
             err.contains("not found") && err.contains(file_id),
             "error should identify the missing chunk and file: {err}"
@@ -4682,10 +4646,6 @@ mod tests {
     /// files with no chunks, size mismatches, duplicate or wrong-type chunk
     /// records, zero-length files, and supplied-snapshot reuse. Returns the
     /// base database URL, the server thread handle, and a shutdown flag.
-    #[allow(
-        clippy::type_complexity,
-        reason = "test fixtures return several server handles and state trackers"
-    )]
     fn spawn_fake_content_couch(
         file_docs: std::collections::HashMap<String, String>,
         chunks: std::collections::HashMap<String, ChunkDoc>,
@@ -4694,8 +4654,9 @@ mod tests {
         std::thread::JoinHandle<()>,
         std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind fake content couch");
-        let addr = listener.local_addr().expect("fake content couch addr");
+        let listener =
+            std::net::TcpListener::bind("127.0.0.1:0").must_with("bind fake content couch");
+        let addr = listener.local_addr().must_with("fake content couch addr");
         let base_db_url = format!("http://{addr}");
         let shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let shutdown_thread = shutdown.clone();
@@ -4703,13 +4664,13 @@ mod tests {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
-                .expect("fake content couch runtime");
+                .must_with("fake content couch runtime");
             runtime.block_on(async move {
                 listener
                     .set_nonblocking(true)
-                    .expect("set fake content couch nonblocking");
-                let listener =
-                    tokio::net::TcpListener::from_std(listener).expect("fake content couch listener");
+                    .must_with("set fake content couch nonblocking");
+                let listener = tokio::net::TcpListener::from_std(listener)
+                    .must_with("fake content couch listener");
                 let mut connections = tokio::task::JoinSet::new();
                 loop {
                     if shutdown_thread.load(std::sync::atomic::Ordering::SeqCst) {
@@ -4728,7 +4689,7 @@ mod tests {
                             });
                             connections.spawn(async move {
                                 let io = hyper_util::rt::TokioIo::new(stream);
-                                let _ = hyper::server::conn::http1::Builder::new()
+                                let _ignored = hyper::server::conn::http1::Builder::new()
                                     .serve_connection(io, service)
                                     .await;
                             });
@@ -4745,15 +4706,12 @@ mod tests {
 
     /// Serve a `GET` for the matching file document JSON or chunk document from
     /// the supplied maps, `404` for anything unknown.
-    #[allow(
-        clippy::unused_async,
-        reason = "fake HTTP handlers must be async to satisfy hyper's `service_fn`"
-    )]
     async fn handle_fake_content_req(
         req: hyper::Request<hyper::body::Incoming>,
         file_docs: &std::collections::HashMap<String, String>,
         chunks: &std::collections::HashMap<String, ChunkDoc>,
     ) -> Result<hyper::Response<http_body_util::Full<hyper::body::Bytes>>, hyper::Error> {
+        std::future::ready(()).await;
         let (parts, _body) = req.into_parts();
         let mut response =
             hyper::Response::new(http_body_util::Full::new(hyper::body::Bytes::new()));
@@ -4761,7 +4719,7 @@ mod tests {
             let decoded_id = decoded_last_segment(parts.uri.path());
             if let Some((_, chunk)) = chunks.iter().find(|(id, _)| decoded_id == **id) {
                 *response.body_mut() = http_body_util::Full::new(hyper::body::Bytes::from(
-                    serde_json::to_string(chunk).expect("serialize chunk"),
+                    serde_json::to_string(chunk).must_with("serialize chunk"),
                 ));
             } else if let Some((_, body)) = file_docs.iter().find(|(id, _)| decoded_id == **id) {
                 *response.body_mut() =
@@ -4795,10 +4753,10 @@ mod tests {
 
         let result = db.get_file_content(file_id).await;
         shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
-        server.join().expect("fake content couch server join");
+        server.join().must_with("fake content couch server join");
 
         let err = result
-            .expect_err("a declared-nonempty file with no chunks must error, not return empty")
+            .must_err_with("a declared-nonempty file with no chunks must error, not return empty")
             .to_string();
         assert!(
             err.contains("no chunks") && err.contains(file_id),
@@ -4825,10 +4783,10 @@ mod tests {
 
         let result = db.get_file_content(file_id).await;
         shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
-        server.join().expect("fake content couch server join");
+        server.join().must_with("fake content couch server join");
 
         let err = result
-            .expect_err("truncated bytes must error via the size mismatch, not be accepted")
+            .must_err_with("truncated bytes must error via the size mismatch, not be accepted")
             .to_string();
         assert!(
             err.contains("size mismatch") && err.contains("10") && err.contains('6'),
@@ -4852,10 +4810,10 @@ mod tests {
 
         let result = db.get_file_content(file_id).await;
         shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
-        server.join().expect("fake content couch server join");
+        server.join().must_with("fake content couch server join");
 
         let err = result
-            .expect_err("a duplicate chunk id must be rejected, not double-counted")
+            .must_err_with("a duplicate chunk id must be rejected, not double-counted")
             .to_string();
         assert!(
             err.contains("Duplicate chunk") && err.contains("h:c1"),
@@ -4881,10 +4839,10 @@ mod tests {
 
         let result = db.get_file_content(file_id).await;
         shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
-        server.join().expect("fake content couch server join");
+        server.join().must_with("fake content couch server join");
 
         let err = result
-            .expect_err("a wrong-type chunk record must be rejected, not concatenated")
+            .must_err_with("a wrong-type chunk record must be rejected, not concatenated")
             .to_string();
         assert!(
             err.contains("non-leaf"),
@@ -4907,9 +4865,9 @@ mod tests {
         let content = db
             .get_file_content(file_id)
             .await
-            .expect("a genuine zero-length file must download as empty");
+            .must_with("a genuine zero-length file must download as empty");
         shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
-        server.join().expect("fake content couch server join");
+        server.join().must_with("fake content couch server join");
 
         assert!(
             content.is_empty(),
@@ -4942,9 +4900,9 @@ mod tests {
         let content = db
             .get_file_content_for_doc(&selected)
             .await
-            .expect("content must be assembled from the supplied snapshot");
+            .must_with("content must be assembled from the supplied snapshot");
         shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
-        server.join().expect("fake content couch server join");
+        server.join().must_with("fake content couch server join");
 
         assert_eq!(
             content,
@@ -4971,8 +4929,9 @@ mod tests {
         std::thread::JoinHandle<()>,
         std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind fake store couch");
-        let addr = listener.local_addr().expect("fake store couch addr");
+        let listener =
+            std::net::TcpListener::bind("127.0.0.1:0").must_with("bind fake store couch");
+        let addr = listener.local_addr().must_with("fake store couch addr");
         let base_db_url = format!("http://{addr}/test_db");
         let shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let shutdown_thread = shutdown.clone();
@@ -4982,13 +4941,13 @@ mod tests {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
-                .expect("fake store couch runtime");
+                .must_with("fake store couch runtime");
             runtime.block_on(async move {
                 listener
                     .set_nonblocking(true)
-                    .expect("set fake store couch nonblocking");
-                let listener =
-                    tokio::net::TcpListener::from_std(listener).expect("fake store couch listener");
+                    .must_with("set fake store couch nonblocking");
+                let listener = tokio::net::TcpListener::from_std(listener)
+                    .must_with("fake store couch listener");
                 let mut connections = tokio::task::JoinSet::new();
                 loop {
                     if shutdown_thread.load(std::sync::atomic::Ordering::SeqCst) {
@@ -5003,7 +4962,7 @@ mod tests {
                             });
                             connections.spawn(async move {
                                 let io = hyper_util::rt::TokioIo::new(stream);
-                                let _ = hyper::server::conn::http1::Builder::new()
+                                let _ignored = hyper::server::conn::http1::Builder::new()
                                     .serve_connection(io, service)
                                     .await;
                             });
@@ -5022,10 +4981,6 @@ mod tests {
     /// in-memory store. Any unknown `GET` is treated as a file document whose
     /// `children` point at the stored chunk ids in insertion (upload) order, so
     /// downloaded content is reassembled from the uploaded chunks.
-    #[allow(
-        clippy::unused_async,
-        reason = "fake HTTP handlers must be async to satisfy hyper's `service_fn`"
-    )]
     async fn handle_fake_chunk_store_req(
         req: hyper::Request<hyper::body::Incoming>,
         store: std::sync::Arc<parking_lot::Mutex<ChunkStore>>,
@@ -5037,8 +4992,13 @@ mod tests {
         match (parts.method.clone(), id.as_str()) {
             (hyper::Method::PUT, id) if !id.is_empty() => {
                 use http_body_util::BodyExt;
-                let bytes = body.collect().await.expect("collect chunk body").to_bytes();
-                let chunk: ChunkDoc = serde_json::from_slice(&bytes).expect("parse stored chunk");
+                let bytes = body
+                    .collect()
+                    .await
+                    .must_with("collect chunk body")
+                    .to_bytes();
+                let chunk: ChunkDoc =
+                    serde_json::from_slice(&bytes).must_with("parse stored chunk");
                 {
                     let mut store = store.lock();
                     store.map.insert(id.to_string(), chunk);
@@ -5069,12 +5029,12 @@ mod tests {
                         // combined size so the download's length validation
                         // passes.
                         let children_json =
-                            serde_json::to_string(&children).expect("children json");
+                            serde_json::to_string(&children).must_with("children json");
                         format!(
                             r#"{{"_id":"{id}","_rev":"1-abc","children":{children_json},"path":"{id}","type":"plain","size":{size}}}"#
                         )
                     },
-                    |chunk| serde_json::to_string(&chunk).expect("serialize chunk"),
+                    |chunk| serde_json::to_string(&chunk).must_with("serialize chunk"),
                 );
                 *response.body_mut() = http_body_util::Full::new(hyper::body::Bytes::from(body));
             }
@@ -5100,7 +5060,7 @@ mod tests {
         let chunk_ids = db
             .upload_file_content(original.clone())
             .await
-            .expect("upload content");
+            .must_with("upload content");
         assert_eq!(
             chunk_ids.len(),
             1,
@@ -5110,10 +5070,10 @@ mod tests {
         let round_tripped = db
             .get_file_content("notes/binary.dat")
             .await
-            .expect("download content");
+            .must_with("download content");
 
         shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
-        server.join().expect("fake couch server join");
+        server.join().must_with("fake couch server join");
 
         assert_eq!(
             round_tripped, original,
@@ -5133,7 +5093,7 @@ mod tests {
         // Deliberately above the single-chunk bound so it must split, and
         // non-UTF-8 so the split/reassembly must stay binary-safe.
         let original: Vec<u8> = (0..(MAX_CHUNK_DATA_BYTES + 1000))
-            .map(|i| u8::try_from(i % 251).expect("i % 251 fits in u8"))
+            .map(|i| u8::try_from(i % 251).must_with("i % 251 fits in u8"))
             .collect();
         assert!(
             original.len() > MAX_CHUNK_DATA_BYTES,
@@ -5143,7 +5103,7 @@ mod tests {
         let chunk_ids = db
             .upload_file_content(original.clone())
             .await
-            .expect("upload multi-chunk content");
+            .must_with("upload multi-chunk content");
         assert!(
             chunk_ids.len() >= 2,
             "content above the bound must split into multiple chunks, got {}",
@@ -5158,10 +5118,10 @@ mod tests {
         let round_tripped = db
             .get_file_content("notes/big.bin")
             .await
-            .expect("download multi-chunk content");
+            .must_with("download multi-chunk content");
 
         shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
-        server.join().expect("fake couch server join");
+        server.join().must_with("fake couch server join");
 
         assert_eq!(
             round_tripped, original,
@@ -5193,9 +5153,9 @@ mod tests {
             let chunk_ids = db
                 .upload_file_content(vec![0xAB; len])
                 .await
-                .expect("upload content");
+                .must_with("upload content");
             shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
-            server.join().expect("fake couch server join");
+            server.join().must_with("fake couch server join");
 
             assert_eq!(
                 chunk_ids.len(),
@@ -5216,7 +5176,7 @@ mod tests {
         let chunk_ids = db
             .upload_file_content(Vec::new())
             .await
-            .expect("upload empty content");
+            .must_with("upload empty content");
         assert!(
             chunk_ids.is_empty(),
             "empty content must not create any chunk"
@@ -5225,10 +5185,10 @@ mod tests {
         let round_tripped = db
             .get_file_content("notes/empty.txt")
             .await
-            .expect("download empty content");
+            .must_with("download empty content");
 
         shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
-        server.join().expect("fake couch server join");
+        server.join().must_with("fake couch server join");
 
         assert!(
             round_tripped.is_empty(),
@@ -5251,15 +5211,15 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(5), db.upload_file_content(content)).await;
 
         shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
-        server.join().expect("fake couch server join");
+        server.join().must_with("fake couch server join");
 
         let result =
-            outcome.expect("chunk upload retries must terminate within the bounded budget");
+            outcome.must_with("chunk upload retries must terminate within the bounded budget");
         assert!(
             result.is_err(),
             "interrupted upload must return an error, not a partial chunk set"
         );
-        let err = format!("{}", result.expect_err("upload must fail"));
+        let err = format!("{}", result.must_err_with("upload must fail"));
         assert!(
             err.contains("Failed to save chunk"),
             "error must surface the failing chunk save, got: {err}"
@@ -5285,8 +5245,8 @@ mod tests {
         std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) {
         let listener =
-            std::net::TcpListener::bind("127.0.0.1:0").expect("bind failing store couch");
-        let addr = listener.local_addr().expect("failing store couch addr");
+            std::net::TcpListener::bind("127.0.0.1:0").must_with("bind failing store couch");
+        let addr = listener.local_addr().must_with("failing store couch addr");
         let base_db_url = format!("http://{addr}/test_db");
         let shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let shutdown_thread = shutdown.clone();
@@ -5299,13 +5259,13 @@ mod tests {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
-                .expect("failing store couch runtime");
+                .must_with("failing store couch runtime");
             runtime.block_on(async move {
                 listener
                     .set_nonblocking(true)
-                    .expect("set failing store couch nonblocking");
+                    .must_with("set failing store couch nonblocking");
                 let listener = tokio::net::TcpListener::from_std(listener)
-                    .expect("failing store couch listener");
+                    .must_with("failing store couch listener");
                 let mut connections = tokio::task::JoinSet::new();
                 loop {
                     if shutdown_thread.load(std::sync::atomic::Ordering::SeqCst) {
@@ -5324,7 +5284,7 @@ mod tests {
                             });
                             connections.spawn(async move {
                                 let io = hyper_util::rt::TokioIo::new(stream);
-                                let _ = hyper::server::conn::http1::Builder::new()
+                                let _ignored = hyper::server::conn::http1::Builder::new()
                                     .serve_connection(io, service)
                                     .await;
                             });
@@ -5343,10 +5303,6 @@ mod tests {
     /// accept (store) up to the configured number of chunk PUTs, then fail
     /// subsequent ones with `500`. GETs return stored chunks so leading chunks
     /// written before the failure remain observable.
-    #[allow(
-        clippy::unused_async,
-        reason = "fake HTTP handlers must be async to satisfy hyper's `service_fn`"
-    )]
     async fn handle_fake_failing_chunk_store_req(
         req: hyper::Request<hyper::body::Incoming>,
         store: std::sync::Arc<parking_lot::Mutex<ChunkStore>>,
@@ -5362,7 +5318,11 @@ mod tests {
                 use http_body_util::BodyExt;
                 // Always drain the request body first so the connection stays in
                 // a reusable HTTP/1.1 state regardless of the response path.
-                let bytes = body.collect().await.expect("collect chunk body").to_bytes();
+                let bytes = body
+                    .collect()
+                    .await
+                    .must_with("collect chunk body")
+                    .to_bytes();
                 if remaining_puts
                     .try_update(SeqCst, SeqCst, |n| n.checked_sub(1))
                     .is_err()
@@ -5373,7 +5333,8 @@ mod tests {
                     ));
                     return Ok(response);
                 }
-                let chunk: ChunkDoc = serde_json::from_slice(&bytes).expect("parse stored chunk");
+                let chunk: ChunkDoc =
+                    serde_json::from_slice(&bytes).must_with("parse stored chunk");
                 store.lock().map.insert(id.to_string(), chunk);
                 *response.body_mut() = http_body_util::Full::new(hyper::body::Bytes::from(
                     r#"{"ok":true,"rev":"1-abc"}"#,
@@ -5383,7 +5344,7 @@ mod tests {
                 let chunk = store.lock().map.get(id).cloned();
                 let body = chunk.map_or_else(
                     || r#"{"_id":"none","_rev":"1-abc","children":[],"path":"none","type":"plain","size":0}"#.to_string(),
-                    |chunk| serde_json::to_string(&chunk).expect("serialize chunk"),
+                    |chunk| serde_json::to_string(&chunk).must_with("serialize chunk"),
                 );
                 *response.body_mut() = http_body_util::Full::new(hyper::body::Bytes::from(body));
             }
@@ -5407,7 +5368,7 @@ mod tests {
         deleted: DeletedState,
         mtime_ms: u64,
     ) -> String {
-        let children_json = serde_json::to_string(children).expect("children json");
+        let children_json = serde_json::to_string(children).must_with("children json");
         let deleted_json = matches!(deleted, DeletedState::Deleted);
         format!(
             r#"{{"id":"{id}","key":null,"value":{{"rev":"1-{id}-rev"}},"doc":{{"_id":"{id}","_rev":"1-{id}-rev","path":"{id}","children":{children_json},"ctime":0,"mtime":{mtime_ms},"size":1,"type":"plain","deleted":{deleted_json},"deleted_at":{mtime_ms},"hash":""}}}}"#
@@ -5425,10 +5386,6 @@ mod tests {
     /// `POST /_index` with success (Mango index creation), and counts
     /// `DELETE` requests (orphan collection). Returns the base database URL,
     /// a delete counter, the server thread handle, and a shutdown flag.
-    #[allow(
-        clippy::type_complexity,
-        reason = "test fixtures return several server handles and state trackers"
-    )]
     fn spawn_orphan_collection_couch(
         file_rows: &[String],
         chunk_docs: &[String],
@@ -5439,8 +5396,10 @@ mod tests {
         std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) {
         let listener =
-            std::net::TcpListener::bind("127.0.0.1:0").expect("bind orphan collection couch");
-        let addr = listener.local_addr().expect("orphan collection couch addr");
+            std::net::TcpListener::bind("127.0.0.1:0").must_with("bind orphan collection couch");
+        let addr = listener
+            .local_addr()
+            .must_with("orphan collection couch addr");
         let base_db_url = format!("http://{addr}/test_db");
         let shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let delete_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -5452,13 +5411,13 @@ mod tests {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
-                .expect("orphan collection fake couch runtime");
+                .must_with("orphan collection fake couch runtime");
             runtime.block_on(async move {
                 listener
                     .set_nonblocking(true)
-                    .expect("set orphan collection fake couch nonblocking");
+                    .must_with("set orphan collection fake couch nonblocking");
                 let listener = tokio::net::TcpListener::from_std(listener)
-                    .expect("orphan collection tokio listener");
+                    .must_with("orphan collection tokio listener");
                 let mut connections = tokio::task::JoinSet::new();
                 loop {
                     if shutdown_thread.load(std::sync::atomic::Ordering::SeqCst) {
@@ -5485,7 +5444,7 @@ mod tests {
                             });
                             connections.spawn(async move {
                                 let io = hyper_util::rt::TokioIo::new(stream);
-                                let _ = hyper::server::conn::http1::Builder::new()
+                                let _ignored = hyper::server::conn::http1::Builder::new()
                                     .serve_connection(io, service)
                                     .await;
                             });
@@ -5503,16 +5462,13 @@ mod tests {
     /// Serve the endpoints used by `collect_orphan_chunks`: `_index`
     /// (index creation), `_find` (chunk enumeration), `_all_docs` (file
     /// documents for the referenced set) and `DELETE` (orphan hard-delete).
-    #[allow(
-        clippy::unused_async,
-        reason = "fake HTTP handlers must be async to satisfy hyper's `service_fn`"
-    )]
     async fn handle_orphan_collection_couch_req(
         req: hyper::Request<hyper::body::Incoming>,
         rows_json: std::sync::Arc<String>,
         chunks_json: std::sync::Arc<String>,
         delete_count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     ) -> Result<hyper::Response<http_body_util::Full<hyper::body::Bytes>>, hyper::Error> {
+        std::future::ready(()).await;
         let (parts, _body) = req.into_parts();
         let mut response =
             hyper::Response::new(http_body_util::Full::new(hyper::body::Bytes::new()));
@@ -5577,10 +5533,10 @@ mod tests {
         let result = db
             .collect_orphan_chunks(100, Duration::ZERO)
             .await
-            .expect("collect orphan chunks");
+            .must_with("collect orphan chunks");
 
         shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
-        server.join().expect("fake couch server join");
+        server.join().must_with("fake couch server join");
 
         assert_eq!(result.scanned, 4, "all chunk docs should be examined");
         assert_eq!(
@@ -5607,10 +5563,10 @@ mod tests {
         let result = db
             .collect_orphan_chunks(100, std::time::Duration::from_hours(1))
             .await
-            .expect("collect orphan chunks");
+            .must_with("collect orphan chunks");
 
         shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
-        server.join().expect("fake couch server join");
+        server.join().must_with("fake couch server join");
 
         assert_eq!(result.collected, 0, "in-flight chunk must not be collected");
         assert_eq!(result.deferred, 1, "in-flight chunk should be deferred");
@@ -5637,10 +5593,10 @@ mod tests {
         let result = db
             .collect_orphan_chunks(1, Duration::ZERO)
             .await
-            .expect("collect orphan chunks");
+            .must_with("collect orphan chunks");
 
         shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
-        server.join().expect("fake couch server join");
+        server.join().must_with("fake couch server join");
 
         assert_eq!(
             result.collected, 1,
@@ -5667,8 +5623,8 @@ mod tests {
         std::thread::JoinHandle<()>,
         std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind json couch");
-        let addr = listener.local_addr().expect("json couch addr");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").must_with("bind json couch");
+        let addr = listener.local_addr().must_with("json couch addr");
         let base_db_url = format!("http://{addr}/test_db");
         let shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let shutdown_thread = shutdown.clone();
@@ -5676,13 +5632,13 @@ mod tests {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
-                .expect("json couch runtime");
+                .must_with("json couch runtime");
             runtime.block_on(async move {
                 listener
                     .set_nonblocking(true)
-                    .expect("set json couch nonblocking");
+                    .must_with("set json couch nonblocking");
                 let listener =
-                    tokio::net::TcpListener::from_std(listener).expect("json couch listener");
+                    tokio::net::TcpListener::from_std(listener).must_with("json couch listener");
                 let mut connections = tokio::task::JoinSet::new();
                 loop {
                     if shutdown_thread.load(std::sync::atomic::Ordering::SeqCst) {
@@ -5695,7 +5651,7 @@ mod tests {
                             });
                             connections.spawn(async move {
                                 let io = hyper_util::rt::TokioIo::new(stream);
-                                let _ = hyper::server::conn::http1::Builder::new()
+                                let _ignored = hyper::server::conn::http1::Builder::new()
                                     .serve_connection(io, service)
                                     .await;
                             });
@@ -5710,19 +5666,16 @@ mod tests {
         (base_db_url, handle, shutdown)
     }
 
-    #[allow(
-        clippy::unused_async,
-        reason = "fake HTTP handlers must be async to satisfy hyper's `service_fn`"
-    )]
     async fn handle_json_couch_req(
         _req: hyper::Request<hyper::body::Incoming>,
         status: u16,
         body: &'static str,
     ) -> Result<hyper::Response<http_body_util::Full<hyper::body::Bytes>>, hyper::Error> {
+        std::future::ready(()).await;
         let mut response = hyper::Response::new(http_body_util::Full::new(
             hyper::body::Bytes::from_static(body.as_bytes()),
         ));
-        *response.status_mut() = hyper::StatusCode::from_u16(status).expect("valid status");
+        *response.status_mut() = hyper::StatusCode::from_u16(status).must_with("valid status");
         Ok(response)
     }
 
@@ -5735,8 +5688,8 @@ mod tests {
         std::sync::Arc<std::sync::atomic::AtomicBool>,
         std::sync::Arc<std::sync::atomic::AtomicUsize>,
     ) {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind save couch");
-        let addr = listener.local_addr().expect("save couch addr");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").must_with("bind save couch");
+        let addr = listener.local_addr().must_with("save couch addr");
         let base_db_url = format!("http://{addr}/test_db");
         let shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let shutdown_thread = shutdown.clone();
@@ -5746,13 +5699,13 @@ mod tests {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
-                .expect("save couch runtime");
+                .must_with("save couch runtime");
             runtime.block_on(async move {
                 listener
                     .set_nonblocking(true)
-                    .expect("set save couch nonblocking");
+                    .must_with("set save couch nonblocking");
                 let listener =
-                    tokio::net::TcpListener::from_std(listener).expect("save couch listener");
+                    tokio::net::TcpListener::from_std(listener).must_with("save couch listener");
                 let mut connections = tokio::task::JoinSet::new();
                 loop {
                     if shutdown_thread.load(std::sync::atomic::Ordering::SeqCst) {
@@ -5766,7 +5719,7 @@ mod tests {
                             });
                             connections.spawn(async move {
                                 let io = hyper_util::rt::TokioIo::new(stream);
-                                let _ = hyper::server::conn::http1::Builder::new()
+                                let _ignored = hyper::server::conn::http1::Builder::new()
                                     .serve_connection(io, service)
                                     .await;
                             });
@@ -5781,23 +5734,20 @@ mod tests {
         (base_db_url, handle, shutdown, count)
     }
 
-    #[allow(
-        clippy::unused_async,
-        reason = "fake HTTP handlers must be async to satisfy hyper's `service_fn`"
-    )]
     async fn handle_save_couch_req(
         req: hyper::Request<hyper::body::Incoming>,
         fail_first: usize,
         fail_status: u16,
         count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     ) -> Result<hyper::Response<http_body_util::Full<hyper::body::Bytes>>, hyper::Error> {
+        std::future::ready(()).await;
         let mut response =
             hyper::Response::new(http_body_util::Full::new(hyper::body::Bytes::new()));
         if req.method() == hyper::Method::PUT {
             let attempt = count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if attempt < fail_first {
                 *response.status_mut() =
-                    hyper::StatusCode::from_u16(fail_status).expect("valid fail status");
+                    hyper::StatusCode::from_u16(fail_status).must_with("valid fail status");
                 *response.body_mut() = http_body_util::Full::new(hyper::body::Bytes::from_static(
                     br#"{"error":"simulated"}"#,
                 ));
@@ -5841,10 +5791,10 @@ mod tests {
         let (base, server, shutdown) = spawn_json_couch(200, r#"{"uuid":"uuid-123"}"#);
         let db = CouchDb::new_read_only(&base, None, None, "test_db", "", 30, 3)
             .await
-            .expect("read-only client");
-        let uuid = db.get_db_uuid().await.expect("uuid read");
+            .must_with("read-only client");
+        let uuid = db.get_db_uuid().await.must_with("uuid read");
         shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
-        server.join().expect("json couch join");
+        server.join().must_with("json couch join");
         assert_eq!(uuid, "uuid-123");
     }
 
@@ -5853,13 +5803,13 @@ mod tests {
         let (base, server, shutdown) = spawn_json_couch(404, r#"{"error":"not_found"}"#);
         let db = CouchDb::new_read_only(&base, None, None, "test_db", "", 30, 3)
             .await
-            .expect("read-only client");
+            .must_with("read-only client");
         let err = db
             .get_db_uuid()
             .await
-            .expect_err("read-only missing DB must error");
+            .must_err_with("read-only missing DB must error");
         shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
-        server.join().expect("json couch join");
+        server.join().must_with("json couch join");
         assert!(
             format!("{err:#}").contains("does not exist"),
             "got: {err:#}"
@@ -5871,10 +5821,13 @@ mod tests {
         let (base, server, shutdown) = spawn_json_couch(200, r#"{"db_name":"test_db"}"#);
         let db = CouchDb::new_read_only(&base, None, None, "test_db", "", 30, 3)
             .await
-            .expect("read-only client");
-        let err = db.get_db_uuid().await.expect_err("missing uuid must error");
+            .must_with("read-only client");
+        let err = db
+            .get_db_uuid()
+            .await
+            .must_err_with("missing uuid must error");
         shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
-        server.join().expect("json couch join");
+        server.join().must_with("json couch join");
         assert!(
             format!("{err:#}").contains("carries no uuid"),
             "got: {err:#}"
@@ -5888,9 +5841,9 @@ mod tests {
         let mut doc = FileDoc::new("notes/a.md".to_string(), "hash".to_string(), 4);
         db.save_file(&mut doc)
             .await
-            .expect("transient failure retried");
+            .must_with("transient failure retried");
         shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
-        server.join().expect("save couch join");
+        server.join().must_with("save couch join");
         assert_eq!(
             count.load(std::sync::atomic::Ordering::SeqCst),
             2,
@@ -5906,9 +5859,9 @@ mod tests {
         let err = db
             .save_file(&mut doc)
             .await
-            .expect_err("permanent failure must not be retried");
+            .must_err_with("permanent failure must not be retried");
         shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
-        server.join().expect("save couch join");
+        server.join().must_with("save couch join");
         assert_eq!(
             count.load(std::sync::atomic::Ordering::SeqCst),
             1,
@@ -5924,9 +5877,9 @@ mod tests {
         let mut doc = FileDoc::new("notes/a.md".to_string(), "hash".to_string(), 4);
         db.save_file(&mut doc)
             .await
-            .expect_err("persistent transient failure must give up");
+            .must_err_with("persistent transient failure must give up");
         shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
-        server.join().expect("save couch join");
+        server.join().must_with("save couch join");
         assert_eq!(
             count.load(std::sync::atomic::Ordering::SeqCst),
             3,
@@ -5941,9 +5894,9 @@ mod tests {
         let mut doc = FileDoc::new("notes/a.md".to_string(), "hash".to_string(), 4);
         db.save_file(&mut doc)
             .await
-            .expect_err("the third transient failure exhausts the budget");
+            .must_err_with("the third transient failure exhausts the budget");
         shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
-        server.join().expect("save couch join");
+        server.join().must_with("save couch join");
         assert_eq!(
             count.load(std::sync::atomic::Ordering::SeqCst),
             3,
@@ -5957,8 +5910,8 @@ mod tests {
         std::sync::Arc<std::sync::atomic::AtomicBool>,
         std::sync::Arc<std::sync::atomic::AtomicUsize>,
     ) {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind post couch");
-        let addr = listener.local_addr().expect("post couch addr");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").must_with("bind post couch");
+        let addr = listener.local_addr().must_with("post couch addr");
         let base_db_url = format!("http://{addr}/test_db");
         let shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let shutdown_thread = shutdown.clone();
@@ -5968,13 +5921,13 @@ mod tests {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
-                .expect("post couch runtime");
+                .must_with("post couch runtime");
             runtime.block_on(async move {
                 listener
                     .set_nonblocking(true)
-                    .expect("set post couch nonblocking");
+                    .must_with("set post couch nonblocking");
                 let listener =
-                    tokio::net::TcpListener::from_std(listener).expect("post couch listener");
+                    tokio::net::TcpListener::from_std(listener).must_with("post couch listener");
                 let mut connections = tokio::task::JoinSet::new();
                 loop {
                     if shutdown_thread.load(std::sync::atomic::Ordering::SeqCst) {
@@ -5988,7 +5941,7 @@ mod tests {
                             });
                             connections.spawn(async move {
                                 let io = hyper_util::rt::TokioIo::new(stream);
-                                let _ = hyper::server::conn::http1::Builder::new()
+                                let _ignored = hyper::server::conn::http1::Builder::new()
                                     .serve_connection(io, service)
                                     .await;
                             });
@@ -6003,14 +5956,11 @@ mod tests {
         (base_db_url, handle, shutdown, count)
     }
 
-    #[allow(
-        clippy::unused_async,
-        reason = "fake HTTP handlers must be async to satisfy hyper's `service_fn`"
-    )]
     async fn handle_count_post_req(
         req: hyper::Request<hyper::body::Incoming>,
         count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     ) -> Result<hyper::Response<http_body_util::Full<hyper::body::Bytes>>, hyper::Error> {
+        std::future::ready(()).await;
         let mut response =
             hyper::Response::new(http_body_util::Full::new(hyper::body::Bytes::new()));
         if req.method().clone() == hyper::Method::POST {
@@ -6047,7 +5997,7 @@ mod tests {
             ..Default::default()
         };
         let db = CouchDb::for_test_with_canned("prefix/", canned);
-        db.delete_file(remote).await.expect("delete");
+        db.delete_file(remote).await.must_with("delete");
         assert_eq!(
             db.test_write_calls(),
             1,
@@ -6071,19 +6021,21 @@ mod tests {
         let db = CouchDb::for_test_with_canned("prefix/", canned);
         db.delete_file(remote)
             .await
-            .expect_err("the injected transient delete must fail");
+            .must_err_with("the injected transient delete must fail");
         db.delete_file(remote)
             .await
-            .expect("the retry must succeed");
+            .must_with("the retry must succeed");
     }
 
     #[tokio::test]
     async fn ensure_chunk_type_index_posts_the_index() {
         let (base, server, shutdown, count) = spawn_count_post_couch();
         let db = couchdb_at_full(&base, "");
-        db.ensure_chunk_type_index().await.expect("index creation");
+        db.ensure_chunk_type_index()
+            .await
+            .must_with("index creation");
         shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
-        server.join().expect("post couch join");
+        server.join().must_with("post couch join");
         assert_eq!(
             count.load(std::sync::atomic::Ordering::SeqCst),
             1,
@@ -6105,8 +6057,8 @@ mod tests {
         std::sync::Arc<std::sync::atomic::AtomicBool>,
         std::sync::Arc<std::sync::atomic::AtomicUsize>,
     ) {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind sequence couch");
-        let addr = listener.local_addr().expect("sequence couch addr");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").must_with("bind sequence couch");
+        let addr = listener.local_addr().must_with("sequence couch addr");
         let base_db_url = format!("http://{addr}/test_db");
         let shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let shutdown_thread = shutdown.clone();
@@ -6116,13 +6068,13 @@ mod tests {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
-                .expect("sequence couch runtime");
+                .must_with("sequence couch runtime");
             runtime.block_on(async move {
                 listener
                     .set_nonblocking(true)
-                    .expect("set sequence couch nonblocking");
-                let listener =
-                    tokio::net::TcpListener::from_std(listener).expect("sequence couch listener");
+                    .must_with("set sequence couch nonblocking");
+                let listener = tokio::net::TcpListener::from_std(listener)
+                    .must_with("sequence couch listener");
                 let mut connections = tokio::task::JoinSet::new();
                 loop {
                     if shutdown_thread.load(std::sync::atomic::Ordering::SeqCst) {
@@ -6142,7 +6094,7 @@ mod tests {
                             });
                             connections.spawn(async move {
                                 let io = hyper_util::rt::TokioIo::new(stream);
-                                let _ = hyper::server::conn::http1::Builder::new()
+                                let _ignored = hyper::server::conn::http1::Builder::new()
                                     .serve_connection(io, service)
                                     .await;
                             });
@@ -6157,23 +6109,20 @@ mod tests {
         (base_db_url, handle, shutdown, count)
     }
 
-    #[allow(
-        clippy::unused_async,
-        reason = "fake HTTP handlers must be async to satisfy hyper's `service_fn`"
-    )]
     async fn handle_sequence_couch_req(
         _req: hyper::Request<hyper::body::Incoming>,
         statuses: Vec<u16>,
         body: &'static str,
         count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     ) -> Result<hyper::Response<http_body_util::Full<hyper::body::Bytes>>, hyper::Error> {
+        std::future::ready(()).await;
         let attempt = count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let fallback = *statuses.last().expect("nonempty status sequence");
+        let fallback = *statuses.last().must_with("nonempty status sequence");
         let status = statuses.get(attempt).copied().unwrap_or(fallback);
         let mut response = hyper::Response::new(http_body_util::Full::new(
             hyper::body::Bytes::from_static(body.as_bytes()),
         ));
-        *response.status_mut() = hyper::StatusCode::from_u16(status).expect("valid status");
+        *response.status_mut() = hyper::StatusCode::from_u16(status).must_with("valid status");
         Ok(response)
     }
 
@@ -6184,8 +6133,8 @@ mod tests {
         std::thread::JoinHandle<()>,
         std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ping couch");
-        let addr = listener.local_addr().expect("ping couch addr");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").must_with("bind ping couch");
+        let addr = listener.local_addr().must_with("ping couch addr");
         let base_db_url = format!("http://{addr}");
         let shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let shutdown_thread = shutdown.clone();
@@ -6193,13 +6142,13 @@ mod tests {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
-                .expect("ping couch runtime");
+                .must_with("ping couch runtime");
             runtime.block_on(async move {
                 listener
                     .set_nonblocking(true)
-                    .expect("set ping couch nonblocking");
+                    .must_with("set ping couch nonblocking");
                 let listener =
-                    tokio::net::TcpListener::from_std(listener).expect("ping couch listener");
+                    tokio::net::TcpListener::from_std(listener).must_with("ping couch listener");
                 let mut connections = tokio::task::JoinSet::new();
                 loop {
                     if shutdown_thread.load(std::sync::atomic::Ordering::SeqCst) {
@@ -6212,7 +6161,7 @@ mod tests {
                             });
                             connections.spawn(async move {
                                 let io = hyper_util::rt::TokioIo::new(stream);
-                                let _ = hyper::server::conn::http1::Builder::new()
+                                let _ignored = hyper::server::conn::http1::Builder::new()
                                     .serve_connection(io, service)
                                     .await;
                             });
@@ -6227,21 +6176,18 @@ mod tests {
         (base_db_url, handle, shutdown)
     }
 
-    #[allow(
-        clippy::unused_async,
-        reason = "fake HTTP handlers must be async to satisfy hyper's `service_fn`"
-    )]
     async fn handle_ping_couch_req(
         req: hyper::Request<hyper::body::Incoming>,
         all_docs_status: u16,
     ) -> Result<hyper::Response<http_body_util::Full<hyper::body::Bytes>>, hyper::Error> {
+        std::future::ready(()).await;
         let mut response =
             hyper::Response::new(http_body_util::Full::new(hyper::body::Bytes::new()));
         let path = req.uri().path().to_string();
         match req.method().clone() {
             hyper::Method::POST if path.ends_with("_all_docs") => {
                 *response.status_mut() =
-                    hyper::StatusCode::from_u16(all_docs_status).expect("valid status");
+                    hyper::StatusCode::from_u16(all_docs_status).must_with("valid status");
                 if all_docs_status == 200 {
                     *response.body_mut() =
                         http_body_util::Full::new(hyper::body::Bytes::from_static(
@@ -6255,9 +6201,9 @@ mod tests {
             }
             hyper::Method::GET => {
                 *response.body_mut() =
-                    http_body_util::Full::new(hyper::body::Bytes::from_static(
-                        br#"{"uuid":"uuid-123","cluster":{"q":1,"n":1,"w":1,"r":1},"compact_running":false,"db_name":"test_db","disk_format_version":8,"doc_count":0,"doc_del_count":0,"instance_start_time":"0","purge_seq":"0","sizes":{"file":0,"external":0,"active":0},"update_seq":"0","props":{}}"#,
-                    ));
+            http_body_util::Full::new(hyper::body::Bytes::from_static(
+                br#"{"uuid":"uuid-123","cluster":{"q":1,"n":1,"w":1,"r":1},"compact_running":false,"db_name":"test_db","disk_format_version":8,"doc_count":0,"doc_del_count":0,"instance_start_time":"0","purge_seq":"0","sizes":{"file":0,"external":0,"active":0},"update_seq":"0","props":{}}"#,
+            ));
             }
             _ => {
                 *response.status_mut() = hyper::StatusCode::NOT_FOUND;
@@ -6277,7 +6223,7 @@ mod tests {
             ..Default::default()
         };
         let db = CouchDb::for_test_with_canned("prefix/", canned);
-        let files = db.get_all_files().await.expect("list");
+        let files = db.get_all_files().await.must_with("list");
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].id, "prefix/a.txt");
     }
@@ -6286,15 +6232,15 @@ mod tests {
     async fn ping_reports_true_on_success_and_false_on_failure() {
         let (base, server, shutdown) = spawn_ping_couch(200);
         let db = couchdb_at_full(&base, "");
-        assert!(db.ping().await.expect("ping success"));
+        assert!(db.ping().await.must_with("ping success"));
         shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
-        server.join().expect("ping couch join");
+        server.join().must_with("ping couch join");
 
         let (base, server, shutdown) = spawn_ping_couch(500);
         let db = couchdb_at_full(&base, "");
-        assert!(!db.ping().await.expect("ping failure returns false"));
+        assert!(!db.ping().await.must_with("ping failure returns false"));
         shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
-        server.join().expect("ping couch join");
+        server.join().must_with("ping couch join");
     }
 
     #[tokio::test]
@@ -6305,9 +6251,9 @@ mod tests {
         );
         let db = CouchDb::new(&base, Some("alice"), Some("secret"), "test_db", "", 30, 3)
             .await
-            .expect("connect");
+            .must_with("connect");
         shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
-        server.join().expect("json couch join");
+        server.join().must_with("json couch join");
         assert_eq!(db.auth, Some(("alice".to_string(), "secret".to_string())));
     }
 
@@ -6317,27 +6263,29 @@ mod tests {
         let (base, server, shutdown, count) =
             spawn_status_sequence_couch(vec![429, 200], uuid_body);
         let db = couchdb_at_full(&base, "");
-        let uuid = db.get_db_uuid().await.expect("429 retry succeeds");
+        let uuid = db.get_db_uuid().await.must_with("429 retry succeeds");
         shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
-        server.join().expect("sequence couch join");
+        server.join().must_with("sequence couch join");
         assert_eq!(uuid, "uuid-123");
         assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 2);
 
         let (base, server, shutdown, count) =
             spawn_status_sequence_couch(vec![500, 200], uuid_body);
         let db = couchdb_at_full(&base, "");
-        let uuid = db.get_db_uuid().await.expect("500 retry succeeds");
+        let uuid = db.get_db_uuid().await.must_with("500 retry succeeds");
         shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
-        server.join().expect("sequence couch join");
+        server.join().must_with("sequence couch join");
         assert_eq!(uuid, "uuid-123");
         assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 2);
 
         let (base, server, shutdown, count) =
             spawn_status_sequence_couch(vec![404, 200], uuid_body);
         let db = couchdb_at_full(&base, "");
-        db.get_db_uuid().await.expect_err("404 must not be retried");
+        db.get_db_uuid()
+            .await
+            .must_err_with("404 must not be retried");
         shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
-        server.join().expect("sequence couch join");
+        server.join().must_with("sequence couch join");
         assert_eq!(
             count.load(std::sync::atomic::Ordering::SeqCst),
             1,
@@ -6345,18 +6293,9 @@ mod tests {
         );
     }
 
-    #[allow(
-        clippy::type_complexity,
-        reason = "fake server helper returns URL, thread, shutdown flag, and captured auth header"
-    )]
-    fn spawn_auth_couch() -> (
-        String,
-        std::thread::JoinHandle<()>,
-        std::sync::Arc<std::sync::atomic::AtomicBool>,
-        std::sync::Arc<std::sync::Mutex<Option<String>>>,
-    ) {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind auth couch");
-        let addr = listener.local_addr().expect("auth couch addr");
+    fn spawn_auth_couch() -> AuthCouchFixture {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").must_with("bind auth couch");
+        let addr = listener.local_addr().must_with("auth couch addr");
         let base_db_url = format!("http://{addr}");
         let shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let shutdown_thread = shutdown.clone();
@@ -6366,13 +6305,13 @@ mod tests {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
-                .expect("auth couch runtime");
+                .must_with("auth couch runtime");
             runtime.block_on(async move {
                 listener
                     .set_nonblocking(true)
-                    .expect("set auth couch nonblocking");
+                    .must_with("set auth couch nonblocking");
                 let listener =
-                    tokio::net::TcpListener::from_std(listener).expect("auth couch listener");
+                    tokio::net::TcpListener::from_std(listener).must_with("auth couch listener");
                 let mut connections = tokio::task::JoinSet::new();
                 loop {
                     if shutdown_thread.load(std::sync::atomic::Ordering::SeqCst) {
@@ -6386,7 +6325,7 @@ mod tests {
                             });
                             connections.spawn(async move {
                                 let io = hyper_util::rt::TokioIo::new(stream);
-                                let _ = hyper::server::conn::http1::Builder::new()
+                                let _ignored = hyper::server::conn::http1::Builder::new()
                                     .serve_connection(io, service)
                                     .await;
                             });
@@ -6401,21 +6340,18 @@ mod tests {
         (base_db_url, handle, shutdown, auth_header)
     }
 
-    #[allow(
-        clippy::unused_async,
-        reason = "fake HTTP handlers must be async to satisfy hyper's `service_fn`"
-    )]
     async fn handle_auth_couch_req(
         req: hyper::Request<hyper::body::Incoming>,
         auth_header: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     ) -> Result<hyper::Response<http_body_util::Full<hyper::body::Bytes>>, hyper::Error> {
+        std::future::ready(()).await;
         if let Some(value) = req.headers().get("Authorization") {
             *auth_header
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(
                 value
                     .to_str()
-                    .expect("Authorization header must be valid ASCII")
+                    .must_with("Authorization header must be valid ASCII")
                     .to_string(),
             );
         }
@@ -6425,9 +6361,9 @@ mod tests {
             *response.status_mut() = hyper::StatusCode::OK;
         } else if req.method().clone() == hyper::Method::GET {
             *response.body_mut() =
-                http_body_util::Full::new(hyper::body::Bytes::from_static(
-                    br#"{"uuid":"uuid-123","cluster":{"q":1,"n":1,"w":1,"r":1},"compact_running":false,"db_name":"test_db","disk_format_version":8,"doc_count":0,"doc_del_count":0,"instance_start_time":"0","purge_seq":"0","sizes":{"file":0,"external":0,"active":0},"update_seq":"0","props":{}}"#,
-                ));
+        http_body_util::Full::new(hyper::body::Bytes::from_static(
+            br#"{"uuid":"uuid-123","cluster":{"q":1,"n":1,"w":1,"r":1},"compact_running":false,"db_name":"test_db","disk_format_version":8,"doc_count":0,"doc_del_count":0,"instance_start_time":"0","purge_seq":"0","sizes":{"file":0,"external":0,"active":0},"update_seq":"0","props":{}}"#,
+        ));
         } else {
             *response.status_mut() = hyper::StatusCode::NOT_FOUND;
         }
@@ -6439,14 +6375,14 @@ mod tests {
         let (base, server, shutdown, auth_header) = spawn_auth_couch();
         let db = CouchDb::new(&base, Some("alice"), Some("secret"), "test_db", "", 30, 3)
             .await
-            .expect("connect");
+            .must_with("connect");
         shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
-        server.join().expect("auth couch join");
+        server.join().must_with("auth couch join");
         let header = auth_header
             .lock()
-            .unwrap()
+            .must()
             .clone()
-            .expect("auth header sent");
+            .must_with("auth header sent");
         assert!(
             header.starts_with("Basic "),
             "the client must send basic auth on connect: {header}"
@@ -6459,8 +6395,8 @@ mod tests {
         std::thread::JoinHandle<()>,
         std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind all-docs couch");
-        let addr = listener.local_addr().expect("all-docs couch addr");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").must_with("bind all-docs couch");
+        let addr = listener.local_addr().must_with("all-docs couch addr");
         let base_db_url = format!("http://{addr}");
         let shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let shutdown_thread = shutdown.clone();
@@ -6468,13 +6404,13 @@ mod tests {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
-                .expect("all-docs couch runtime");
+                .must_with("all-docs couch runtime");
             runtime.block_on(async move {
                 listener
                     .set_nonblocking(true)
-                    .expect("set all-docs couch nonblocking");
-                let listener =
-                    tokio::net::TcpListener::from_std(listener).expect("all-docs couch listener");
+                    .must_with("set all-docs couch nonblocking");
+                let listener = tokio::net::TcpListener::from_std(listener)
+                    .must_with("all-docs couch listener");
                 let mut connections = tokio::task::JoinSet::new();
                 loop {
                     if shutdown_thread.load(std::sync::atomic::Ordering::SeqCst) {
@@ -6485,7 +6421,7 @@ mod tests {
                             let service = hyper::service::service_fn(handle_all_docs_couch_req);
                             connections.spawn(async move {
                                 let io = hyper_util::rt::TokioIo::new(stream);
-                                let _ = hyper::server::conn::http1::Builder::new()
+                                let _ignored = hyper::server::conn::http1::Builder::new()
                                     .serve_connection(io, service)
                                     .await;
                             });
@@ -6500,10 +6436,6 @@ mod tests {
         (base_db_url, handle, shutdown)
     }
 
-    #[allow(
-        clippy::unused_async,
-        reason = "fake HTTP handlers must be async to satisfy hyper's `service_fn`"
-    )]
     async fn handle_all_docs_couch_req(
         req: hyper::Request<hyper::body::Incoming>,
     ) -> Result<hyper::Response<http_body_util::Full<hyper::body::Bytes>>, hyper::Error> {
@@ -6537,9 +6469,9 @@ mod tests {
     async fn get_all_files_production_filter_drops_chunks_and_out_of_scope_docs() {
         let (base, server, shutdown) = spawn_all_docs_couch();
         let db = couchdb_at_full(&base, "prefix/");
-        let files = db.get_all_files().await.expect("list");
+        let files = db.get_all_files().await.must_with("list");
         shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
-        server.join().expect("all-docs couch join");
+        server.join().must_with("all-docs couch join");
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].id, "prefix/a.txt");
     }

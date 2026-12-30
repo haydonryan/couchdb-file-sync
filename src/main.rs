@@ -827,6 +827,7 @@ mod tests {
     };
     use argy::FromArgs;
     use couchdb_file_sync::config::{AppConfig, SyncConfig, SyncPath};
+    use couchdb_file_sync::test_support::{Must, MustErr, remove_env, restore_env, set_env};
     use std::path::PathBuf;
     use std::sync::Mutex;
     use tempfile::TempDir;
@@ -852,10 +853,6 @@ mod tests {
     }
 
     /// Helper to run an env-dependent test with a saved HOME.
-    #[allow(
-        unsafe_code,
-        reason = "test helper mutates HOME/XDG_CONFIG_HOME under ENV_LOCK; std::env::set_var is unsafe in edition 2024"
-    )]
     fn with_saved_home<F>(f: F)
     where
         F: FnOnce(),
@@ -865,35 +862,12 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let old_home = std::env::var_os("HOME");
         let old_xdg = std::env::var_os("XDG_CONFIG_HOME");
-        // Avoid letting a previous test's XDG_CONFIG_HOME leak through
-        // SAFETY: ENV_LOCK serializes env mutation; no concurrent test reads or writes env vars.
-        unsafe {
-            std::env::remove_var("XDG_CONFIG_HOME");
-        }
+        // Avoid letting a previous test's XDG_CONFIG_HOME leak through.
+        remove_env("XDG_CONFIG_HOME");
         f();
-        // Restore
-        if let Some(h) = &old_home {
-            // SAFETY: ENV_LOCK serializes env mutation; no concurrent test reads or writes env vars.
-            unsafe {
-                std::env::set_var("HOME", h);
-            }
-        } else {
-            // SAFETY: ENV_LOCK serializes env mutation; no concurrent test reads or writes env vars.
-            unsafe {
-                std::env::remove_var("HOME");
-            }
-        }
-        if let Some(x) = &old_xdg {
-            // SAFETY: ENV_LOCK serializes env mutation; no concurrent test reads or writes env vars.
-            unsafe {
-                std::env::set_var("XDG_CONFIG_HOME", x);
-            }
-        } else {
-            // SAFETY: ENV_LOCK serializes env mutation; no concurrent test reads or writes env vars.
-            unsafe {
-                std::env::remove_var("XDG_CONFIG_HOME");
-            }
-        }
+        // Restore.
+        restore_env("HOME", old_home);
+        restore_env("XDG_CONFIG_HOME", old_xdg);
         // guard dropped here, releasing the lock
     }
 
@@ -1028,11 +1002,11 @@ mod tests {
 
     #[tokio::test]
     async fn paths_match_canonicalized_paths() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = TempDir::new().must();
         let dir_a = tmp.path().join("dir_a");
         let dir_b = tmp.path().join("dir_b");
-        std::fs::create_dir_all(&dir_a).unwrap();
-        std::fs::create_dir_all(&dir_b).unwrap();
+        std::fs::create_dir_all(&dir_a).must();
+        std::fs::create_dir_all(&dir_b).must();
 
         // Same path should match
         assert!(paths_match(&dir_a, &dir_a).await);
@@ -1045,23 +1019,15 @@ mod tests {
     // ============================================================
 
     #[test]
-    #[allow(
-        unsafe_code,
-        reason = "test mutates HOME/XDG_CONFIG_HOME under ENV_LOCK; std::env::set_var is unsafe in edition 2024"
-    )]
     fn default_user_config_file_if_exists_returns_none_for_missing() {
         with_saved_home(|| {
-            let tmp = TempDir::new().unwrap();
+            let tmp = TempDir::new().must();
             let fake_home = tmp.path().join("home");
-            std::fs::create_dir_all(&fake_home).unwrap();
+            std::fs::create_dir_all(&fake_home).must();
             // SAFETY: ENV_LOCK serializes env mutation; no concurrent test reads or writes env vars.
-            unsafe {
-                std::env::set_var("HOME", &fake_home);
-            }
+            set_env("HOME", &fake_home);
             // SAFETY: ENV_LOCK serializes env mutation; no concurrent test reads or writes env vars.
-            unsafe {
-                std::env::remove_var("XDG_CONFIG_HOME");
-            }
+            remove_env("XDG_CONFIG_HOME");
 
             let result = default_user_config_file_if_exists();
             assert!(
@@ -1072,92 +1038,68 @@ mod tests {
     }
 
     #[test]
-    #[allow(
-        unsafe_code,
-        reason = "test mutates HOME/XDG_CONFIG_HOME under ENV_LOCK; std::env::set_var is unsafe in edition 2024"
-    )]
     fn default_user_config_file_if_exists_finds_yaml() {
         with_saved_home(|| {
-            let tmp = TempDir::new().unwrap();
+            let tmp = TempDir::new().must();
             let config_dir = tmp.path().join(".config").join("couchdb-file-sync");
-            std::fs::create_dir_all(&config_dir).unwrap();
+            std::fs::create_dir_all(&config_dir).must();
             let yaml_path = config_dir.join("couchdb-file-sync.yaml");
-            std::fs::write(&yaml_path, "").unwrap();
+            std::fs::write(&yaml_path, "").must();
 
             // SAFETY: ENV_LOCK serializes env mutation; no concurrent test reads or writes env vars.
-            unsafe {
-                std::env::set_var("HOME", tmp.path());
-            }
+            set_env("HOME", tmp.path());
             // SAFETY: ENV_LOCK serializes env mutation; no concurrent test reads or writes env vars.
-            unsafe {
-                std::env::remove_var("XDG_CONFIG_HOME");
-            }
+            remove_env("XDG_CONFIG_HOME");
 
             let result = default_user_config_file_if_exists();
             assert!(
                 result.is_some(),
                 "expected Some for existing yaml, got None"
             );
-            assert_eq!(result.unwrap(), yaml_path);
+            assert_eq!(result.must(), yaml_path);
         });
     }
 
     #[test]
-    #[allow(
-        unsafe_code,
-        reason = "test mutates HOME/XDG_CONFIG_HOME under ENV_LOCK; std::env::set_var is unsafe in edition 2024"
-    )]
     fn default_user_config_file_if_exists_finds_yml_fallback() {
         with_saved_home(|| {
-            let tmp = TempDir::new().unwrap();
+            let tmp = TempDir::new().must();
             let config_dir = tmp.path().join(".config").join("couchdb-file-sync");
-            std::fs::create_dir_all(&config_dir).unwrap();
+            std::fs::create_dir_all(&config_dir).must();
             let yml_path = config_dir.join("couchdb-file-sync.yml");
-            std::fs::write(&yml_path, "").unwrap();
+            std::fs::write(&yml_path, "").must();
 
             // SAFETY: ENV_LOCK serializes env mutation; no concurrent test reads or writes env vars.
-            unsafe {
-                std::env::set_var("HOME", tmp.path());
-            }
+            set_env("HOME", tmp.path());
             // SAFETY: ENV_LOCK serializes env mutation; no concurrent test reads or writes env vars.
-            unsafe {
-                std::env::remove_var("XDG_CONFIG_HOME");
-            }
+            remove_env("XDG_CONFIG_HOME");
 
             let result = default_user_config_file_if_exists();
             assert!(result.is_some(), "expected Some for existing yml, got None");
-            assert_eq!(result.unwrap(), yml_path);
+            assert_eq!(result.must(), yml_path);
         });
     }
 
     #[test]
-    #[allow(
-        unsafe_code,
-        reason = "test mutates HOME/XDG_CONFIG_HOME under ENV_LOCK; std::env::set_var is unsafe in edition 2024"
-    )]
     fn default_user_config_file_if_exists_prefers_yaml_over_yml() {
         with_saved_home(|| {
-            let tmp = TempDir::new().unwrap();
+            let tmp = TempDir::new().must();
             let config_dir = tmp.path().join(".config").join("couchdb-file-sync");
-            std::fs::create_dir_all(&config_dir).unwrap();
+            std::fs::create_dir_all(&config_dir).must();
             let yaml_path = config_dir.join("couchdb-file-sync.yaml");
             let yml_path = config_dir.join("couchdb-file-sync.yml");
-            std::fs::write(&yaml_path, "yaml").unwrap();
-            std::fs::write(&yml_path, "yml").unwrap();
+            std::fs::write(&yaml_path, "yaml").must();
+            std::fs::write(&yml_path, "yml").must();
 
             // SAFETY: ENV_LOCK serializes env mutation; no concurrent test reads or writes env vars.
-            unsafe {
-                std::env::set_var("HOME", tmp.path());
-            }
+            set_env("HOME", tmp.path());
             // SAFETY: ENV_LOCK serializes env mutation; no concurrent test reads or writes env vars.
-            unsafe {
-                std::env::remove_var("XDG_CONFIG_HOME");
-            }
+            remove_env("XDG_CONFIG_HOME");
 
             let result = default_user_config_file_if_exists();
             assert!(result.is_some());
             // Should prefer .yaml over .yml
-            assert_eq!(result.unwrap(), yaml_path);
+            assert_eq!(result.must(), yaml_path);
         });
     }
 
@@ -1170,27 +1112,19 @@ mod tests {
         let explicit = PathBuf::from("/custom/config.yaml");
         let result = resolved_config_path(Some(explicit.as_path()));
         assert!(result.is_some());
-        assert_eq!(result.unwrap().0, explicit);
+        assert_eq!(result.must().0, explicit);
     }
 
     #[test]
-    #[allow(
-        unsafe_code,
-        reason = "test mutates HOME/XDG_CONFIG_HOME under ENV_LOCK; std::env::set_var is unsafe in edition 2024"
-    )]
     fn resolved_config_path_returns_none_when_no_file_and_no_explicit() {
         with_saved_home(|| {
-            let tmp = TempDir::new().unwrap();
+            let tmp = TempDir::new().must();
             let fake_home = tmp.path().join("home");
-            std::fs::create_dir_all(&fake_home).unwrap();
+            std::fs::create_dir_all(&fake_home).must();
             // SAFETY: ENV_LOCK serializes env mutation; no concurrent test reads or writes env vars.
-            unsafe {
-                std::env::set_var("HOME", &fake_home);
-            }
+            set_env("HOME", &fake_home);
             // SAFETY: ENV_LOCK serializes env mutation; no concurrent test reads or writes env vars.
-            unsafe {
-                std::env::remove_var("XDG_CONFIG_HOME");
-            }
+            remove_env("XDG_CONFIG_HOME");
 
             let result = resolved_config_path(None);
             assert!(result.is_none());
@@ -1278,7 +1212,7 @@ mod tests {
 
     #[test]
     fn cli_parses_rebuild_remote_subcommand() {
-        let cli = Cli::from_args(&["couchdb-file-sync"], &["rebuild-remote", "/tmp/docs"]).unwrap();
+        let cli = Cli::from_args(&["couchdb-file-sync"], &["rebuild-remote", "/tmp/docs"]).must();
 
         assert!(matches!(cli.command, Commands::RebuildRemote(ref cmd)
             if cmd.path == Some(PathBuf::from("/tmp/docs"))));
@@ -1286,7 +1220,7 @@ mod tests {
 
     #[test]
     fn cli_parses_rebuild_local_subcommand() {
-        let cli = Cli::from_args(&["couchdb-file-sync"], &["rebuild-local", "/tmp/docs"]).unwrap();
+        let cli = Cli::from_args(&["couchdb-file-sync"], &["rebuild-local", "/tmp/docs"]).must();
 
         assert!(matches!(cli.command, Commands::RebuildLocal(ref cmd)
             if cmd.path == Some(PathBuf::from("/tmp/docs"))));
@@ -1296,13 +1230,13 @@ mod tests {
 
     #[test]
     fn cli_parses_init_no_args() {
-        let cli = Cli::from_args(&["couchdb-file-sync"], &["init"]).unwrap();
+        let cli = Cli::from_args(&["couchdb-file-sync"], &["init"]).must();
         assert!(matches!(cli.command, Commands::Init(ref cmd) if cmd.path.is_none()));
     }
 
     #[test]
     fn cli_parses_init_with_path() {
-        let cli = Cli::from_args(&["couchdb-file-sync"], &["init", "/my/path"]).unwrap();
+        let cli = Cli::from_args(&["couchdb-file-sync"], &["init", "/my/path"]).must();
         assert!(matches!(cli.command, Commands::Init(ref cmd)
             if cmd.path == Some(PathBuf::from("/my/path"))));
     }
@@ -1321,7 +1255,7 @@ mod tests {
                 "my_database",
             ],
         )
-        .unwrap();
+        .must();
         assert!(matches!(cli.command, Commands::Init(ref cmd)
             if cmd.path == Some(PathBuf::from("/my/path"))));
         assert_eq!(
@@ -1339,7 +1273,7 @@ mod tests {
             &["couchdb-file-sync"],
             &["init", "--db-url", "https://couch.example.com:6984"],
         )
-        .unwrap();
+        .must();
         assert!(matches!(cli.command, Commands::Init(ref cmd) if cmd.path.is_none()));
         assert_eq!(
             cli.db_url.as_deref(),
@@ -1351,28 +1285,28 @@ mod tests {
 
     #[test]
     fn cli_parses_sync_no_args() {
-        let cli = Cli::from_args(&["couchdb-file-sync"], &["sync"]).unwrap();
+        let cli = Cli::from_args(&["couchdb-file-sync"], &["sync"]).must();
         assert!(matches!(cli.command, Commands::Sync(ref cmd)
             if cmd.path.is_none() && !cmd.dry_run));
     }
 
     #[test]
     fn cli_parses_sync_with_path() {
-        let cli = Cli::from_args(&["couchdb-file-sync"], &["sync", "/data/docs"]).unwrap();
+        let cli = Cli::from_args(&["couchdb-file-sync"], &["sync", "/data/docs"]).must();
         assert!(matches!(cli.command, Commands::Sync(ref cmd)
             if cmd.path == Some(PathBuf::from("/data/docs"))));
     }
 
     #[test]
     fn cli_parses_sync_with_dry_run() {
-        let cli = Cli::from_args(&["couchdb-file-sync"], &["sync", "--dry-run"]).unwrap();
+        let cli = Cli::from_args(&["couchdb-file-sync"], &["sync", "--dry-run"]).must();
         assert!(matches!(cli.command, Commands::Sync(ref cmd) if cmd.dry_run));
     }
 
     #[test]
     fn cli_parses_sync_with_path_and_dry_run() {
         let cli =
-            Cli::from_args(&["couchdb-file-sync"], &["sync", "/data/docs", "--dry-run"]).unwrap();
+            Cli::from_args(&["couchdb-file-sync"], &["sync", "/data/docs", "--dry-run"]).must();
         assert!(matches!(cli.command, Commands::Sync(ref cmd)
             if cmd.path == Some(PathBuf::from("/data/docs")) && cmd.dry_run));
     }
@@ -1381,20 +1315,20 @@ mod tests {
 
     #[test]
     fn cli_parses_daemon_no_args() {
-        let cli = Cli::from_args(&["couchdb-file-sync"], &["daemon"]).unwrap();
+        let cli = Cli::from_args(&["couchdb-file-sync"], &["daemon"]).must();
         assert!(matches!(cli.command, Commands::Daemon(ref cmd)
             if cmd.path.is_none() && cmd.interval.is_none() && !cmd.live));
     }
 
     #[test]
     fn cli_parses_daemon_with_interval() {
-        let cli = Cli::from_args(&["couchdb-file-sync"], &["daemon", "--interval", "30"]).unwrap();
+        let cli = Cli::from_args(&["couchdb-file-sync"], &["daemon", "--interval", "30"]).must();
         assert!(matches!(cli.command, Commands::Daemon(ref cmd) if cmd.interval == Some(30)));
     }
 
     #[test]
     fn cli_parses_daemon_with_live_flag() {
-        let cli = Cli::from_args(&["couchdb-file-sync"], &["daemon", "--live"]).unwrap();
+        let cli = Cli::from_args(&["couchdb-file-sync"], &["daemon", "--live"]).must();
         assert!(matches!(cli.command, Commands::Daemon(ref cmd) if cmd.live));
     }
 
@@ -1404,7 +1338,7 @@ mod tests {
             &["couchdb-file-sync"],
             &["daemon", "/my/path", "--interval", "120", "--live"],
         )
-        .unwrap();
+        .must();
         assert!(matches!(cli.command, Commands::Daemon(ref cmd)
             if cmd.path == Some(PathBuf::from("/my/path"))
                 && cmd.interval == Some(120)
@@ -1413,7 +1347,7 @@ mod tests {
 
     #[test]
     fn cli_parses_daemon_with_short_interval() {
-        let cli = Cli::from_args(&["couchdb-file-sync"], &["daemon", "-i", "15"]).unwrap();
+        let cli = Cli::from_args(&["couchdb-file-sync"], &["daemon", "-i", "15"]).must();
         assert!(matches!(cli.command, Commands::Daemon(ref cmd) if cmd.interval == Some(15)));
     }
 
@@ -1465,28 +1399,27 @@ mod tests {
 
     #[test]
     fn cli_parses_conflicts_no_args() {
-        let cli = Cli::from_args(&["couchdb-file-sync"], &["conflicts"]).unwrap();
+        let cli = Cli::from_args(&["couchdb-file-sync"], &["conflicts"]).must();
         assert!(matches!(cli.command, Commands::Conflicts(ref cmd)
             if cmd.path.is_none() && !cmd.json));
     }
 
     #[test]
     fn cli_parses_conflicts_with_json() {
-        let cli = Cli::from_args(&["couchdb-file-sync"], &["conflicts", "--json"]).unwrap();
+        let cli = Cli::from_args(&["couchdb-file-sync"], &["conflicts", "--json"]).must();
         assert!(matches!(cli.command, Commands::Conflicts(ref cmd) if cmd.json));
     }
 
     #[test]
     fn cli_parses_conflicts_with_path() {
-        let cli = Cli::from_args(&["couchdb-file-sync"], &["conflicts", "/data"]).unwrap();
+        let cli = Cli::from_args(&["couchdb-file-sync"], &["conflicts", "/data"]).must();
         assert!(matches!(cli.command, Commands::Conflicts(ref cmd)
             if cmd.path == Some(PathBuf::from("/data"))));
     }
 
     #[test]
     fn cli_parses_conflicts_with_path_and_json() {
-        let cli =
-            Cli::from_args(&["couchdb-file-sync"], &["conflicts", "/data", "--json"]).unwrap();
+        let cli = Cli::from_args(&["couchdb-file-sync"], &["conflicts", "/data", "--json"]).must();
         assert!(matches!(cli.command, Commands::Conflicts(ref cmd)
             if cmd.path == Some(PathBuf::from("/data")) && cmd.json));
     }
@@ -1495,13 +1428,13 @@ mod tests {
 
     #[test]
     fn cli_parses_resolve_no_args() {
-        let cli = Cli::from_args(&["couchdb-file-sync"], &["resolve"]).unwrap();
+        let cli = Cli::from_args(&["couchdb-file-sync"], &["resolve"]).must();
         assert!(matches!(cli.command, Commands::Resolve(ref cmd) if cmd.path.is_none()));
     }
 
     #[test]
     fn cli_parses_resolve_with_path() {
-        let cli = Cli::from_args(&["couchdb-file-sync"], &["resolve", "/data"]).unwrap();
+        let cli = Cli::from_args(&["couchdb-file-sync"], &["resolve", "/data"]).must();
         assert!(matches!(cli.command, Commands::Resolve(ref cmd)
             if cmd.path == Some(PathBuf::from("/data"))));
     }
@@ -1510,27 +1443,27 @@ mod tests {
 
     #[test]
     fn cli_parses_status_no_args() {
-        let cli = Cli::from_args(&["couchdb-file-sync"], &["status"]).unwrap();
+        let cli = Cli::from_args(&["couchdb-file-sync"], &["status"]).must();
         assert!(matches!(cli.command, Commands::Status(ref cmd)
             if cmd.path.is_none() && !cmd.json));
     }
 
     #[test]
     fn cli_parses_status_with_json() {
-        let cli = Cli::from_args(&["couchdb-file-sync"], &["status", "--json"]).unwrap();
+        let cli = Cli::from_args(&["couchdb-file-sync"], &["status", "--json"]).must();
         assert!(matches!(cli.command, Commands::Status(ref cmd) if cmd.json));
     }
 
     #[test]
     fn cli_parses_status_with_path() {
-        let cli = Cli::from_args(&["couchdb-file-sync"], &["status", "/data"]).unwrap();
+        let cli = Cli::from_args(&["couchdb-file-sync"], &["status", "/data"]).must();
         assert!(matches!(cli.command, Commands::Status(ref cmd)
             if cmd.path == Some(PathBuf::from("/data"))));
     }
 
     #[test]
     fn cli_parses_status_with_path_and_json() {
-        let cli = Cli::from_args(&["couchdb-file-sync"], &["status", "/data", "--json"]).unwrap();
+        let cli = Cli::from_args(&["couchdb-file-sync"], &["status", "/data", "--json"]).must();
         assert!(matches!(cli.command, Commands::Status(ref cmd)
             if cmd.path == Some(PathBuf::from("/data")) && cmd.json));
     }
@@ -1539,7 +1472,7 @@ mod tests {
 
     #[test]
     fn cli_parses_rebuild_remote_no_args() {
-        let cli = Cli::from_args(&["couchdb-file-sync"], &["rebuild-remote"]).unwrap();
+        let cli = Cli::from_args(&["couchdb-file-sync"], &["rebuild-remote"]).must();
         assert!(matches!(cli.command, Commands::RebuildRemote(ref cmd) if cmd.path.is_none()));
     }
 
@@ -1547,7 +1480,7 @@ mod tests {
 
     #[test]
     fn cli_parses_rebuild_local_no_args() {
-        let cli = Cli::from_args(&["couchdb-file-sync"], &["rebuild-local"]).unwrap();
+        let cli = Cli::from_args(&["couchdb-file-sync"], &["rebuild-local"]).must();
         assert!(matches!(cli.command, Commands::RebuildLocal(ref cmd) if cmd.path.is_none()));
     }
 
@@ -1555,7 +1488,7 @@ mod tests {
 
     #[test]
     fn cli_parses_install() {
-        let cli = Cli::from_args(&["couchdb-file-sync"], &["install"]).unwrap();
+        let cli = Cli::from_args(&["couchdb-file-sync"], &["install"]).must();
         assert!(matches!(cli.command, Commands::Install(_)));
     }
 
@@ -1563,7 +1496,7 @@ mod tests {
 
     #[test]
     fn cli_parses_uninstall() {
-        let cli = Cli::from_args(&["couchdb-file-sync"], &["uninstall"]).unwrap();
+        let cli = Cli::from_args(&["couchdb-file-sync"], &["uninstall"]).must();
         assert!(matches!(cli.command, Commands::Uninstall(_)));
     }
 
@@ -1571,13 +1504,13 @@ mod tests {
 
     #[test]
     fn cli_parses_notify_test_no_args() {
-        let cli = Cli::from_args(&["couchdb-file-sync"], &["notify-test"]).unwrap();
+        let cli = Cli::from_args(&["couchdb-file-sync"], &["notify-test"]).must();
         assert!(matches!(&cli.command, Commands::NotifyTest(cmd) if !cmd.json));
     }
 
     #[test]
     fn cli_parses_notify_test_with_json() {
-        let cli = Cli::from_args(&["couchdb-file-sync"], &["notify-test", "--json"]).unwrap();
+        let cli = Cli::from_args(&["couchdb-file-sync"], &["notify-test", "--json"]).must();
         assert!(matches!(&cli.command, Commands::NotifyTest(cmd) if cmd.json));
     }
 
@@ -1585,13 +1518,13 @@ mod tests {
 
     #[test]
     fn cli_parses_global_verbose_count() {
-        let cli = Cli::from_args(&["couchdb-file-sync"], &["-v", "status"]).unwrap();
+        let cli = Cli::from_args(&["couchdb-file-sync"], &["-v", "status"]).must();
         assert_eq!(cli.verbose, 1);
 
-        let cli = Cli::from_args(&["couchdb-file-sync"], &["-vv", "status"]).unwrap();
+        let cli = Cli::from_args(&["couchdb-file-sync"], &["-vv", "status"]).must();
         assert_eq!(cli.verbose, 2);
 
-        let cli = Cli::from_args(&["couchdb-file-sync"], &["-vvv", "status"]).unwrap();
+        let cli = Cli::from_args(&["couchdb-file-sync"], &["-vvv", "status"]).must();
         assert_eq!(cli.verbose, 3);
     }
 
@@ -1601,7 +1534,7 @@ mod tests {
             &["couchdb-file-sync"],
             &["--db-url", "https://example.com:5984", "status"],
         )
-        .unwrap();
+        .must();
         assert_eq!(cli.db_url.as_deref(), Some("https://example.com:5984"));
     }
 
@@ -1611,15 +1544,14 @@ mod tests {
             &["couchdb-file-sync"],
             &["--db-user", "admin", "--db-pass", "secret", "status"],
         )
-        .unwrap();
+        .must();
         assert_eq!(cli.db_user.as_deref(), Some("admin"));
         assert_eq!(cli.db_pass.as_deref(), Some("secret"));
     }
 
     #[test]
     fn cli_parses_global_db_name() {
-        let cli =
-            Cli::from_args(&["couchdb-file-sync"], &["--db-name", "my_db", "status"]).unwrap();
+        let cli = Cli::from_args(&["couchdb-file-sync"], &["--db-name", "my_db", "status"]).must();
         assert_eq!(cli.db_name.as_deref(), Some("my_db"));
     }
 
@@ -1629,7 +1561,7 @@ mod tests {
             &["couchdb-file-sync"],
             &["--config", "/path/to/config.yaml", "status"],
         )
-        .unwrap();
+        .must();
         assert_eq!(
             cli.config.as_deref(),
             Some(PathBuf::from("/path/to/config.yaml").as_path())
@@ -1638,32 +1570,22 @@ mod tests {
 
     #[test]
     fn cli_parses_global_verbose_with_subcommand() {
-        let cli = Cli::from_args(&["couchdb-file-sync"], &["-vv", "sync", "--dry-run"]).unwrap();
+        let cli = Cli::from_args(&["couchdb-file-sync"], &["-vv", "sync", "--dry-run"]).must();
         assert_eq!(cli.verbose, 2);
         assert!(matches!(cli.command, Commands::Sync(ref cmd) if cmd.dry_run));
     }
     #[test]
-    #[allow(
-        unsafe_code,
-        reason = "test mutates DB env vars under ENV_LOCK; std::env::set_var is unsafe in edition 2024"
-    )]
     fn cli_reads_db_env_vars_when_not_provided_on_cli() {
         // argy sources `env`-declared options from the environment when the
         // CLI value is absent.
         let _guard = ENV_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // SAFETY: ENV_LOCK serializes env mutation; no concurrent test reads or writes env vars.
-        unsafe {
-            std::env::set_var("COUCHDB_FILE_SYNC_DB_URL", "https://env.example.com:5984");
-            std::env::set_var("COUCHDB_FILE_SYNC_DB_NAME", "envdb");
-        }
-        let cli = Cli::from_args(&["couchdb-file-sync"], &["status"]).unwrap();
-        // SAFETY: ENV_LOCK serializes env mutation; no concurrent test reads or writes env vars.
-        unsafe {
-            std::env::remove_var("COUCHDB_FILE_SYNC_DB_URL");
-            std::env::remove_var("COUCHDB_FILE_SYNC_DB_NAME");
-        }
+        set_env("COUCHDB_FILE_SYNC_DB_URL", "https://env.example.com:5984");
+        set_env("COUCHDB_FILE_SYNC_DB_NAME", "envdb");
+        let cli = Cli::from_args(&["couchdb-file-sync"], &["status"]).must();
+        remove_env("COUCHDB_FILE_SYNC_DB_URL");
+        remove_env("COUCHDB_FILE_SYNC_DB_NAME");
         assert_eq!(cli.db_url.as_deref(), Some("https://env.example.com:5984"));
         assert_eq!(cli.db_name.as_deref(), Some("envdb"));
     }
@@ -1696,21 +1618,21 @@ mod tests {
                 "status",
             ],
         )
-        .unwrap();
+        .must();
 
         let mut config = AppConfig::default();
         apply_cli_overrides(&mut config, &mut cli);
 
         assert_eq!(config.couchdb.url, "http://localhost:5984/");
         assert_eq!(config.couchdb.database, "mydb");
-        let auth = config.couchdb.auth.as_ref().expect("auth overridden");
+        let auth = config.couchdb.auth.as_ref().must_with("auth overridden");
         assert_eq!(auth.username, "alice");
         assert_eq!(auth.password, "secret");
     }
 
     #[test]
     fn apply_cli_overrides_leaves_config_untouched_when_no_flags() {
-        let mut cli = Cli::from_args(&["couchdb-file-sync"], &["status"]).unwrap();
+        let mut cli = Cli::from_args(&["couchdb-file-sync"], &["status"]).must();
         let mut config = AppConfig::default();
         config.couchdb.url = "original".to_string();
 
@@ -1723,7 +1645,7 @@ mod tests {
     #[test]
     fn apply_cli_overrides_username_only_preserves_configured_password() {
         let mut cli =
-            Cli::from_args(&["couchdb-file-sync"], &["--db-user", "alice", "status"]).unwrap();
+            Cli::from_args(&["couchdb-file-sync"], &["--db-user", "alice", "status"]).must();
 
         let mut config = AppConfig::default();
         config.couchdb.auth = Some(couchdb_file_sync::config::CouchDbAuth {
@@ -1733,7 +1655,7 @@ mod tests {
 
         apply_cli_overrides(&mut config, &mut cli);
 
-        let auth = config.couchdb.auth.as_ref().expect("auth present");
+        let auth = config.couchdb.auth.as_ref().must_with("auth present");
         assert_eq!(auth.username, "alice");
         assert_eq!(
             auth.password, "cfg-secret",
@@ -1747,7 +1669,7 @@ mod tests {
             &["couchdb-file-sync"],
             &["--db-pass", "cli-secret", "status"],
         )
-        .unwrap();
+        .must();
 
         let mut config = AppConfig::default();
         config.couchdb.auth = Some(couchdb_file_sync::config::CouchDbAuth {
@@ -1757,7 +1679,7 @@ mod tests {
 
         apply_cli_overrides(&mut config, &mut cli);
 
-        let auth = config.couchdb.auth.as_ref().expect("auth present");
+        let auth = config.couchdb.auth.as_ref().must_with("auth present");
         assert_eq!(auth.username, "admin");
         assert_eq!(
             auth.password, "cli-secret",
@@ -1768,22 +1690,18 @@ mod tests {
     #[test]
     fn apply_cli_overrides_username_only_with_no_existing_auth_creates_empty_password() {
         let mut cli =
-            Cli::from_args(&["couchdb-file-sync"], &["--db-user", "alice", "status"]).unwrap();
+            Cli::from_args(&["couchdb-file-sync"], &["--db-user", "alice", "status"]).must();
 
         let mut config = AppConfig::default();
 
         apply_cli_overrides(&mut config, &mut cli);
 
-        let auth = config.couchdb.auth.as_ref().expect("auth created");
+        let auth = config.couchdb.auth.as_ref().must_with("auth created");
         assert_eq!(auth.username, "alice");
         assert_eq!(auth.password, "");
     }
 
     #[test]
-    #[allow(
-        unsafe_code,
-        reason = "test mutates config env vars under ENV_LOCK; std::env::set_var is unsafe in edition 2024"
-    )]
     fn load_config_cli_wins_over_env_precedence() {
         let _guard = ENV_LOCK
             .lock()
@@ -1794,34 +1712,25 @@ mod tests {
 
         // Env supplies credentials; CLI supplies the URL. CLI must win for the
         // overlapping key, env fills the ones CLI leaves untouched.
-        // SAFETY: ENV_LOCK serializes env mutation; no concurrent test reads or writes env vars.
-        unsafe {
-            std::env::set_var("COUCHDB_FILE_SYNC__COUCHDB__URL", "http://env:5984");
-            std::env::set_var("COUCHDB_FILE_SYNC__COUCHDB__AUTH__USERNAME", "env-user");
-            std::env::set_var("COUCHDB_FILE_SYNC__COUCHDB__AUTH__PASSWORD", "env-pass");
-        }
+        set_env("COUCHDB_FILE_SYNC__COUCHDB__URL", "http://env:5984");
+        set_env("COUCHDB_FILE_SYNC__COUCHDB__AUTH__USERNAME", "env-user");
+        set_env("COUCHDB_FILE_SYNC__COUCHDB__AUTH__PASSWORD", "env-pass");
 
         let mut cli = Cli::from_args(
             &["couchdb-file-sync"],
             &["--db-url", "http://cli:5984", "status"],
         )
-        .unwrap();
+        .must();
 
-        let config = load_config(&mut cli).unwrap();
+        let config = load_config(&mut cli).must();
         assert_eq!(config.couchdb.url, "http://cli:5984");
-        let auth = config.couchdb.auth.as_ref().expect("env auth merged");
+        let auth = config.couchdb.auth.as_ref().must_with("env auth merged");
         assert_eq!(auth.username, "env-user");
         assert_eq!(auth.password, "env-pass");
 
-        let restore = |old: Option<std::ffi::OsString>, name: &str| match old {
-            // SAFETY: ENV_LOCK serializes env mutation; no concurrent test reads or writes env vars.
-            Some(v) => unsafe { std::env::set_var(name, v) },
-            // SAFETY: ENV_LOCK serializes env mutation; no concurrent test reads or writes env vars.
-            None => unsafe { std::env::remove_var(name) },
-        };
-        restore(old_url, "COUCHDB_FILE_SYNC__COUCHDB__URL");
-        restore(old_user, "COUCHDB_FILE_SYNC__COUCHDB__AUTH__USERNAME");
-        restore(old_pass, "COUCHDB_FILE_SYNC__COUCHDB__AUTH__PASSWORD");
+        restore_env("COUCHDB_FILE_SYNC__COUCHDB__URL", old_url);
+        restore_env("COUCHDB_FILE_SYNC__COUCHDB__AUTH__USERNAME", old_user);
+        restore_env("COUCHDB_FILE_SYNC__COUCHDB__AUTH__PASSWORD", old_pass);
     }
 
     #[test]
@@ -1830,7 +1739,7 @@ mod tests {
             &["couchdb-file-sync"],
             &["--db-user", "bob", "--db-pass", "new-secret", "status"],
         )
-        .unwrap();
+        .must();
 
         let mut config = AppConfig::default();
         config.couchdb.auth = Some(couchdb_file_sync::config::CouchDbAuth {
@@ -1840,7 +1749,7 @@ mod tests {
 
         apply_cli_overrides(&mut config, &mut cli);
 
-        let auth = config.couchdb.auth.as_ref().expect("auth replaced");
+        let auth = config.couchdb.auth.as_ref().must_with("auth replaced");
         assert_eq!(auth.username, "bob");
         assert_eq!(auth.password, "new-secret");
     }
@@ -1849,7 +1758,7 @@ mod tests {
 
     fn existing_root(dir: &TempDir, name: &str) -> PathBuf {
         let root = dir.path().join(name);
-        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&root).must();
         root
     }
 
@@ -1865,7 +1774,7 @@ mod tests {
         let config = AppConfig::default();
         let resolved = resolve_paths_or_bail(None, &config)
             .await
-            .expect("default config resolves");
+            .must_with("default config resolves");
         assert_eq!(resolved.len(), 1);
         assert_eq!(resolved[0].local, PathBuf::from("."));
         assert_eq!(resolved[0].remote, "");
@@ -1873,7 +1782,7 @@ mod tests {
 
     #[tokio::test]
     async fn run_conflicts_single_root_json_missing_state_db_errors() {
-        let dir = TempDir::new().unwrap();
+        let dir = TempDir::new().must();
         let root = existing_root(&dir, "root");
         let config = AppConfig::default();
         let result = run_conflicts(Some(root), super::OutputFormat::Json, &config).await;
@@ -1885,7 +1794,7 @@ mod tests {
 
     #[tokio::test]
     async fn run_conflicts_multi_root_json_aggregates_per_root_errors() {
-        let dir = TempDir::new().unwrap();
+        let dir = TempDir::new().must();
         let root_a = existing_root(&dir, "a");
         let root_b = existing_root(&dir, "b");
         let config = config_with_paths(vec![
@@ -1907,7 +1816,7 @@ mod tests {
 
     #[tokio::test]
     async fn run_status_single_root_json_missing_state_db_errors() {
-        let dir = TempDir::new().unwrap();
+        let dir = TempDir::new().must();
         let root = existing_root(&dir, "root");
         let config = AppConfig::default();
         let result = run_status(Some(root), super::OutputFormat::Json, &config).await;
@@ -1919,7 +1828,7 @@ mod tests {
 
     #[tokio::test]
     async fn run_status_multi_root_json_aggregates_per_root_errors() {
-        let dir = TempDir::new().unwrap();
+        let dir = TempDir::new().must();
         let root_a = existing_root(&dir, "a");
         let root_b = existing_root(&dir, "b");
         let config = config_with_paths(vec![
@@ -1941,12 +1850,12 @@ mod tests {
 
     #[tokio::test]
     async fn run_init_creates_state_db_for_cli_path() {
-        let dir = TempDir::new().unwrap();
+        let dir = TempDir::new().must();
         let root = dir.path().join("new-root");
         let config = AppConfig::default();
         run_init(Some(root.clone()), None, None, &config)
             .await
-            .expect("init must run");
+            .must_with("init must run");
         assert!(
             root.join(".couchdb-file-sync").join("state.db").exists(),
             "run_init must initialize the CLI path"
@@ -1955,20 +1864,20 @@ mod tests {
 
     #[tokio::test]
     async fn run_daemon_rejects_zero_poll_interval() {
-        let dir = TempDir::new().unwrap();
+        let dir = TempDir::new().must();
         let root = existing_root(&dir, "root");
         let config = AppConfig::default();
         let err = run_daemon(Some(root), Some(0), super::LiveMode::Poll, config)
             .await
-            .expect_err("zero poll interval must fail before starting workers");
+            .must_err_with("zero poll interval must fail before starting workers");
         assert!(err.to_string().contains("greater than 0"), "got: {err}");
     }
 
     #[tokio::test]
     async fn run_resolve_rejects_unusable_root_path() {
-        let dir = TempDir::new().unwrap();
+        let dir = TempDir::new().must();
         let file_root = dir.path().join("not-a-directory");
-        std::fs::write(&file_root, "file").unwrap();
+        std::fs::write(&file_root, "file").must();
         let config = AppConfig::default();
         let result = run_resolve(Some(file_root), &config).await;
         assert!(
@@ -1979,7 +1888,7 @@ mod tests {
 
     #[tokio::test]
     async fn run_sync_surfaces_connection_failure() {
-        let dir = TempDir::new().unwrap();
+        let dir = TempDir::new().must();
         let root = existing_root(&dir, "root");
         let mut config = AppConfig::default();
         config.couchdb.url = "http://127.0.0.1:1".to_string();
@@ -1989,7 +1898,7 @@ mod tests {
 
     #[tokio::test]
     async fn run_rebuild_remote_and_local_surface_connection_failure() {
-        let dir = TempDir::new().unwrap();
+        let dir = TempDir::new().must();
         let root_a = existing_root(&dir, "a");
         let root_b = existing_root(&dir, "b");
         let mut config = AppConfig::default();
@@ -2009,7 +1918,7 @@ mod tests {
 
     #[tokio::test]
     async fn dispatch_command_status_missing_state_db_errors() {
-        let dir = TempDir::new().unwrap();
+        let dir = TempDir::new().must();
         let root = existing_root(&dir, "root");
         let config = AppConfig::default();
         let command = Commands::Status(StatusCommand {
@@ -2024,7 +1933,7 @@ mod tests {
 
     #[tokio::test]
     async fn dispatch_command_init_runs_init() {
-        let dir = TempDir::new().unwrap();
+        let dir = TempDir::new().must();
         let root = dir.path().join("new-root");
         let config = AppConfig::default();
         let command = Commands::Init(super::InitCommand {
@@ -2034,7 +1943,7 @@ mod tests {
         });
         dispatch_command(command, config)
             .await
-            .expect("init dispatch must succeed");
+            .must_with("init dispatch must succeed");
         assert!(root.join(".couchdb-file-sync").join("state.db").exists());
     }
 
@@ -2085,9 +1994,9 @@ mod tests {
 
     #[tokio::test]
     async fn paths_match_canonicalizes_different_spellings_of_the_same_directory() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = TempDir::new().must();
         let dir = tmp.path().join("dir");
-        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&dir).must();
         // `dir/../dir` is a different lexical spelling that canonicalizes back
         // to `dir`; the canonicalize arm must treat them as the same path.
         let alias = dir.join("..").join("dir");
@@ -2097,32 +2006,34 @@ mod tests {
 
     // ── run_sync aggregate failure handling ──────────────────────────────
 
-    #[allow(
-        clippy::fn_params_excessive_bools,
-        reason = "test helper toggles a fake server failure mode"
-    )]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum SyncFailure {
+        Succeed,
+        Fail,
+    }
+
     fn spawn_sync_couch(
-        fail_save: bool,
+        failure: SyncFailure,
     ) -> (
         String,
         std::thread::JoinHandle<()>,
         std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind sync couch");
-        let addr = listener.local_addr().expect("sync couch addr");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").must_with("bind sync couch");
+        let addr = listener.local_addr().must_with("sync couch addr");
         let shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let shutdown_thread = shutdown.clone();
         let handle = std::thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
-                .expect("sync couch runtime");
+                .must_with("sync couch runtime");
             runtime.block_on(async move {
                 listener
                     .set_nonblocking(true)
-                    .expect("set sync couch nonblocking");
+                    .must_with("set sync couch nonblocking");
                 let listener =
-                    tokio::net::TcpListener::from_std(listener).expect("sync couch listener");
+                    tokio::net::TcpListener::from_std(listener).must_with("sync couch listener");
                 let mut connections = tokio::task::JoinSet::new();
                 loop {
                     if shutdown_thread.load(std::sync::atomic::Ordering::SeqCst) {
@@ -2136,11 +2047,11 @@ mod tests {
                     {
                         Ok(Ok((stream, _))) => {
                             let service = hyper::service::service_fn(move |req| {
-                                handle_sync_couch_req(req, fail_save)
+                                handle_sync_couch_req(req, failure)
                             });
                             connections.spawn(async move {
                                 let io = hyper_util::rt::TokioIo::new(stream);
-                                let _ = hyper::server::conn::http1::Builder::new()
+                                let _ignored = hyper::server::conn::http1::Builder::new()
                                     .serve_connection(io, service)
                                     .await;
                             });
@@ -2155,18 +2066,11 @@ mod tests {
         (format!("http://{addr}"), handle, shutdown)
     }
 
-    #[allow(
-        clippy::unused_async,
-        reason = "fake HTTP handlers must be async to satisfy hyper's `service_fn`"
-    )]
-    #[allow(
-        clippy::fn_params_excessive_bools,
-        reason = "test helper toggles a fake server failure mode"
-    )]
     async fn handle_sync_couch_req(
         req: hyper::Request<hyper::body::Incoming>,
-        fail_save: bool,
+        failure: SyncFailure,
     ) -> Result<hyper::Response<http_body_util::Full<hyper::body::Bytes>>, hyper::Error> {
+        std::future::ready(()).await;
         let mut response =
             hyper::Response::new(http_body_util::Full::new(hyper::body::Bytes::new()));
         let path = req.uri().path().to_string();
@@ -2187,7 +2091,7 @@ mod tests {
                         br#"{"uuid":"uuid-123","cluster":{"q":1,"n":1,"w":1,"r":1},"compact_running":false,"db_name":"test_db","disk_format_version":8,"doc_count":0,"doc_del_count":0,"instance_start_time":"0","purge_seq":"0","sizes":{"file":0,"external":0,"active":0},"update_seq":"0","props":{}}"#,
                     ));
             }
-            hyper::Method::PUT if fail_save && path.contains("prefix") => {
+            hyper::Method::PUT if failure == SyncFailure::Fail && path.contains("prefix") => {
                 *response.status_mut() = hyper::StatusCode::INTERNAL_SERVER_ERROR;
                 *response.body_mut() = http_body_util::Full::new(hyper::body::Bytes::from_static(
                     br#"{"error":"simulated"}"#,
@@ -2216,15 +2120,15 @@ mod tests {
 
     #[tokio::test]
     async fn run_sync_clean_apply_returns_ok() {
-        let (base, server, shutdown) = spawn_sync_couch(false);
-        let dir = TempDir::new().unwrap();
+        let (base, server, shutdown) = spawn_sync_couch(SyncFailure::Succeed);
+        let dir = TempDir::new().must();
         let root = dir.path().join("root");
-        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&root).must();
         let config = sync_config(base);
 
         let result = run_sync(Some(root), SyncMode::Apply, &config).await;
         shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
-        server.join().expect("sync couch join");
+        server.join().must_with("sync couch join");
         assert!(
             result.is_ok(),
             "a clean apply sync must succeed, got: {:?}",
@@ -2234,18 +2138,18 @@ mod tests {
 
     #[tokio::test]
     async fn run_sync_partial_failure_bails_with_summary() {
-        let (base, server, shutdown) = spawn_sync_couch(true);
-        let dir = TempDir::new().unwrap();
+        let (base, server, shutdown) = spawn_sync_couch(SyncFailure::Fail);
+        let dir = TempDir::new().must();
         let root = dir.path().join("root");
-        std::fs::create_dir_all(&root).unwrap();
-        std::fs::write(root.join("a.txt"), "data").unwrap();
+        std::fs::create_dir_all(&root).must();
+        std::fs::write(root.join("a.txt"), "data").must();
         let config = sync_config(base);
 
         let err = run_sync(Some(root), SyncMode::Apply, &config)
             .await
-            .expect_err("a failed upload must make the aggregate run fail");
+            .must_err_with("a failed upload must make the aggregate run fail");
         shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
-        server.join().expect("sync couch join");
+        server.join().must_with("sync couch join");
         assert!(
             err.to_string().contains("Sync finished with errors"),
             "got: {err}"

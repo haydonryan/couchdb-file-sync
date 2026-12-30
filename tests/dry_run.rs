@@ -1,4 +1,7 @@
 use anyhow::Result;
+
+use couchdb_file_sync::test_support::{Must, MustErr};
+
 use couchdb_file_sync::config::AppConfig;
 use couchdb_file_sync::models::{IgnoreMatcher, SyncDirPath};
 use couchdb_file_sync::{CouchDb, LocalDb, SyncEngine, cli};
@@ -31,16 +34,43 @@ impl TestDir {
 
 impl Drop for TestDir {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
+        let _ignored = fs::remove_dir_all(&self.path);
     }
+}
+
+async fn cleanup_remote_couchdb(
+    url: &str,
+    user: Option<&str>,
+    pass: Option<&str>,
+    db_name: &str,
+    remote_path: &str,
+) -> Result<()> {
+    let cleanup_couchdb = CouchDb::new(url, user, pass, db_name, remote_path, 30, 3).await?;
+    let cleanup_docs = cleanup_couchdb
+        .get_all_files()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|doc| doc.id)
+        .collect::<Vec<_>>();
+    let cleanup_chunks = cleanup_couchdb
+        .get_all_files()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .flat_map(|doc| doc.children)
+        .collect::<Vec<_>>();
+    if !cleanup_chunks.is_empty() {
+        let _ignored = cleanup_couchdb.delete_chunks(&cleanup_chunks).await;
+    }
+    for doc_id in dedup_strings(cleanup_docs) {
+        let _ignored = cleanup_couchdb.delete_file(&doc_id).await;
+    }
+    Ok(())
 }
 
 #[tokio::test]
 #[ignore = "requires a running CouchDB server (see COUCHDB_FILE_SYNC_TEST_DB_* env vars)"]
-#[allow(
-    clippy::too_many_lines,
-    reason = "single end-to-end dry-run scenario keeps setup and assertions cohesive"
-)]
 async fn dry_run_does_not_modify_state_db_or_remote_couchdb() -> Result<()> {
     let test_dir = TestDir::new("dry-run")?;
     let state_dir = test_dir.join(".couchdb-file-sync");
@@ -75,7 +105,7 @@ async fn dry_run_does_not_modify_state_db_or_remote_couchdb() -> Result<()> {
         let mut engine = SyncEngine::with_ignore(
             couchdb,
             local_db,
-            SyncDirPath::new(&test_dir.path).unwrap(),
+            SyncDirPath::new(&test_dir.path).must(),
             IgnoreMatcher::empty(),
         );
 
@@ -134,36 +164,14 @@ async fn dry_run_does_not_modify_state_db_or_remote_couchdb() -> Result<()> {
     .await;
 
     // Best-effort cleanup of anything the test may have left behind.
-    let cleanup_couchdb = CouchDb::new(
+    cleanup_remote_couchdb(
         &url,
         user.as_deref(),
         pass.as_deref(),
         &db_name,
         &remote_path,
-        30,
-        3,
     )
     .await?;
-    let cleanup_docs = cleanup_couchdb
-        .get_all_files()
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .map(|doc| doc.id)
-        .collect::<Vec<_>>();
-    let cleanup_chunks = cleanup_couchdb
-        .get_all_files()
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .flat_map(|doc| doc.children)
-        .collect::<Vec<_>>();
-    if !cleanup_chunks.is_empty() {
-        let _ = cleanup_couchdb.delete_chunks(&cleanup_chunks).await;
-    }
-    for doc_id in dedup_strings(cleanup_docs) {
-        let _ = cleanup_couchdb.delete_file(&doc_id).await;
-    }
 
     test_result
 }
@@ -260,19 +268,13 @@ enum DatabaseState {
 /// explicitly and never create the database. When `DatabaseState::Existing` an empty
 /// database is served: info on `GET /test_db`, an empty `_all_docs`, an empty
 /// `_changes` feed, and empty `_find`/`_index` responses.
-#[allow(
-    clippy::unused_async,
-    reason = "fake hyper service must match the async handler signature"
-)]
-#[allow(
-    clippy::expect_used,
-    reason = "test fake server setup must abort if the method lock is poisoned"
-)]
-async fn handle_fake_req(
+fn handle_fake_req(
     req: hyper::Request<hyper::body::Incoming>,
     database: DatabaseState,
-    methods: Arc<Mutex<Vec<String>>>,
-) -> Result<hyper::Response<http_body_util::Full<hyper::body::Bytes>>, hyper::Error> {
+    methods: &Arc<Mutex<Vec<String>>>,
+) -> std::future::Ready<
+    Result<hyper::Response<http_body_util::Full<hyper::body::Bytes>>, hyper::Error>,
+> {
     use hyper::Method;
     use hyper::StatusCode;
 
@@ -283,7 +285,7 @@ async fn handle_fake_req(
     let path = parts.uri.path().replace("%5F", "_");
     methods
         .lock()
-        .expect("fake couch methods lock")
+        .must_with("fake couch methods lock")
         .push(format!("{method} {path}"));
 
     let mut response = hyper::Response::new(http_body_util::Full::new(hyper::body::Bytes::new()));
@@ -297,12 +299,12 @@ async fn handle_fake_req(
             *response.body_mut() =
                 http_body_util::Full::new(hyper::body::Bytes::from_static(DB_MISSING.as_bytes()));
         }
-        return Ok(response);
+        return std::future::ready(Ok(response));
     }
 
     if database == DatabaseState::Missing {
         *response.status_mut() = StatusCode::NOT_FOUND;
-        return Ok(response);
+        return std::future::ready(Ok(response));
     }
 
     match path.as_str() {
@@ -330,7 +332,7 @@ async fn handle_fake_req(
             *response.status_mut() = StatusCode::NOT_FOUND;
         }
     }
-    Ok(response)
+    std::future::ready(Ok(response))
 }
 
 /// An owned in-process fake `CouchDB` server plus its method recorder.
@@ -342,14 +344,10 @@ struct FakeCouch {
 }
 
 impl FakeCouch {
-    #[allow(
-        clippy::expect_used,
-        reason = "test fake server setup must abort on bind/runtime failure"
-    )]
     fn start(database: DatabaseState) -> Self {
         let listener =
-            std::net::TcpListener::bind("127.0.0.1:0").expect("bind fake couchdb server");
-        let addr = listener.local_addr().expect("fake couchdb addr");
+            std::net::TcpListener::bind("127.0.0.1:0").must_with("bind fake couchdb server");
+        let addr = listener.local_addr().must_with("fake couchdb addr");
         let base_url = format!("http://{addr}");
         let shutdown = Arc::new(AtomicBool::new(false));
         let methods: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
@@ -359,13 +357,13 @@ impl FakeCouch {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
-                .expect("fake couchdb runtime");
+                .must_with("fake couchdb runtime");
             runtime.block_on(async move {
                 listener
                     .set_nonblocking(true)
-                    .expect("set fake couchdb nonblocking");
+                    .must_with("set fake couchdb nonblocking");
                 let listener = tokio::net::TcpListener::from_std(listener)
-                    .expect("fake couchdb tokio listener");
+                    .must_with("fake couchdb tokio listener");
                 loop {
                     if shutdown_thread.load(Ordering::SeqCst) {
                         break;
@@ -374,12 +372,11 @@ impl FakeCouch {
                         Ok(Ok((stream, _))) => {
                             let methods_thread = methods_thread.clone();
                             let service = hyper::service::service_fn(move |req| {
-                                let methods_thread = methods_thread.clone();
-                                async move { handle_fake_req(req, database, methods_thread).await }
+                                handle_fake_req(req, database, &methods_thread)
                             });
                             tokio::spawn(async move {
                                 let io = hyper_util::rt::TokioIo::new(stream);
-                                let _ = hyper::server::conn::http1::Builder::new()
+                                let _ignored = hyper::server::conn::http1::Builder::new()
                                     .serve_connection(io, service)
                                     .await;
                             });
@@ -399,14 +396,10 @@ impl FakeCouch {
     }
 
     /// Every HTTP method observed, in order.
-    #[allow(
-        clippy::expect_used,
-        reason = "test recorder lock poisoning must abort the test"
-    )]
     fn methods(&self) -> Vec<String> {
         self.methods
             .lock()
-            .expect("fake couch methods lock")
+            .must_with("fake couch methods lock")
             .clone()
     }
 
@@ -425,7 +418,7 @@ impl Drop for FakeCouch {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::SeqCst);
         if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
+            let _ignored = handle.join();
         }
     }
 }
@@ -540,7 +533,7 @@ async fn dry_run_absent_remote_db_errors_explicitly_without_writes() -> Result<(
         cli::SyncMode::DryRun,
     )
     .await
-    .expect_err("absent remote DB must fail the dry run explicitly");
+    .must_err_with("absent remote DB must fail the dry run explicitly");
     let msg = format!("{err:#}");
     assert!(
         msg.contains("does not exist"),
@@ -590,9 +583,9 @@ fn dry_run_with_configured_file_logging_creates_no_log_file() -> Result<()> {
     Command::new(bin)
         .args([
             "-c",
-            config_path.to_str().expect("config path"),
+            config_path.to_str().must_with("config path"),
             "sync",
-            sync_root.to_str().expect("sync root"),
+            sync_root.to_str().must_with("sync root"),
         ])
         .status()?;
     assert!(
@@ -605,9 +598,9 @@ fn dry_run_with_configured_file_logging_creates_no_log_file() -> Result<()> {
     let status = Command::new(bin)
         .args([
             "-c",
-            config_path.to_str().expect("config path"),
+            config_path.to_str().must_with("config path"),
             "sync",
-            sync_root.to_str().expect("sync root"),
+            sync_root.to_str().must_with("sync root"),
             "--dry-run",
         ])
         .status()?;

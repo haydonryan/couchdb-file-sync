@@ -346,11 +346,7 @@ impl LocalDb {
     /// Number of `save_file_state` writes issued since this database was
     /// created (test-only).
     #[cfg(test)]
-    #[allow(
-        clippy::missing_const_for_fn,
-        reason = "test-only accessor reads interior-mutable state through Cell::get"
-    )]
-    pub fn save_file_state_calls(&self) -> u64 {
+    pub const fn save_file_state_calls(&self) -> u64 {
         self.save_file_state_calls.get()
     }
 
@@ -928,8 +924,11 @@ fn row_to_conflict(row: &rusqlite::Row<'_>) -> rusqlite::Result<Conflict> {
 }
 
 fn i64_to_u64(value: i64) -> rusqlite::Result<u64> {
-    u64::try_from(value).map_err(|_| {
-        let err = std::io::Error::new(std::io::ErrorKind::InvalidData, "negative size");
+    u64::try_from(value).map_err(|conversion_err| {
+        let err = std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("negative size: {conversion_err}"),
+        );
         rusqlite::Error::FromSqlConversionFailure(0, Type::Integer, Box::new(err))
     })
 }
@@ -937,6 +936,7 @@ fn i64_to_u64(value: i64) -> rusqlite::Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::Must;
 
     use crate::models::Conflict;
     use chrono::Utc;
@@ -944,7 +944,7 @@ mod tests {
     // ── helpers ──────────────────────────────────────────────────────────
 
     fn test_db() -> LocalDb {
-        LocalDb::open_in_memory().expect("failed to create in-memory database")
+        LocalDb::open_in_memory().must_with("failed to create in-memory database")
     }
 
     fn make_file_state(path: &str) -> FileState {
@@ -957,7 +957,7 @@ mod tests {
             hash: "remote_hash".to_string(),
             size: 4096,
             modified_at: Utc::now(),
-            couch_rev: crate::models::CouchRev::new("1-abc").unwrap(),
+            couch_rev: crate::models::CouchRev::new("1-abc").must(),
             deleted: false,
         };
         Conflict::new(path.to_string(), local, remote)
@@ -985,7 +985,7 @@ mod tests {
             hash: "remote_hash".to_string(),
             size: 4096,
             modified_at: Utc::now(),
-            couch_rev: crate::models::CouchRev::new("1-abc").unwrap(),
+            couch_rev: crate::models::CouchRev::new("1-abc").must(),
             deleted: remote_deletion == RemoteDeletion::Deleted,
         };
         Conflict::new(path.to_string(), local, remote)
@@ -998,13 +998,14 @@ mod tests {
         let db = test_db();
         let state = make_file_state("/test/file.txt");
 
-        db.save_file_state(&state).expect("save_file_state failed");
+        db.save_file_state(&state)
+            .must_with("save_file_state failed");
         let loaded = db
             .get_file_state("/test/file.txt")
-            .expect("get_file_state failed");
+            .must_with("get_file_state failed");
 
         assert!(loaded.is_some());
-        let loaded = loaded.unwrap();
+        let loaded = loaded.must();
         assert_eq!(loaded.path, "/test/file.txt");
         assert_eq!(loaded.hash, "abc123");
         assert_eq!(loaded.size, 1024);
@@ -1015,7 +1016,7 @@ mod tests {
         let db = test_db();
         let loaded = db
             .get_file_state("/nonexistent")
-            .expect("get_file_state failed");
+            .must_with("get_file_state failed");
         assert!(loaded.is_none());
     }
 
@@ -1026,9 +1027,9 @@ mod tests {
         // loss in the direct DateTime<Utc> SQLite binding (rusqlite's chrono
         // ToSql formats %f fractional seconds and FromSql parses them back).
         let modified_at =
-            chrono::DateTime::from_timestamp(1_700_000_000, 123_456_789).expect("valid ts");
+            chrono::DateTime::from_timestamp(1_700_000_000, 123_456_789).must_with("valid ts");
         let last_sync_at =
-            chrono::DateTime::from_timestamp(1_700_000_100, 987_654_321).expect("valid ts");
+            chrono::DateTime::from_timestamp(1_700_000_100, 987_654_321).must_with("valid ts");
 
         let mut state = FileState::new(
             "/roundtrip.txt".to_string(),
@@ -1037,12 +1038,13 @@ mod tests {
             modified_at,
         );
         state.last_sync_at = last_sync_at;
-        db.save_file_state(&state).expect("save_file_state failed");
+        db.save_file_state(&state)
+            .must_with("save_file_state failed");
 
         let loaded = db
             .get_file_state("/roundtrip.txt")
-            .expect("get_file_state failed")
-            .expect("state present");
+            .must_with("get_file_state failed")
+            .must_with("state present");
         assert_eq!(loaded.modified_at, modified_at);
         assert_eq!(loaded.last_sync_at, last_sync_at);
     }
@@ -1058,22 +1060,22 @@ mod tests {
             nanos: 123_456_789,
         });
         db.save_file_state(&state)
-            .expect("save with fingerprint failed");
+            .must_with("save with fingerprint failed");
 
         let loaded = db
             .get_file_state("/fp.txt")
-            .expect("get_file_state failed")
-            .expect("state present");
+            .must_with("get_file_state failed")
+            .must_with("state present");
         assert_eq!(loaded.change_fingerprint, state.change_fingerprint);
 
         // NULL (None) fingerprints round-trip back to None, not an error.
         state.change_fingerprint = None;
         db.save_file_state(&state)
-            .expect("save without fingerprint failed");
+            .must_with("save without fingerprint failed");
         let loaded = db
             .get_file_state("/fp.txt")
-            .expect("get_file_state failed")
-            .expect("state present");
+            .must_with("get_file_state failed")
+            .must_with("state present");
         assert_eq!(loaded.change_fingerprint, None);
     }
 
@@ -1085,15 +1087,18 @@ mod tests {
         for (i, p) in ["/a.txt", "/b.txt", "/c.txt"].iter().enumerate() {
             let mut state = make_file_state(p);
             state.hash = format!("hash-{i}");
-            db.save_file_state(&state).expect("save_file_state failed");
+            db.save_file_state(&state)
+                .must_with("save_file_state failed");
         }
         let paths = ["/a.txt", "/b.txt", "/missing.txt", "/c.txt", "/a.txt"];
-        let batch = db.get_file_states(&paths).expect("get_file_states failed");
+        let batch = db
+            .get_file_states(&paths)
+            .must_with("get_file_states failed");
 
         // Batch result must contain exactly the stored paths from the set.
         assert_eq!(batch.len(), 3);
         for p in ["/a.txt", "/b.txt", "/c.txt"] {
-            let per_path = db.get_file_state(p).expect("get_file_state failed");
+            let per_path = db.get_file_state(p).must_with("get_file_state failed");
             assert_eq!(batch.get(p), per_path.as_ref(), "batch mismatch for {p}");
         }
         assert!(!batch.contains_key("/missing.txt"));
@@ -1103,17 +1108,17 @@ mod tests {
     fn test_save_file_state_update_existing() {
         let db = test_db();
         let mut state = make_file_state("/test/file.txt");
-        db.save_file_state(&state).expect("first save");
+        db.save_file_state(&state).must_with("first save");
 
         // Update with new hash and size
         state.hash = "updated_hash".to_string();
         state.size = 2048;
-        db.save_file_state(&state).expect("update save");
+        db.save_file_state(&state).must_with("update save");
 
         let loaded = db
             .get_file_state("/test/file.txt")
-            .expect("get_file_state")
-            .unwrap();
+            .must_with("get_file_state")
+            .must();
         assert_eq!(loaded.hash, "updated_hash");
         assert_eq!(loaded.size, 2048);
     }
@@ -1122,18 +1127,20 @@ mod tests {
     fn test_delete_file_state() {
         let db = test_db();
         let state = make_file_state("/test/file.txt");
-        db.save_file_state(&state).expect("save");
+        db.save_file_state(&state).must_with("save");
 
-        db.delete_file_state("/test/file.txt").expect("delete");
+        db.delete_file_state("/test/file.txt").must_with("delete");
 
-        let loaded = db.get_file_state("/test/file.txt").expect("get_file_state");
+        let loaded = db
+            .get_file_state("/test/file.txt")
+            .must_with("get_file_state");
         assert!(loaded.is_none());
     }
 
     #[test]
     fn test_get_all_file_states_empty() {
         let db = test_db();
-        let states = db.get_all_file_states().expect("get_all_file_states");
+        let states = db.get_all_file_states().must_with("get_all_file_states");
         assert_eq!(states, []);
     }
 
@@ -1141,13 +1148,13 @@ mod tests {
     fn test_get_all_file_states_multiple() {
         let db = test_db();
         db.save_file_state(&make_file_state("/a.txt"))
-            .expect("save a");
+            .must_with("save a");
         db.save_file_state(&make_file_state("/b.txt"))
-            .expect("save b");
+            .must_with("save b");
         db.save_file_state(&make_file_state("/c.txt"))
-            .expect("save c");
+            .must_with("save c");
 
-        let states = db.get_all_file_states().expect("get_all_file_states");
+        let states = db.get_all_file_states().must_with("get_all_file_states");
         assert_eq!(states.len(), 3);
 
         let paths: Vec<&str> = states.iter().map(|s| s.path.as_str()).collect();
@@ -1160,14 +1167,14 @@ mod tests {
     fn test_clear_file_states() {
         let db = test_db();
         db.save_file_state(&make_file_state("/a.txt"))
-            .expect("save a");
+            .must_with("save a");
         db.save_file_state(&make_file_state("/b.txt"))
-            .expect("save b");
+            .must_with("save b");
 
-        let cleared = db.clear_file_states().expect("clear_file_states");
+        let cleared = db.clear_file_states().must_with("clear_file_states");
         assert_eq!(cleared, 2);
 
-        let states = db.get_all_file_states().expect("get_all_file_states");
+        let states = db.get_all_file_states().must_with("get_all_file_states");
         assert_eq!(states, []);
     }
 
@@ -1177,9 +1184,9 @@ mod tests {
     fn test_store_and_get_conflicts() {
         let db = test_db();
         let conflict = make_conflict("/test/conflict.txt");
-        db.store_conflict(&conflict).expect("store_conflict");
+        db.store_conflict(&conflict).must_with("store_conflict");
 
-        let conflicts = db.get_conflicts().expect("get_conflicts");
+        let conflicts = db.get_conflicts().must_with("get_conflicts");
         assert_eq!(conflicts.len(), 1);
         assert_eq!(conflicts[0].path, "/test/conflict.txt");
         assert_eq!(conflicts[0].local_state.hash, "abc123");
@@ -1190,7 +1197,7 @@ mod tests {
     #[test]
     fn test_get_conflicts_empty() {
         let db = test_db();
-        let conflicts = db.get_conflicts().expect("get_conflicts");
+        let conflicts = db.get_conflicts().must_with("get_conflicts");
         assert!(conflicts.is_empty());
     }
 
@@ -1198,15 +1205,15 @@ mod tests {
     fn test_get_conflict_by_path() {
         let db = test_db();
         db.store_conflict(&make_conflict("/a.txt"))
-            .expect("store a");
+            .must_with("store a");
         db.store_conflict(&make_conflict("/b.txt"))
-            .expect("store b");
+            .must_with("store b");
 
-        let found = db.get_conflict("/a.txt").expect("get_conflict");
+        let found = db.get_conflict("/a.txt").must_with("get_conflict");
         assert!(found.is_some());
-        assert_eq!(found.unwrap().path, "/a.txt");
+        assert_eq!(found.must().path, "/a.txt");
 
-        let not_found = db.get_conflict("/nonexistent").expect("get_conflict");
+        let not_found = db.get_conflict("/nonexistent").must_with("get_conflict");
         assert!(not_found.is_none());
     }
 
@@ -1214,16 +1221,16 @@ mod tests {
     fn test_store_conflict_replace_existing() {
         let db = test_db();
         let mut conflict = make_conflict("/test/conflict.txt");
-        db.store_conflict(&conflict).expect("first store");
+        db.store_conflict(&conflict).must_with("first store");
 
         conflict.mark_notified();
         conflict.remote_state.hash = "updated_remote".to_string();
-        db.store_conflict(&conflict).expect("second store");
+        db.store_conflict(&conflict).must_with("second store");
 
         let loaded = db
             .get_conflict("/test/conflict.txt")
-            .expect("get_conflict")
-            .unwrap();
+            .must_with("get_conflict")
+            .must();
         assert!(loaded.is_notified());
         assert_eq!(loaded.remote_state.hash, "updated_remote");
     }
@@ -1232,15 +1239,15 @@ mod tests {
     fn test_mark_conflict_notified() {
         let db = test_db();
         db.store_conflict(&make_conflict("/test/conflict.txt"))
-            .expect("store");
+            .must_with("store");
 
         db.mark_conflict_notified("/test/conflict.txt")
-            .expect("mark_notified");
+            .must_with("mark_notified");
 
         let loaded = db
             .get_conflict("/test/conflict.txt")
-            .expect("get_conflict")
-            .unwrap();
+            .must_with("get_conflict")
+            .must();
         assert!(loaded.is_notified());
     }
 
@@ -1248,11 +1255,13 @@ mod tests {
     fn test_delete_conflict() {
         let db = test_db();
         db.store_conflict(&make_conflict("/test/conflict.txt"))
-            .expect("store");
+            .must_with("store");
 
-        db.delete_conflict("/test/conflict.txt").expect("delete");
+        db.delete_conflict("/test/conflict.txt").must_with("delete");
 
-        let loaded = db.get_conflict("/test/conflict.txt").expect("get_conflict");
+        let loaded = db
+            .get_conflict("/test/conflict.txt")
+            .must_with("get_conflict");
         assert!(loaded.is_none());
     }
 
@@ -1263,21 +1272,21 @@ mod tests {
         // write/read faithfully through both lookup APIs, so neither is
         // synthesized on the way out.
         let last_sync =
-            chrono::DateTime::from_timestamp(1_700_000_000, 123_456_789).expect("valid ts");
+            chrono::DateTime::from_timestamp(1_700_000_000, 123_456_789).must_with("valid ts");
         let conflict = make_conflict_with_baseline(
             "/e/e.txt",
             Some("1-abc"),
             last_sync,
             RemoteDeletion::Present,
         );
-        db.store_conflict(&conflict).expect("store_conflict");
+        db.store_conflict(&conflict).must_with("store_conflict");
 
-        let from_list = db.get_conflicts().expect("get_conflicts");
+        let from_list = db.get_conflicts().must_with("get_conflicts");
         assert_eq!(from_list.len(), 1);
         let from_by_path = db
             .get_conflict("/e/e.txt")
-            .expect("get_conflict")
-            .expect("present");
+            .must_with("get_conflict")
+            .must_with("present");
 
         for loaded in [&from_list[0], &from_by_path] {
             assert!(!loaded.remote_state.deleted);
@@ -1296,21 +1305,21 @@ mod tests {
         // The remote deletion flag (edit/delete conflict) must round-trip as
         // true instead of being hard-coded back to false on read.
         let last_sync =
-            chrono::DateTime::from_timestamp(1_700_000_100, 987_654_321).expect("valid ts");
+            chrono::DateTime::from_timestamp(1_700_000_100, 987_654_321).must_with("valid ts");
         let conflict = make_conflict_with_baseline(
             "/e/d.txt",
             Some("2-def"),
             last_sync,
             RemoteDeletion::Deleted,
         );
-        db.store_conflict(&conflict).expect("store_conflict");
+        db.store_conflict(&conflict).must_with("store_conflict");
 
-        let from_list = db.get_conflicts().expect("get_conflicts");
+        let from_list = db.get_conflicts().must_with("get_conflicts");
         assert_eq!(from_list.len(), 1);
         let from_by_path = db
             .get_conflict("/e/d.txt")
-            .expect("get_conflict")
-            .expect("present");
+            .must_with("get_conflict")
+            .must_with("present");
 
         for loaded in [&from_list[0], &from_by_path] {
             assert!(loaded.remote_state.deleted);
@@ -1325,34 +1334,34 @@ mod tests {
         // The baseline must survive a full close/reopen of the database file.
         let db_path =
             std::env::temp_dir().join(format!("conflict_reopen_{}.db", std::process::id()));
-        let _ = std::fs::remove_file(&db_path);
+        let _ignored = std::fs::remove_file(&db_path);
 
         {
-            let db = LocalDb::open(&db_path).expect("open");
+            let db = LocalDb::open(&db_path).must_with("open");
             let last_sync =
-                chrono::DateTime::from_timestamp(1_700_000_000, 123_456_789).expect("valid ts");
+                chrono::DateTime::from_timestamp(1_700_000_000, 123_456_789).must_with("valid ts");
             db.store_conflict(&make_conflict_with_baseline(
                 "/reopen.txt",
                 Some("3-ghi"),
                 last_sync,
                 RemoteDeletion::Deleted,
             ))
-            .expect("store_conflict");
+            .must_with("store_conflict");
         }
 
-        let db = LocalDb::open(&db_path).expect("reopen");
+        let db = LocalDb::open(&db_path).must_with("reopen");
         let loaded = db
             .get_conflict("/reopen.txt")
-            .expect("get_conflict")
-            .expect("present");
+            .must_with("get_conflict")
+            .must_with("present");
         assert!(loaded.remote_state.deleted);
         assert_eq!(loaded.local_state.couch_rev.as_deref(), Some("3-ghi"));
         assert_eq!(
             loaded.local_state.last_sync_at,
-            chrono::DateTime::from_timestamp(1_700_000_000, 123_456_789).expect("valid ts")
+            chrono::DateTime::from_timestamp(1_700_000_000, 123_456_789).must_with("valid ts")
         );
 
-        let _ = std::fs::remove_file(&db_path);
+        let _ignored = std::fs::remove_file(&db_path);
     }
 
     #[test]
@@ -1362,11 +1371,11 @@ mod tests {
         // baseline columns are added.
         let db_path =
             std::env::temp_dir().join(format!("conflict_migration_{}.db", std::process::id()));
-        let _ = std::fs::remove_file(&db_path);
+        let _ignored = std::fs::remove_file(&db_path);
 
         // Build a pre-migration database by hand (old conflicts schema).
         {
-            let conn = rusqlite::Connection::open(&db_path).expect("open raw conn");
+            let conn = rusqlite::Connection::open(&db_path).must_with("open raw conn");
             conn.execute_batch(
                 r"
                 CREATE TABLE file_states (
@@ -1392,7 +1401,7 @@ mod tests {
                 );
                 ",
             )
-            .expect("create old schema");
+            .must_with("create old schema");
             conn.execute(
                 "INSERT INTO conflicts
                  (path, local_hash, local_size, local_modified_at,
@@ -1412,18 +1421,18 @@ mod tests {
                     false,
                 ],
             )
-            .expect("insert old conflict");
+            .must_with("insert old conflict");
             conn.execute(
                 "INSERT INTO sync_checkpoint (id, last_seq, last_sync_at)
                  VALUES (1, 'seq-1', '2024-01-01T00:00:00Z')",
                 [],
             )
-            .expect("insert checkpoint");
+            .must_with("insert checkpoint");
         }
 
-        let db = LocalDb::open(&db_path).expect("open migrated db");
+        let db = LocalDb::open(&db_path).must_with("open migrated db");
 
-        let conflicts = db.get_conflicts().expect("get_conflicts");
+        let conflicts = db.get_conflicts().must_with("get_conflicts");
         assert_eq!(conflicts.len(), 1);
         assert_eq!(conflicts[0].path, "/old.txt");
         assert_eq!(conflicts[0].local_state.hash, "oldlocal");
@@ -1438,24 +1447,24 @@ mod tests {
             conflicts[0].detected_at
         );
 
-        let cp = db.get_checkpoint().expect("get_checkpoint");
-        assert_eq!(cp.expect("checkpoint present").last_seq, "seq-1");
+        let cp = db.get_checkpoint().must_with("get_checkpoint");
+        assert_eq!(cp.must_with("checkpoint present").last_seq, "seq-1");
 
-        let _ = std::fs::remove_file(&db_path);
+        let _ignored = std::fs::remove_file(&db_path);
     }
 
     #[test]
     fn test_clear_conflicts() {
         let db = test_db();
         db.store_conflict(&make_conflict("/a.txt"))
-            .expect("store a");
+            .must_with("store a");
         db.store_conflict(&make_conflict("/b.txt"))
-            .expect("store b");
+            .must_with("store b");
 
-        let cleared = db.clear_conflicts().expect("clear_conflicts");
+        let cleared = db.clear_conflicts().must_with("clear_conflicts");
         assert_eq!(cleared, 2);
 
-        let conflicts = db.get_conflicts().expect("get_conflicts");
+        let conflicts = db.get_conflicts().must_with("get_conflicts");
         assert!(conflicts.is_empty());
     }
 
@@ -1464,51 +1473,51 @@ mod tests {
     #[test]
     fn test_get_checkpoint_none() {
         let db = test_db();
-        let cp = db.get_checkpoint().expect("get_checkpoint");
+        let cp = db.get_checkpoint().must_with("get_checkpoint");
         assert!(cp.is_none());
     }
 
     #[test]
     fn test_save_and_get_checkpoint() {
         let db = test_db();
-        db.save_checkpoint("1000-abc").expect("save_checkpoint");
+        db.save_checkpoint("1000-abc").must_with("save_checkpoint");
 
         let cp = db
             .get_checkpoint()
-            .expect("get_checkpoint")
-            .expect("checkpoint should exist");
+            .must_with("get_checkpoint")
+            .must_with("checkpoint should exist");
         assert_eq!(cp.last_seq, "1000-abc");
     }
 
     #[test]
     fn test_save_checkpoint_replace() {
         let db = test_db();
-        db.save_checkpoint("old-seq").expect("first save");
-        db.save_checkpoint("new-seq").expect("second save");
+        db.save_checkpoint("old-seq").must_with("first save");
+        db.save_checkpoint("new-seq").must_with("second save");
 
         let cp = db
             .get_checkpoint()
-            .expect("get_checkpoint")
-            .expect("checkpoint should exist");
+            .must_with("get_checkpoint")
+            .must_with("checkpoint should exist");
         assert_eq!(cp.last_seq, "new-seq");
     }
 
     #[test]
     fn test_clear_checkpoint() {
         let db = test_db();
-        db.save_checkpoint("some-seq").expect("save");
+        db.save_checkpoint("some-seq").must_with("save");
 
-        let cleared = db.clear_checkpoint().expect("clear_checkpoint");
+        let cleared = db.clear_checkpoint().must_with("clear_checkpoint");
         assert_eq!(cleared, 1);
 
-        let cp = db.get_checkpoint().expect("get_checkpoint");
+        let cp = db.get_checkpoint().must_with("get_checkpoint");
         assert!(cp.is_none());
     }
 
     #[test]
     fn test_clear_checkpoint_noop_when_empty() {
         let db = test_db();
-        let cleared = db.clear_checkpoint().expect("clear_checkpoint");
+        let cleared = db.clear_checkpoint().must_with("clear_checkpoint");
         assert_eq!(cleared, 0);
     }
 
@@ -1518,18 +1527,18 @@ mod tests {
 
         // Insert data across all tables
         db.save_file_state(&make_file_state("/a.txt"))
-            .expect("save file state");
+            .must_with("save file state");
         db.store_conflict(&make_conflict("/a.txt"))
-            .expect("store conflict");
-        db.save_checkpoint("seq-1").expect("save checkpoint");
+            .must_with("store conflict");
+        db.save_checkpoint("seq-1").must_with("save checkpoint");
 
         // Reset
-        db.reset_sync_state().expect("reset_sync_state");
+        db.reset_sync_state().must_with("reset_sync_state");
 
         // Verify everything is gone
-        assert_eq!(db.get_all_file_states().expect("file states"), []);
-        assert!(db.get_conflicts().expect("conflicts").is_empty());
-        assert!(db.get_checkpoint().expect("checkpoint").is_none());
+        assert_eq!(db.get_all_file_states().must_with("file states"), []);
+        assert!(db.get_conflicts().must_with("conflicts").is_empty());
+        assert!(db.get_checkpoint().must_with("checkpoint").is_none());
     }
 
     #[test]
@@ -1538,24 +1547,32 @@ mod tests {
 
         // Prior baseline across all three tables.
         db.save_file_state(&make_file_state("/old.txt"))
-            .expect("save old state");
+            .must_with("save old state");
         db.store_conflict(&make_conflict("/old.txt"))
-            .expect("store conflict");
-        db.save_checkpoint("old-seq").expect("checkpoint");
+            .must_with("store conflict");
+        db.save_checkpoint("old-seq").must_with("checkpoint");
 
         // Commit a rebuilt baseline: stale states dropped, new ones installed.
         db.commit_rebuild_state(&[make_file_state("/new.txt")])
-            .expect("commit rebuild state");
+            .must_with("commit rebuild state");
 
         // Old state gone, new state present, conflicts + checkpoint cleared.
-        assert!(db.get_file_state("/old.txt").expect("old gone").is_none());
+        assert!(
+            db.get_file_state("/old.txt")
+                .must_with("old gone")
+                .is_none()
+        );
         assert!(
             db.get_file_state("/new.txt")
-                .expect("new present")
+                .must_with("new present")
                 .is_some()
         );
-        assert!(db.get_conflicts().expect("conflicts cleared").is_empty());
-        assert!(db.get_checkpoint().expect("checkpoint cleared").is_none());
+        assert!(db.get_conflicts().must_with("conflicts cleared").is_empty());
+        assert!(
+            db.get_checkpoint()
+                .must_with("checkpoint cleared")
+                .is_none()
+        );
     }
 
     // ── edge cases ───────────────────────────────────────────────────────
@@ -1586,26 +1603,26 @@ mod tests {
         let db = test_db();
 
         // Nothing delivered yet.
-        assert!(db.delivered_conflicts("telegram").unwrap().is_empty());
-        assert!(db.delivered_conflicts("matrix").unwrap().is_empty());
+        assert!(db.delivered_conflicts("telegram").must().is_empty());
+        assert!(db.delivered_conflicts("matrix").must().is_empty());
 
         // Deliver on one channel; the other channel must remain independent.
         db.mark_conflict_delivered("telegram", "/a.txt", "2")
-            .expect("mark telegram delivered");
+            .must_with("mark telegram delivered");
         assert_eq!(
-            db.delivered_conflicts("telegram").unwrap(),
+            db.delivered_conflicts("telegram").must(),
             HashSet::from([("/a.txt".to_string(), "2".to_string())])
         );
         assert!(
-            db.delivered_conflicts("matrix").unwrap().is_empty(),
+            db.delivered_conflicts("matrix").must().is_empty(),
             "one channel's delivery must not suppress another"
         );
 
         // A new generation at the same path is a distinct delivery.
         db.mark_conflict_delivered("telegram", "/a.txt", "3")
-            .expect("mark new generation");
+            .must_with("mark new generation");
         assert_eq!(
-            db.delivered_conflicts("telegram").unwrap(),
+            db.delivered_conflicts("telegram").must(),
             HashSet::from([
                 ("/a.txt".to_string(), "2".to_string()),
                 ("/a.txt".to_string(), "3".to_string()),
@@ -1614,9 +1631,9 @@ mod tests {
 
         // Re-delivering the same (channel, path, generation) is idempotent.
         db.mark_conflict_delivered("telegram", "/a.txt", "2")
-            .expect("re-deliver same generation");
+            .must_with("re-deliver same generation");
         assert_eq!(
-            db.delivered_conflicts("telegram").unwrap().len(),
+            db.delivered_conflicts("telegram").must().len(),
             2,
             "re-delivery must not create a duplicate row"
         );
@@ -1632,16 +1649,16 @@ mod tests {
     fn legacy_state_is_conservatively_bound_and_kept() {
         let db = test_db();
         // Pre-identity database carries real file state.
-        db.save_file_state(&make_file_state("a.txt")).unwrap();
+        db.save_file_state(&make_file_state("a.txt")).must();
 
         // First validation with no stored identity binds and keeps the state.
         let current = identity("/root", "db", "uuid-1", "old/");
         assert_eq!(
-            db.validate_sync_identity(&current).unwrap(),
+            db.validate_sync_identity(&current).must(),
             SyncIdentityCheck::Bound
         );
-        assert_eq!(db.get_sync_identity().unwrap(), Some(current));
-        assert_eq!(db.get_all_file_states().unwrap().len(), 1);
+        assert_eq!(db.get_sync_identity().must(), Some(current));
+        assert_eq!(db.get_all_file_states().must().len(), 1);
     }
 
     #[test]
@@ -1649,12 +1666,12 @@ mod tests {
         let db = test_db();
         let current = identity("/root", "db", "uuid-1", "notes/");
         assert_eq!(
-            db.validate_sync_identity(&current).unwrap(),
+            db.validate_sync_identity(&current).must(),
             SyncIdentityCheck::Bound
         );
         // Same mapping again is a match.
         assert_eq!(
-            db.validate_sync_identity(&current).unwrap(),
+            db.validate_sync_identity(&current).must(),
             SyncIdentityCheck::Matched
         );
     }
@@ -1663,11 +1680,11 @@ mod tests {
     fn changed_prefix_is_a_mismatch() {
         let db = test_db();
         db.validate_sync_identity(&identity("/root", "db", "uuid-1", "old/"))
-            .unwrap();
+            .must();
 
         let new_prefix = identity("/root", "db", "uuid-1", "new/");
         assert_eq!(
-            db.validate_sync_identity(&new_prefix).unwrap(),
+            db.validate_sync_identity(&new_prefix).must(),
             SyncIdentityCheck::Mismatched {
                 stored: identity("/root", "db", "uuid-1", "old/"),
                 current: identity("/root", "db", "uuid-1", "new/"),
@@ -1679,10 +1696,10 @@ mod tests {
     fn changed_database_is_a_mismatch() {
         let db = test_db();
         db.validate_sync_identity(&identity("/root", "db-a", "uuid-1", "notes/"))
-            .unwrap();
+            .must();
         assert!(matches!(
             db.validate_sync_identity(&identity("/root", "db-b", "uuid-1", "notes/"))
-                .unwrap(),
+                .must(),
             SyncIdentityCheck::Mismatched { .. }
         ));
     }
@@ -1692,10 +1709,10 @@ mod tests {
         let db = test_db();
         // Same db NAME, but a fresh UUID signals the database was recreated.
         db.validate_sync_identity(&identity("/root", "db", "uuid-1", "notes/"))
-            .unwrap();
+            .must();
         assert!(matches!(
             db.validate_sync_identity(&identity("/root", "db", "uuid-2", "notes/"))
-                .unwrap(),
+                .must(),
             SyncIdentityCheck::Mismatched { .. }
         ));
     }
@@ -1706,9 +1723,9 @@ mod tests {
         // Two spellings that resolve to the same canonical root produce the
         // same identity string, so the second is a match, not a mismatch.
         let canonical = identity("/srv/root", "db", "uuid-1", "notes/");
-        db.validate_sync_identity(&canonical).unwrap();
+        db.validate_sync_identity(&canonical).must();
         assert_eq!(
-            db.validate_sync_identity(&canonical).unwrap(),
+            db.validate_sync_identity(&canonical).must(),
             SyncIdentityCheck::Matched
         );
     }
@@ -1717,38 +1734,40 @@ mod tests {
 
     #[test]
     fn open_read_only_opens_existing_database_without_creating_schema() {
-        let tmp = tempfile::TempDir::new().expect("temp dir");
+        let tmp = tempfile::TempDir::new().must_with("temp dir");
         let db_path = tmp.path().join("state.db");
         // A real writable DB with full schema and a recorded state.
         {
-            let writable = LocalDb::open(&db_path).expect("open writable db");
+            let writable = LocalDb::open(&db_path).must_with("open writable db");
             writable
                 .save_file_state(&make_file_state("/a.txt"))
-                .expect("save state");
+                .must_with("save state");
         }
 
         // Read-only open must succeed against the existing file and still
         // expose the recorded state.
-        let ro = LocalDb::open_read_only(&db_path).expect("open read-only db");
+        let ro = LocalDb::open_read_only(&db_path).must_with("open read-only db");
         assert!(
-            ro.get_file_state("/a.txt").expect("read state").is_some(),
+            ro.get_file_state("/a.txt")
+                .must_with("read state")
+                .is_some(),
             "read-only baseline must still expose existing state"
         );
     }
 
     #[test]
     fn open_read_only_does_not_create_schema_on_pristine_file() {
-        let tmp = tempfile::TempDir::new().expect("temp dir");
+        let tmp = tempfile::TempDir::new().must_with("temp dir");
         let db_path = tmp.path().join("state.db");
         // A pristine, table-less SQLite file (no schema init ever ran).
         {
-            let conn = Connection::open(&db_path).expect("create empty sqlite file");
+            let conn = Connection::open(&db_path).must_with("create empty sqlite file");
             drop(conn);
         }
 
         // Read-only open of the pristine file must succeed without creating
         // any schema (no table creation, no migration).
-        let ro = LocalDb::open_read_only(&db_path).expect("open read-only db");
+        let ro = LocalDb::open_read_only(&db_path).must_with("open read-only db");
         let table_count: i64 = ro
             .conn
             .query_row(
@@ -1756,7 +1775,7 @@ mod tests {
                 [],
                 |row| row.get(0),
             )
-            .expect("count tables");
+            .must_with("count tables");
         assert_eq!(
             table_count, 0,
             "read-only open must not create/migrate schema"
@@ -1765,7 +1784,7 @@ mod tests {
 
     #[test]
     fn open_read_only_fails_on_absent_file() {
-        let tmp = tempfile::TempDir::new().expect("temp dir");
+        let tmp = tempfile::TempDir::new().must_with("temp dir");
         let missing = tmp.path().join("does-not-exist.db");
         assert!(
             LocalDb::open_read_only(&missing).is_err(),

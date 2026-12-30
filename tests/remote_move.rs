@@ -1,4 +1,7 @@
 use anyhow::Result;
+
+use couchdb_file_sync::test_support::Must;
+
 use couchdb_file_sync::models::SyncDirPath;
 use couchdb_file_sync::{CouchDb, LocalDb, SyncEngine};
 use std::collections::HashSet;
@@ -28,7 +31,7 @@ impl TestDir {
 
 impl Drop for TestDir {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
+        let _ignored = fs::remove_dir_all(&self.path);
     }
 }
 
@@ -65,7 +68,7 @@ async fn remote_move_deletes_old_local_path() -> Result<()> {
     let test_result: Result<()> = async {
         let local_db = LocalDb::open(&state_db)?;
         let mut engine =
-            SyncEngine::new(couchdb, local_db, SyncDirPath::new(&test_dir.path).unwrap());
+            SyncEngine::new(couchdb, local_db, SyncDirPath::new(&test_dir.path).must());
         engine.sync().await?;
 
         // Simulate a remote move: copy doc to new ID and mark old ID deleted.
@@ -83,7 +86,7 @@ async fn remote_move_deletes_old_local_path() -> Result<()> {
         let mut old_doc = couchdb
             .get_file(&old_remote)
             .await?
-            .expect("missing remote doc for old.txt");
+            .must_with("missing remote doc for old.txt");
 
         let now = now_ms();
         let mut new_doc = old_doc.clone();
@@ -113,7 +116,7 @@ async fn remote_move_deletes_old_local_path() -> Result<()> {
         )
         .await?;
         let mut engine =
-            SyncEngine::new(couchdb, local_db, SyncDirPath::new(&test_dir.path).unwrap());
+            SyncEngine::new(couchdb, local_db, SyncDirPath::new(&test_dir.path).must());
         engine.sync().await?;
 
         let new_local = test_dir.join("new.txt");
@@ -235,7 +238,7 @@ async fn cleanup_remote(
         couchdb.delete_chunks(chunk_ids).await?;
     }
     for doc_id in doc_ids {
-        let _ = couchdb.delete_file(doc_id).await;
+        let _ignored = couchdb.delete_file(doc_id).await;
     }
     Ok(())
 }

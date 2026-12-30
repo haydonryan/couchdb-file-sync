@@ -259,6 +259,7 @@ impl Checkpoint {
 #[cfg(test)]
 mod compile_tests {
     use super::*;
+    use crate::test_support::Must;
     use proptest::prelude::*;
 
     /// Verify that domain primitives are distinct types and prevent accidental swaps.
@@ -273,11 +274,11 @@ mod compile_tests {
         let _remote = RemotePath::new("notes/");
         let _checkpoint = Checkpoint::new("seq-1".into(), chrono::Utc::now());
 
-        // Verify conversions work
-        let _: u64 = FileSize::new(100).into();
-        let _: i64 = TouchBucket::new(7).as_i64();
-        let _: usize = UploadCount::new(2).as_usize();
-        let _: usize = DownloadCount::new(1).as_usize();
+        // Verify conversions work.
+        assert_eq!(u64::from(FileSize::new(100)), 100);
+        assert_eq!(TouchBucket::new(7).as_i64(), 7);
+        assert_eq!(UploadCount::new(2).as_usize(), 2);
+        assert_eq!(DownloadCount::new(1).as_usize(), 1);
 
         // Verify Display
         assert_eq!(format!("{}", UploadCount::new(42)), "42");
@@ -312,8 +313,8 @@ mod compile_tests {
     #[test]
     fn sync_identity_roundtrips_through_serde() {
         let id = SyncIdentity::new("/srv/sync-root", "files_db", "a1b2c3-uuid", "notes/");
-        let raw = serde_json::to_string(&id).unwrap();
-        let back: SyncIdentity = serde_json::from_str(&raw).unwrap();
+        let raw = serde_json::to_string(&id).must();
+        let back: SyncIdentity = serde_json::from_str(&raw).must();
         assert_eq!(id, back);
         assert_eq!(back.root, "/srv/sync-root");
         assert_eq!(back.database, "files_db");
@@ -335,7 +336,7 @@ mod compile_tests {
     }
 
     fn safe_segment() -> impl Strategy<Value = String> {
-        proptest::string::string_regex("[a-z0-9_-]{1,12}").unwrap()
+        proptest::string::string_regex("[a-z0-9_-]{1,12}").must()
     }
 
     proptest! {
@@ -355,32 +356,32 @@ mod compile_tests {
         }
 
         #[test]
-        fn file_size_survives_sqlite_round_trip(value in 0u64..=u64::try_from(i64::MAX).unwrap()) {
-            let conn = rusqlite::Connection::open_in_memory().unwrap();
-            conn.execute("CREATE TABLE sizes (value INTEGER)", []).unwrap();
+        fn file_size_survives_sqlite_round_trip(value in 0u64..=u64::try_from(i64::MAX).must()) {
+            let conn = rusqlite::Connection::open_in_memory().must();
+            conn.execute("CREATE TABLE sizes (value INTEGER)", []).must();
             conn.execute(
                 "INSERT INTO sizes (value) VALUES (?1)",
                 rusqlite::params![FileSize::new(value)],
             )
-            .unwrap();
+            .must();
             let stored: FileSize = conn
                 .query_row("SELECT value FROM sizes", [], |row| row.get(0))
-                .unwrap();
+                .must();
             prop_assert_eq!(stored, FileSize::new(value));
         }
 
         #[test]
         fn file_size_from_sqlite_clamps_negative_values(value in i64::MIN..0i64) {
-            let conn = rusqlite::Connection::open_in_memory().unwrap();
-            conn.execute("CREATE TABLE sizes (value INTEGER)", []).unwrap();
+            let conn = rusqlite::Connection::open_in_memory().must();
+            conn.execute("CREATE TABLE sizes (value INTEGER)", []).must();
             conn.execute(
                 "INSERT INTO sizes (value) VALUES (?1)",
                 rusqlite::params![value],
             )
-            .unwrap();
+            .must();
             let stored: FileSize = conn
                 .query_row("SELECT value FROM sizes", [], |row| row.get(0))
-                .unwrap();
+                .must();
             prop_assert_eq!(stored, FileSize::new(0));
         }
 
@@ -391,7 +392,7 @@ mod compile_tests {
             prop_assert_eq!(&*name, value.as_str());
             let displayed = format!("{name}");
             prop_assert_eq!(displayed.as_str(), value.as_str());
-            let parsed = value.parse::<DatabaseName>().unwrap();
+            let parsed = value.parse::<DatabaseName>().must();
             prop_assert_eq!(parsed, name);
         }
 
@@ -445,8 +446,8 @@ mod compile_tests {
             prefix in any::<String>(),
         ) {
             let identity = SyncIdentity::new(root.clone(), database.clone(), db_uuid.clone(), prefix.clone());
-            let raw = serde_json::to_string(&identity).unwrap();
-            let back: SyncIdentity = serde_json::from_str(&raw).unwrap();
+            let raw = serde_json::to_string(&identity).must();
+            let back: SyncIdentity = serde_json::from_str(&raw).must();
             prop_assert_eq!(&back, &identity);
             prop_assert_eq!(back.root, root);
             prop_assert_eq!(back.database, database);
@@ -495,7 +496,7 @@ mod compile_tests {
         assert_eq!(name.as_str(), "mydb");
         assert_eq!(&*name, "mydb");
         assert_eq!(format!("{name}"), "mydb");
-        assert_eq!("mydb".parse::<DatabaseName>().unwrap(), name);
+        assert_eq!("mydb".parse::<DatabaseName>().must(), name);
     }
 
     #[test]
@@ -518,31 +519,31 @@ mod compile_tests {
 
     #[test]
     fn file_size_sqlite_conversion_clamps_exactly() {
-        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        let conn = rusqlite::Connection::open_in_memory().must();
         conn.execute("CREATE TABLE sizes (value INTEGER)", [])
-            .unwrap();
+            .must();
         conn.execute(
             "INSERT INTO sizes (value) VALUES (?1)",
             rusqlite::params![FileSize::new(u64::MAX)],
         )
-        .unwrap();
+        .must();
         let stored: FileSize = conn
             .query_row("SELECT value FROM sizes", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(stored.as_u64(), u64::try_from(i64::MAX).unwrap());
+            .must();
+        assert_eq!(stored.as_u64(), u64::try_from(i64::MAX).must());
 
         conn.execute(
             "INSERT INTO sizes (value) VALUES (?1)",
             rusqlite::params![-5i64],
         )
-        .unwrap();
+        .must();
         let clamped: FileSize = conn
             .query_row(
                 "SELECT value FROM sizes ORDER BY rowid DESC LIMIT 1",
                 [],
                 |row| row.get(0),
             )
-            .unwrap();
+            .must();
         assert_eq!(clamped.as_u64(), 0);
     }
 }

@@ -8,6 +8,8 @@ use std::fs;
 use std::path::Path;
 use walkdir::WalkDir;
 
+use couchdb_file_sync::test_support::Must;
+
 /// Returns the index of the line closing the attribute that starts at `start`
 /// plus the full attribute block text.
 fn attribute_block(lines: &[String], start: usize) -> Option<(usize, String)> {
@@ -43,7 +45,7 @@ fn production_allow_attributes_carry_reasons() {
             continue;
         }
 
-        let content = fs::read_to_string(path).expect("read source file");
+        let content = fs::read_to_string(path).must_with("read source file");
         let lines: Vec<String> = content.lines().map(str::to_string).collect();
 
         let mut index = 0;
