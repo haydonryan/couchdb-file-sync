@@ -55,7 +55,7 @@ chrono = { version = "0.4", features = ["serde"] }
 globset = "0.4"
 
 # HTTP client for Telegram
-reqwest = { version = "0.13.5", features = ["json", "query"] }
+reqwest = { version = "0.13.6", features = ["json", "query"] }
 
 # Error handling
 anyhow = "1.0"
@@ -80,7 +80,7 @@ serde_norway = "0.9.42"
 tokio-test = "0.4"
 hyper = { version = "1.13", features = ["server", "http1"] }
 http-body-util = "0.1.5"
-hyper-util = { version = "0.1.22", features = ["tokio"] }
+hyper-util = { version = "0.1.23", features = ["tokio"] }
 parking_lot = "0.13"
 proptest = "1.12"
 
