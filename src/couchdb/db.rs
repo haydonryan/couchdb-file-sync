@@ -850,7 +850,10 @@ impl CouchDb {
                 Ok(value) => return Ok(value),
                 Err(e) if e.is_transient() && attempts + 1 < total => {
                     attempts += 1;
+                    #[cfg(test)]
                     let backoff = self.backoff(attempts);
+                    #[cfg(not(test))]
+                    let backoff = Self::backoff(attempts);
                     warn!(
                         "CouchDB transient failure (attempt {}/{}): {}; retrying in {:?}",
                         attempts, total, e, backoff
@@ -864,24 +867,18 @@ impl CouchDb {
 
     /// Delay to wait before the next retry attempt (pathological: real sleeps
     /// in production, a tiny fixed delay in test builds to keep tests fast).
-    #[cfg_attr(
-        not(test),
-        allow(
-            clippy::unused_self,
-            reason = "production `backoff` does not read `self`; test builds use `self.test_backoff`"
-        )
-    )]
+    #[cfg(not(test))]
+    const fn backoff(attempts: u32) -> Duration {
+        let shift = if attempts >= 7 { 6 } else { attempts - 1 };
+        Duration::from_millis(RETRY_BASE_BACKOFF_MS.saturating_mul(1u64 << shift))
+    }
+
+    /// Delay to wait before the next retry attempt (pathological: real sleeps
+    /// in production, a tiny fixed delay in test builds to keep tests fast).
+    #[cfg(test)]
     const fn backoff(&self, attempts: u32) -> Duration {
-        #[cfg(test)]
-        {
-            let _ = attempts;
-            self.test_backoff
-        }
-        #[cfg(not(test))]
-        {
-            let shift = if attempts >= 7 { 6 } else { attempts - 1 };
-            Duration::from_millis(RETRY_BASE_BACKOFF_MS.saturating_mul(1u64 << shift))
-        }
+        let _ = attempts;
+        self.test_backoff
     }
 
     /// Get the full remote path for a local file
@@ -992,7 +989,10 @@ impl CouchDb {
                 Ok(_details) => break,
                 Err(e) if e.is_transient() && attempts + 1 < total => {
                     attempts += 1;
+                    #[cfg(test)]
                     let backoff = self.backoff(attempts);
+                    #[cfg(not(test))]
+                    let backoff = Self::backoff(attempts);
                     warn!(
                         "CouchDB transient failure while saving {} (attempt {}/{}): {}; retrying in {:?}",
                         doc.id, attempts, total, e, backoff

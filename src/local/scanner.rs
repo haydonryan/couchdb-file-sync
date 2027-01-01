@@ -87,19 +87,22 @@ pub struct Scanner {
 
 impl Scanner {
     /// Create a new scanner for the given root directory
+    #[cfg(not(test))]
     #[must_use]
-    #[cfg_attr(
-        not(test),
-        allow(
-            clippy::missing_const_for_fn,
-            reason = "test-only atomic initialization keeps the constructor non-const"
-        )
-    )]
+    pub const fn new(root_dir: SyncDirPath, ignore_matcher: IgnoreMatcher) -> Self {
+        Self {
+            root_dir,
+            ignore_matcher,
+        }
+    }
+
+    /// Create a new scanner for the given root directory
+    #[cfg(test)]
+    #[must_use]
     pub fn new(root_dir: SyncDirPath, ignore_matcher: IgnoreMatcher) -> Self {
         Self {
             root_dir,
             ignore_matcher,
-            #[cfg(test)]
             hash_computations: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
     }
