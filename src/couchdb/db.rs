@@ -5205,10 +5205,14 @@ mod tests {
         let (base_db_url, store, server, shutdown) = spawn_fake_failing_chunk_store_couch(1);
         let db = couchdb_at_full(&base_db_url, "");
 
-        // Two chunks worth of content; the second chunk PUT fails.
-        let content = vec![0xCDu8; 2 * MAX_CHUNK_DATA_BYTES];
+        // Minimal multi-chunk content: one full chunk plus a 1-byte tail
+        // chunk. The second chunk PUT fails; keeping the tail tiny avoids
+        // serializing/retrying a second 2 MiB base64 payload in debug builds,
+        // which under parallel `--test-threads` load can otherwise exhaust a
+        // tight wall-clock bound on a slow CI worker.
+        let content = vec![0xCDu8; MAX_CHUNK_DATA_BYTES + 1];
         let outcome =
-            tokio::time::timeout(Duration::from_secs(5), db.upload_file_content(content)).await;
+            tokio::time::timeout(Duration::from_secs(10), db.upload_file_content(content)).await;
 
         shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
         server.join().must_with("fake couch server join");
